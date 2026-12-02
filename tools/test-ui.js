@@ -83,6 +83,7 @@ const shim =
   "  else if (m.cmd === 'set_title') reply(true, 'true');\n" +
   "  else if (m.cmd === 'clipboard_files') reply(true, '[]');\n" +
   "  else if (m.cmd === 'clipboard_text') reply(true, '# Button paste doc\\n\\nbutton paste body');\n" +
+  "  else if (m.cmd === 'read_file') reply(true, '# Path doc\\n\\nfrom disk\\n');\n" +
   "  else if (m.cmd === 'release_asset') reply(true, true);\n" +
   "  else if (m.cmd === 'recent_documents') {\n" +
   "    reply(true, JSON.stringify(__store.slice().sort(function (a, b) { return b.updated_at - a.updated_at; }).map(function (d) {\n" +
@@ -183,6 +184,11 @@ async function evalValue(send, expression) {
     expression: `(() => { try { return (${expression}); } catch (e) { return { __error: String(e && e.message || e) }; } })()`,
     returnByValue: true,
   });
+  // A page-side exception must fail the run, never read as a truthy value:
+  // otherwise a check on a missing element passes by throwing.
+  if (result.value && typeof result.value === "object" && "__error" in result.value) {
+    throw new Error("page expression threw: " + result.value.__error + "  <-  " + expression);
+  }
   return result.value;
 }
 
@@ -741,7 +747,7 @@ async function main() {
       document.dispatchEvent(new MouseEvent('click', { clientX: r.left + 5, clientY: r.top + r.height / 2, bubbles: true }));
       return true;
     })()`);
-    await waitFor(send, "!!document.querySelector('.view.active .md-cell .cm-content')", 8000);
+    report("the h1 click opens a cell", await waitFor(send, "!!document.querySelector('.view.active .md-cell .cm-content')", 8000));
     await send("Input.insertText", { text: "XYZ" });
     await evalValue(send, `(() => {
       const tabs = Array.from(document.querySelectorAll('.tab'));
@@ -816,6 +822,293 @@ async function main() {
       "cur() && String(cur().md || '').indexOf('src-edit-marker') < 0", 5000));
     await evalValue(send, "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', ctrlKey: true, bubbles: true }))");
     report("tab count unchanged by source view round trip", await evalValue(send, "document.querySelectorAll('.tab').length === " + tabCountBeforeSrc));
+
+    // 9b. The editing surfaces' own contracts. Each check states a
+    //     user-visible outcome of one path that previously misfired: source
+    //     view as the single owner of Ctrl+Shift+E, a pointer drag that ends
+    //     outside its cell, Ctrl+S in every surface, the one-time Esc choice,
+    //     and the window-close flush.
+    const keyOnDoc = (key, mods) => {
+      const opts = Object.assign({ key, bubbles: true, cancelable: true }, mods || {});
+      return evalValue(send, `(() => { document.dispatchEvent(new KeyboardEvent('keydown', ${JSON.stringify(opts)})); return true; })()`);
+    };
+    const escOnDoc = () => keyOnDoc("Escape");
+    const openSrc = async () => {
+      await keyOnDoc("E", { ctrlKey: true, shiftKey: true });
+      return waitFor(send, "!!document.querySelector('.srcview .cm-content')", 8000);
+    };
+    const clickBlock = (text) => evalValue(send, `(() => {
+      const el = Array.from(document.querySelectorAll('.view.active .markdown-body .md-block'))
+        .find(function (b) { return b.textContent.indexOf(${JSON.stringify(text)}) >= 0; });
+      if (!el) return false;
+      // .md-block is display:contents, so it has no box of its own; the click
+      // a user produces lands on the rendered child inside it.
+      const hit = el.firstElementChild || el;
+      const r = hit.getBoundingClientRect();
+      hit.dispatchEvent(new MouseEvent('click', { clientX: r.left + 4, clientY: r.top + Math.max(4, Math.min(12, r.height / 2)), bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    const waitCell = () => waitFor(send, "!!document.querySelector('.view.active .md-cell .cm-content')", 8000);
+    const closedPrompt = "document.querySelector('#confirmSave').hidden";
+
+    // A dedicated fixture tab: the earlier flows leave the strip in whatever
+    // order their closes produced, and these checks need known blocks.
+    await evalValue(send, "document.querySelector('#newtab').click()");
+    await evalValue(send, `(() => { const dt = new DataTransfer(); dt.setData("text/plain", "# Surface doc\\n\\nfirst body\\n\\nsecond body\\n"); document.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true })); return true; })()`);
+    report("surface fixture renders", await waitFor(send,
+      "!!document.querySelector('.view.active .markdown-body h1') && !!document.querySelector('.view.active .md-block[data-blk=\"2\"]')", 10000));
+
+    await openSrc();
+    report("source view disables the edit-mode button",
+      (await evalValue(send, "document.querySelector('#editBtn').disabled")) === true);
+    await keyOnDoc("e", { ctrlKey: true });
+    await sleep(150);
+    report("Ctrl+E cannot toggle edit mode underneath the source view", await evalValue(send,
+      "!!document.querySelector('.srcview') && !document.body.classList.contains('editing')"));
+    await keyInSrc("Escape");
+    report("clean Esc closes the source view without asking", await waitFor(send,
+      "!document.querySelector('.srcview') && " + closedPrompt, 5000));
+
+    // One owner for Ctrl+Shift+E: pressing it inside the editor applies the
+    // draft and must not re-open the overlay on the same keystroke.
+    await openSrc();
+    await send("Input.insertText", { text: "src-exit-marker\n" });
+    await keyInSrc("E", { ctrlKey: true, shiftKey: true });
+    report("Ctrl+Shift+E inside the source view applies it", await waitFor(send,
+      "!document.querySelector('.srcview') && String((cur()||{}).md||'').indexOf('src-exit-marker') >= 0", 5000));
+    await sleep(300);
+    report("applying from the source view never re-opens it", await evalValue(send, "!document.querySelector('.srcview')"));
+
+    // Ctrl+S in the source view saves what is on screen, not the stale t.md.
+    await openSrc();
+    await send("Input.insertText", { text: "src-save-marker\n" });
+    await keyInSrc("s", { ctrlKey: true });
+    report("Ctrl+S in the source view saves the text on screen", await waitFor(send,
+      "window.__UI_TEST_SENT__.some(function (m) { return m.cmd === 'save_document' && String(m.text || '').indexOf('src-save-marker') >= 0; })", 8000));
+    report("Ctrl+S leaves the source view open", await evalValue(send, "!!document.querySelector('.srcview')"));
+    await keyInSrc("Enter", { ctrlKey: true });
+    report("the saved source view renders once it closes", await waitFor(send,
+      "!document.querySelector('.srcview') && document.querySelector('.view.active .markdown-body').textContent.indexOf('src-save-marker') >= 0", 8000));
+
+    // Ctrl+S inside a block cell: save, never drop the editor.
+    if (!(await evalValue(send, "document.body.classList.contains('editing')"))) {
+      await keyOnDoc("e", { ctrlKey: true });
+      await waitFor(send, "document.body.classList.contains('editing')", 5000);
+    }
+    await clickBlock("first body");
+    await waitCell();
+    await keyInCell("End");
+    await send("Input.insertText", { text: " cell-save-marker" });
+    await keyInCell("s", { ctrlKey: true });
+    report("Ctrl+S inside a cell saves what was typed", await waitFor(send,
+      "window.__UI_TEST_SENT__.some(function (m) { return m.cmd === 'save_document' && String(m.text || '').indexOf('cell-save-marker') >= 0; })", 8000));
+    report("Ctrl+S keeps the cell open", await evalValue(send,
+      "!!document.querySelector('.view.active .md-cell .cm-content') && document.querySelector('.view.active .md-cell .cm-content').textContent.indexOf('cell-save-marker') >= 0"));
+    await keyInCell("Enter", { ctrlKey: true });
+    report("closing after Ctrl+S renders the saved cell text", await waitFor(send,
+      "!document.querySelector('.view.active .md-cell') && document.querySelector('.view.active .markdown-body').textContent.indexOf('cell-save-marker') >= 0", 8000));
+
+    // Ctrl+S in a virtual new-paragraph cell: the first save turns it into a
+    // real block, so a second Ctrl+S must not duplicate the paragraph.
+    await clickBlock("first body");
+    await waitCell();
+    await keyInCell("Enter", { altKey: true });
+    report("Alt+Enter opens a new-paragraph cell", await waitFor(send,
+      "!!document.querySelector('.view.active .md-cell-insert')", 5000));
+    await send("Input.insertText", { text: "once-only para" });
+    await keyInCell("s", { ctrlKey: true });
+    await sleep(150);
+    await keyInCell("s", { ctrlKey: true });
+    report("Ctrl+S in a new-paragraph cell writes it exactly once", await waitFor(send,
+      "window.__UI_TEST_SENT__.some(function (m) { return m.cmd === 'save_document' && (String(m.text || '').match(/once-only para/g) || []).length === 1; })", 8000));
+    report("the new-paragraph cell is still open after Ctrl+S",
+      (await evalValue(send, "!!document.querySelector('.view.active .md-cell-insert')")) === true);
+    await keyInCell("Enter", { ctrlKey: true });
+    report("the paragraph renders exactly once after closing", await waitFor(send,
+      "!document.querySelector('.view.active .md-cell') && Array.from(document.querySelectorAll('.view.active .markdown-body p')).filter(function (p) { return p.textContent === 'once-only para'; }).length === 1", 8000));
+
+    // A re-render must never replace the page under a live cell. The window is
+    // narrow but real: the render awaits two IPC round trips, and a click in
+    // that window opens a cell against the snapshot on screen. Start the render
+    // (theme toggle re-renders the visible tab) and open a cell in the same
+    // task, before either reply can land.
+    await sleep(300); // no earlier render may still be in flight
+    await evalValue(send, `(() => {
+      const blk = Array.from(document.querySelectorAll('.view.active .markdown-body .md-block'))
+        .find(function (b) { return b.textContent.indexOf('second body') >= 0; });
+      const hit = blk.firstElementChild || blk;
+      const r = hit.getBoundingClientRect();
+      document.querySelector('#theme').click();
+      hit.dispatchEvent(new MouseEvent('click', { clientX: r.left + 4, clientY: r.top + Math.min(12, r.height / 2), bubbles: true, cancelable: true }));
+      return true;
+    })()`);
+    report("a click during a re-render still opens the block it landed on", await waitFor(send,
+      "!!document.querySelector('.view.active .md-cell .cm-content') && document.querySelector('.view.active .md-cell .cm-content').textContent.indexOf('second body') >= 0", 5000));
+    await sleep(400); // the in-flight render's replies have landed by now
+    report("the late render does not tear the live cell out of the page", await evalValue(send,
+      "!!document.querySelector('.view.active .md-cell .cm-content') && !!activeCell && activeCell.cell.isConnected"));
+    await send("Input.insertText", { text: "RACE-SURVIVED " });
+    report("typing into that cell still reaches it", await evalValue(send,
+      "(() => { const c = document.querySelector('.view.active .md-cell .cm-content'); return !!c && c.textContent.indexOf('RACE-SURVIVED') >= 0; })()"));
+    await keyInCell("Enter", { ctrlKey: true });
+    report("closing the cell repaints the page with the frozen edit", await waitFor(send,
+      "!document.querySelector('.view.active .md-cell') && String((cur()||{}).md||'').indexOf('RACE-SURVIVED second body') >= 0", 8000));
+    await evalValue(send, "document.querySelector('#theme').click()"); // leave the palette as found
+    await sleep(300);
+
+    // A pointer gesture that starts inside the cell and ends elsewhere makes
+    // the browser target `click` outside it: that is not a click-away.
+    await clickBlock("first body");
+    await waitCell();
+    await evalValue(send, `(() => {
+      const c = document.querySelector('.view.active .md-cell .cm-content');
+      c.dispatchEvent(new PointerEvent('pointerdown', { button: 0, bubbles: true }));
+      document.body.dispatchEvent(new PointerEvent('pointerup', { button: 0, bubbles: true }));
+      const p = Array.from(document.querySelectorAll('.view.active .markdown-body .md-block'))
+        .find(function (b) { return b.textContent.indexOf('src-save-marker') >= 0; });
+      const r = p.getBoundingClientRect();
+      p.dispatchEvent(new MouseEvent('click', { clientX: r.left + 4, clientY: r.top + 4, bubbles: true }));
+      return true;
+    })()`);
+    report("a drag that starts in a cell and ends outside keeps the cell open",
+      (await evalValue(send, "!!document.querySelector('.view.active .md-cell .cm-content')")) === true);
+    await sleep(80); // the gesture's click-reset timer has fired by now
+    await evalValue(send, `(() => {
+      const page = document.querySelector('.view.active .page');
+      const r = page.getBoundingClientRect();
+      page.dispatchEvent(new MouseEvent('click', { clientX: r.left + r.width - 4, clientY: r.bottom - 4, bubbles: true }));
+      return true;
+    })()`);
+    report("a plain click outside the blocks still commits the cell", await waitFor(send,
+      "!document.querySelector('.view.active .md-cell')", 5000));
+
+    // Esc is a taste call the first time: ask once, remember the answer with
+    // the other preferences, never ask again.
+    await clickBlock("first body");
+    await waitCell();
+    await keyInCell("End");
+    await send("Input.insertText", { text: " esc-keep-marker" });
+    await keyInCell("Escape");
+    report("Esc on unsaved cell text asks how Esc should behave", await waitFor(send,
+      "!document.querySelector('#confirmSave').hidden && document.querySelector('#confirmSaveTitle').textContent === 'How should Esc behave?'", 5000));
+    report("the prompt offers keep/discard wording", await evalValue(send,
+      "document.querySelector('#confirmApply').textContent === 'Keep & apply' && document.querySelector('#confirmDiscard').textContent === 'Discard changes'"));
+    await evalValue(send, "document.querySelector('#confirmCancel').click()");
+    report("Cancel keeps the cell (and saves no preference)", await (async () => {
+      const kept = await waitFor(send, "document.querySelector('#confirmSave').hidden && !!document.querySelector('.view.active .md-cell .cm-content')", 5000);
+      const pref = await evalValue(send, "window.__UI_TEST_SENT__.filter(function (m) { return m.cmd === 'save_prefs' && m.escAction === 'apply'; }).length");
+      return kept && pref === 0;
+    })());
+    await keyInCell("Escape");
+    await waitFor(send, "!document.querySelector('#confirmSave').hidden", 5000);
+    await evalValue(send, "document.querySelector('#confirmApply').click()");
+    report("Keep & apply commits the text and closes the cell", await waitFor(send,
+      "!document.querySelector('.view.active .md-cell') && String((cur()||{}).md||'').indexOf('esc-keep-marker') >= 0", 5000));
+    report("the Esc choice is persisted like other preferences", await waitFor(send,
+      "window.__UI_TEST_SENT__.some(function (m) { return m.cmd === 'save_prefs' && m.escAction === 'apply'; })", 5000));
+    await clickBlock("first body");
+    await waitCell();
+    await keyInCell("End");
+    await send("Input.insertText", { text: " esc-remember-marker" });
+    await keyInCell("Escape");
+    report("the remembered Esc choice acts without asking", await waitFor(send,
+      "!document.querySelector('.view.active .md-cell') && String((cur()||{}).md||'').indexOf('esc-remember-marker') >= 0", 5000));
+    report("the prompt never appeared for the remembered choice",
+      (await evalValue(send, closedPrompt)) === true);
+
+    // A saved "discard" preference is honoured on the next run.
+    await evalValue(send, "applyPrefsObject({ escAction: 'discard' })");
+    await clickBlock("first body");
+    await waitCell();
+    await keyInCell("End");
+    await send("Input.insertText", { text: " esc-discard-marker" });
+    await keyInCell("Escape");
+    await sleep(200);
+    report("a saved discard preference drops the text without asking", await evalValue(send,
+      "document.querySelector('#confirmSave').hidden === true && !document.querySelector('.view.active .md-cell') && String((cur()||{}).md||'').indexOf('esc-discard-marker') < 0"));
+
+    await clickBlock("first body");
+    await waitCell();
+    await keyInCell("Escape");
+    report("Esc in a clean cell closes it without asking", await waitFor(send,
+      "!document.querySelector('.view.active .md-cell') && " + closedPrompt, 5000));
+    await escOnDoc();
+    report("Esc with no cell leaves edit mode", await waitFor(send,
+      "!document.body.classList.contains('editing')", 5000));
+
+    // Window close: the same Cancel / Discard / Save & close choice, and Rust
+    // only exits after the page has committed or dropped the draft.
+    await keyOnDoc("e", { ctrlKey: true });
+    await waitFor(send, "document.body.classList.contains('editing')", 5000);
+    await clickBlock("first body");
+    await waitCell();
+    await keyInCell("End");
+    await send("Input.insertText", { text: " close-marker" });
+    await evalValue(send, "(() => { window.__close1 = false; window.__mdview_before_close().then(function () { window.__close1 = true; }, function () { window.__close1 = true; }); return true; })()");
+    report("closing the window asks before dropping uncommitted text", await waitFor(send,
+      "!document.querySelector('#confirmSave').hidden", 5000));
+    await evalValue(send, "document.querySelector('#confirmCancel').click()");
+    await waitFor(send, "window.__close1 === true", 5000);
+    report("Cancel leaves the window (and the cell) alone", await evalValue(send,
+      "window.__UI_TEST_SENT__.filter(function (m) { return m.cmd === 'confirm_close'; }).length === 0 && !!document.querySelector('.view.active .md-cell .cm-content')"));
+    await evalValue(send, "(() => { window.__close2 = false; window.__mdview_before_close().then(function () { window.__close2 = true; }, function () { window.__close2 = true; }); return true; })()");
+    await waitFor(send, "!document.querySelector('#confirmSave').hidden", 5000);
+    await evalValue(send, "document.querySelector('#confirmDiscard').click()");
+    await waitFor(send, "window.__close2 === true", 5000);
+    report("Discard drops the draft and lets Rust exit", await evalValue(send,
+      "window.__UI_TEST_SENT__.filter(function (m) { return m.cmd === 'confirm_close'; }).length === 1 && !document.querySelector('.view.active .md-cell') && String((cur()||{}).md||'').indexOf('close-marker') < 0"));
+
+    // Pasting a path opens that file and stores it under the file itself, so
+    // two docs from one folder never collide on the folder as source_ref.
+    await evalValue(send, "document.querySelector('#newtab').click()");
+    await evalValue(send, `(() => { const dt = new DataTransfer(); dt.setData("text/plain", "C:\\\\notes\\\\alpha.md"); document.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true })); return true; })()`);
+    report("pasting a file path opens the file's contents", await waitFor(send,
+      "document.querySelector('.view.active .markdown-body') && document.querySelector('.view.active .markdown-body').textContent.indexOf('from disk') >= 0", 10000));
+    await keyOnDoc("s", { ctrlKey: true });
+    report("a path-pasted file is stored under the file, not its folder", await waitFor(send,
+      "window.__UI_TEST_SENT__.some(function (m) { return m.cmd === 'save_document' && m.source_ref === 'C:\\\\notes\\\\alpha.md' && m.source_kind === 'file'; })", 8000));
+
+    // An empty document is still a document: emptying the source view must
+    // not lock the edit button out.
+    await openSrc();
+    await keyInSrc("a", { ctrlKey: true });
+    await keyInSrc("Backspace");
+    await keyInSrc("Enter", { ctrlKey: true });
+    report("emptying the source view empties the document", await waitFor(send,
+      "!document.querySelector('.srcview') && (cur()||{}).md === ''", 5000));
+    report("an empty document keeps the edit button enabled",
+      (await evalValue(send, "document.querySelector('#editBtn').disabled")) === false);
+    await keyOnDoc("e", { ctrlKey: true });
+    report("edit mode turns on for an empty document", await waitFor(send,
+      "document.body.classList.contains('editing')", 5000));
+
+    // A paragraph appended to a document with no trailing newline needs a
+    // blank line of its own; one separator would make it a soft break.
+    await evalValue(send, "document.querySelector('#newtab').click()");
+    await evalValue(send, `(() => { const dt = new DataTransfer(); dt.setData("text/plain", "# Tail doc\\n\\nlast block"); document.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true })); return true; })()`);
+    report("the tail fixture renders", await waitFor(send,
+      "!!document.querySelector('.view.active .markdown-body p')", 10000));
+    if (!(await evalValue(send, "document.body.classList.contains('editing')"))) {
+      await keyOnDoc("e", { ctrlKey: true });
+      await waitFor(send, "document.body.classList.contains('editing')", 5000);
+    }
+    await clickBlock("last block");
+    await waitCell();
+    await keyInCell("Enter", { altKey: true });
+    await waitFor(send, "!!document.querySelector('.view.active .md-cell-insert')", 5000);
+    await send("Input.insertText", { text: "appended para" });
+    await keyInCell("Enter", { ctrlKey: true });
+    report("a paragraph appended at EOF becomes its own block", await waitFor(send,
+      "String((cur()||{}).md||'') === '# Tail doc\\n\\nlast block\\n\\nappended para\\n'", 5000));
+    report("the appended paragraph renders separately",
+      (await evalValue(send, "Array.from(document.querySelectorAll('.view.active .markdown-body p')).some(function (p) { return p.textContent === 'appended para'; })")) === true);
+
+    // The Home tab has no document: edit mode cannot survive the move, and
+    // the button must say so.
+    await evalValue(send, "document.querySelector('#newtab').click()");
+    report("switching to an unrendered tab leaves edit mode", await waitFor(send,
+      "!document.body.classList.contains('editing') && document.querySelector('#editBtn').disabled === true", 5000));
+
     // 10. Bridge contract: every request id is the bridge's own string — the
     //    exact regression that hung every DB call.
     const ids = await evalValue(send, "window.__UI_TEST_SENT__.map(function (m) { return m.id; })");

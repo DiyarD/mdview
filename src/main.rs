@@ -38,6 +38,7 @@ enum UserEvent {
     SetTitle(String),
     ShowWindow,
     PickFile { id: String },
+    ConfirmClose,
 }
 
 /// Open a URL/path in the system default handler (browser / media player).
@@ -275,7 +276,21 @@ fn main() {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent { event, .. } => match event {
-                WindowEvent::CloseRequested => *control_flow = ControlFlow::Exit,
+                WindowEvent::CloseRequested => {
+                    // Never exit mid-edit: the page decides whether there is
+                    // anything uncommitted, prompts, flushes, and only then
+                    // posts "confirm_close". If the page cannot answer, fall
+                    // through to the plain close it would have done anyway.
+                    let _ = webview.evaluate_script(
+                        "if(window.__mdview_before_close){\
+                           Promise.resolve(window.__mdview_before_close()).catch(function(){\
+                             if(window.ipc){window.ipc.postMessage(JSON.stringify({cmd:'confirm_close',id:'close'}));}\
+                           });\
+                         }else if(window.ipc){\
+                           window.ipc.postMessage(JSON.stringify({cmd:'confirm_close',id:'close'}));\
+                         }",
+                    );
+                }
                 WindowEvent::DroppedFile(path) => {
                     // OS-level file drop (JS drop handler covers the WebView area too).
                     if let Some(doc) = read_path_as_doc(&path) {
@@ -353,6 +368,10 @@ fn main() {
                 UserEvent::ShowWindow => {
                     window.set_visible(true);
                     window.set_focus();
+                }
+                UserEvent::ConfirmClose => {
+                    // The page has committed/discarded and flushed its writes.
+                    *control_flow = ControlFlow::Exit;
                 }
             },
             _ => {}
@@ -1630,6 +1649,10 @@ fn handle_ipc(body: &str, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) {
         "fullscreen" => {
             let _ = proxy.send_event(UserEvent::ToggleFullscreen(id));
         }
+        "confirm_close" => {
+            // The page has flushed pending edits; exiting is now safe.
+            let _ = proxy.send_event(UserEvent::ConfirmClose);
+        }
         "release_asset" => {
             // Nothing diagram- or math-shaped is open any more: drop the
             // inflated asset so idle memory returns to baseline.
@@ -2268,7 +2291,24 @@ fn save_prefs_json(text: &str) {
     } else {
         "center"
     };
-    let out = json!({ "theme": theme, "fontScale": fs, "readWidth": rw, "tocPos": tp }).to_string();
+    // Carry the preferences this function does not interpret itself: the
+    // annotation palettes are user-owned, and escAction is a one-time choice
+    // that must survive restarts like the theme does. Dropping them here would
+    // silently reset both on the next unrelated prefs save.
+    let mut out = serde_json::Map::new();
+    out.insert("theme".into(), json!(theme));
+    out.insert("fontScale".into(), json!(fs));
+    out.insert("readWidth".into(), json!(rw));
+    out.insert("tocPos".into(), json!(tp));
+    if let Some(ea) = v.get("escAction").and_then(|x| x.as_str()) {
+        if ea == "apply" || ea == "discard" {
+            out.insert("escAction".into(), json!(ea));
+        }
+    }
+    if let Some(ac) = v.get("annColors").filter(|x| x.is_object()) {
+        out.insert("annColors".into(), ac.clone());
+    }
+    let out = serde_json::Value::Object(out).to_string();
     if let Some(dir) = prefs_path().parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -2325,6 +2365,22 @@ mod tests {
         save_prefs_json("{\"theme\":\"dark\",\"fontScale\":1.5,\"readWidth\":1000,\"tocPos\":\"up\"}");
         let v2: serde_json::Value = serde_json::from_str(&load_prefs_json()).unwrap();
         assert_eq!(v2["tocPos"], "center");
+        // Preferences this function does not interpret are user-owned and must
+        // survive the rewrite: annotation palettes and the one-time Esc choice.
+        save_prefs_json(
+            "{\"theme\":\"dark\",\"fontScale\":1.5,\"readWidth\":1000,\"tocPos\":\"right\",\
+             \"escAction\":\"discard\",\"annColors\":{\"light\":{\"yellow\":\"#112233\"}}}",
+        );
+        let v3: serde_json::Value = serde_json::from_str(&load_prefs_json()).unwrap();
+        assert_eq!(v3["escAction"], "discard");
+        assert_eq!(v3["annColors"]["light"]["yellow"], "#112233");
+        // An unknown Esc action is not a preference; it must not be stored.
+        save_prefs_json(
+            "{\"theme\":\"dark\",\"fontScale\":1.5,\"readWidth\":1000,\"tocPos\":\"right\",\
+             \"escAction\":\"nope\"}",
+        );
+        let v4: serde_json::Value = serde_json::from_str(&load_prefs_json()).unwrap();
+        assert!(v4.get("escAction").is_none());
         // Garbage in => safe light defaults, no panic.
         save_prefs_json("not json{{{");
         let back2: serde_json::Value = serde_json::from_str(&load_prefs_json()).unwrap();

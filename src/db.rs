@@ -535,6 +535,32 @@ impl Store {
                 self.conn.execute("DELETE FROM documents WHERE id = ?1", params![id])?;
                 merged += 1;
             }
+            if rest.is_empty() {
+                continue;
+            }
+            // The survivor may be a row whose FTS entry never existed (a fork
+            // written outside `save_internal`, or an earlier crash between the
+            // row write and the index write). The merge just destroyed the
+            // duplicate's entry, so rebuild the survivor's from its canonical
+            // blob: the index must describe exactly the rows that remain.
+            let (title, blob, size) = self.conn.query_row(
+                "SELECT title, content_blob, content_size FROM documents WHERE id = ?1",
+                params![survivor],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )?;
+            let text = decompress(&blob, size as usize).map_err(db_err)?;
+            self.conn
+                .execute("DELETE FROM documents_fts WHERE rowid = ?1", params![survivor])?;
+            self.conn.execute(
+                "INSERT INTO documents_fts(rowid, title, content) VALUES (?1, ?2, ?3)",
+                params![survivor, title, text],
+            )?;
         }
         Ok(merged)
     }
