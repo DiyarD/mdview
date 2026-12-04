@@ -22,6 +22,7 @@ use wry::{DragDropEvent, NewWindowResponse, PageLoadEvent, WebViewBuilder};
 
 mod appicon;
 mod db;
+mod sanitize;
 
 const SINGLE_ADDR: &str = "127.0.0.1:17842";
 const MAX_MD_BYTES: usize = 4 * 1024 * 1024; // 4MB cap per paste keeps memory flat
@@ -124,6 +125,9 @@ fn main() {
         .as_deref()
         .map(resolve_open_arg)
         .unwrap_or(InitialDoc { name: String::new(), text: String::new(), base: String::new(), source: String::new() });
+    if !initial.source.is_empty() {
+        grant_open_root(&initial.source);
+    }
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -183,6 +187,9 @@ fn main() {
                 // JS handles doc/media clicks via IPC too; never let this
                 // replace the viewer content.
                 if let Some(path) = decode_local_media_url(&url) {
+                    if !path_is_within_open_roots(&path) {
+                        return false;
+                    }
                     if is_doc_path(&path) {
                         if let Ok(text) = read_file_limited(&path, MAX_MD_BYTES) {
                             let _ = proxy_nav.send_event(UserEvent::OpenTabRemote {
@@ -193,6 +200,9 @@ fn main() {
                             });
                         }
                     } else {
+                        if is_launchable_path(&path) {
+                            return false;
+                        }
                         open_external(&path);
                     }
                 }
@@ -214,6 +224,9 @@ fn main() {
             }
             if url.contains("/local/") {
                 if let Some(path) = decode_local_media_url(&url) {
+                    if !path_is_within_open_roots(&path) {
+                        return NewWindowResponse::Deny;
+                    }
                     if is_doc_path(&path) {
                         if let Ok(text) = read_file_limited(&path, MAX_MD_BYTES) {
                             let _ = proxy_nw.send_event(UserEvent::OpenTabRemote {
@@ -224,6 +237,9 @@ fn main() {
                             });
                         }
                     } else {
+                        if is_launchable_path(&path) {
+                            return NewWindowResponse::Deny;
+                        }
                         open_external(&path);
                     }
                 }
@@ -284,10 +300,10 @@ fn main() {
                     let _ = webview.evaluate_script(
                         "if(window.__mdview_before_close){\
                            Promise.resolve(window.__mdview_before_close()).catch(function(){\
-                             if(window.ipc){window.ipc.postMessage(JSON.stringify({cmd:'confirm_close',id:'close'}));}\
+                             if(window.ipc){window.ipc.postMessage(JSON.stringify({cmd:'confirm_close',id:'close',token:window.__MDVIEW_IPC_TOKEN__}));}\
                            });\
                          }else if(window.ipc){\
-                           window.ipc.postMessage(JSON.stringify({cmd:'confirm_close',id:'close'}));\
+                           window.ipc.postMessage(JSON.stringify({cmd:'confirm_close',id:'close',token:window.__MDVIEW_IPC_TOKEN__}));\
                          }",
                     );
                 }
@@ -543,7 +559,7 @@ fn render_markdown_to_html(md: &str, base: Option<&str>) -> String {
         }
     };
     for (ev, _range) in Parser::new_ext(&md, opts).into_offset_iter() {
-        let ev = ev.into_static();
+        let ev = sanitize_event(ev.into_static());
         let opens_block = matches!(&ev, pulldown_cmark::Event::Start(tag) if top_block_kind(tag).is_some());
         if depth == 0 && opens_block && !buf.is_empty() {
             // Streams from our option set never do this; flush the stray
@@ -574,61 +590,26 @@ fn render_markdown_to_html(md: &str, base: Option<&str>) -> String {
         }
     }
     flush(&mut out, &mut buf, &mut blk_index, false);
-    let out = sanitize_html(out);
     let out = resolve_media_urls(out, base);
     let out = upgrade_image_links(out);
     let out = ensure_video_controls(out);
     wrap_tables(out)
 }
 
-/// Minimal sanitizer without extra crates: strip <script> blocks + javascript: URLs.
-/// Fully byte-based: the input routinely contains multi-byte UTF-8 and
-/// string slicing at non-char-boundaries would panic.
-fn sanitize_html(s: String) -> String {
-    fn find_ci(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-        if needle.is_empty() || from >= hay.len() {
-            return None;
-        }
-        hay[from..]
-            .windows(needle.len())
-            .position(|w| w.eq_ignore_ascii_case(needle))
-            .map(|p| from + p)
+/// Raw HTML is the only untrusted markup in the event stream: pulldown emits
+/// it verbatim (`Event::Html` / `Event::InlineHtml`) and the writer copies it
+/// through. Run every such event through the allow-list sanitizer before it
+/// reaches the writer; everything else is already generated by us.
+fn sanitize_event(ev: pulldown_cmark::Event<'static>) -> pulldown_cmark::Event<'static> {
+    use pulldown_cmark::{CowStr, Event};
+    fn clean(s: CowStr<'static>) -> CowStr<'static> {
+        CowStr::Boxed(sanitize::raw_html(&s).into_boxed_str())
     }
-    let mut b = s.into_bytes();
-    loop {
-        let Some(start) = find_ci(&b, b"<script", 0) else { break };
-        let after_open = b[start..]
-            .iter()
-            .position(|&c| c == b'>')
-            .map(|p| start + p + 1)
-            .unwrap_or(b.len());
-        match find_ci(&b, b"</script>", after_open.min(b.len())) {
-            Some(end_abs) => {
-                let end = (end_abs + "</script>".len()).min(b.len());
-                // The block wrapper around this content (.md-block, see the
-                // renderer) survives stripping, so the editor's block mapping
-                // stays aligned even when every byte of a block is dropped.
-                b.drain(start..end);
-            }
-            None => {
-                b.truncate(start);
-                break;
-            }
-        }
+    match ev {
+        Event::Html(s) => Event::Html(clean(s)),
+        Event::InlineHtml(s) => Event::InlineHtml(clean(s)),
+        other => other,
     }
-    // Neutralize javascript: hrefs (case-insensitive, byte-based).
-    let mut out: Vec<u8> = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if i + 11 <= b.len() && b[i..i + 11].eq_ignore_ascii_case(b"javascript:") {
-            out.extend_from_slice(b"#blocked:");
-            i += 11;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap_or_default()
 }
 
 pub(crate) fn truncate_str(s: &str, max_bytes: usize) -> &str {
@@ -662,6 +643,19 @@ fn ext_of(path: &str) -> String {
 
 fn is_doc_path(path: &str) -> bool {
     DOC_EXTS.iter().any(|e| *e == ext_of(path))
+}
+
+/// A document link must never launch a program or script in the OS handler.
+/// These extensions are refused outright; media and ordinary documents still
+/// open normally.
+const NEVER_OPEN_EXT: &[&str] = &[
+    "exe", "com", "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
+    "hta", "scr", "cpl", "msi", "msp", "jar", "lnk", "reg", "url", "pif", "msc", "gadget",
+    "application", "appref-ms", "inf", "iso", "img", "vhd", "vhdx", "dll", "sys", "drv",
+];
+
+fn is_launchable_path(path: &str) -> bool {
+    NEVER_OPEN_EXT.contains(&ext_of(path).as_str())
 }
 
 /// Unambiguous Windows-local: drive-letter path or backslash UNC.
@@ -855,8 +849,15 @@ fn resolve_media_urls(html: String, base: Option<&str>) -> String {
             let q = *attr.last().unwrap();
             if let Some(rel) = b[vs..].iter().position(|&c| c == q) {
                 let raw = String::from_utf8_lossy(&b[vs..vs + rel]).to_string();
-                // Only touch plausible URL-ish values, not in-page anchors.
-                let resolved = if raw.starts_with('#') {
+                let is_src = attr == b"src=\"".as_slice() || attr == b"src='".as_slice();
+                let url_use = if is_src { sanitize::UrlUse::Image } else { sanitize::UrlUse::Link };
+                // Markdown link/image destinations are not raw HTML, so the
+                // event-level sanitizer never saw them. Refuse scriptable and
+                // cross-origin-reading schemes here, for every src/href that
+                // reaches the page.
+                let resolved = if !sanitize::url_is_safe(&raw, url_use) {
+                    "#blocked".to_string()
+                } else if raw.starts_with('#') {
                     raw
                 } else {
                     let resolved = resolve_media_ref(&raw, base);
@@ -865,7 +866,6 @@ fn resolve_media_urls(html: String, base: Option<&str>) -> String {
                     // extensionless and Cloudflare-gated URLs included. This
                     // also avoids double-loading: WebView2 only ever sees the
                     // mdview.localhost URL, never the original.
-                    let is_src = attr == b"src=\"".as_slice() || attr == b"src='".as_slice();
                     if is_src && is_http_url(&resolved) && !is_mdview_serve(&resolved) {
                         to_fetch_url(&resolved)
                     } else {
@@ -1000,120 +1000,90 @@ fn is_mdview_serve(s: &str) -> bool {
     s.starts_with("http://mdview.localhost/") || s.starts_with("mdview.localhost/")
 }
 
-/* ===== Remote images: Chrome TLS/HTTP2 impersonation via wreq =====
+/* ===== Remote images: fetched by the app over rustls =====
    Remote <img> targets are rewritten to http://mdview.localhost/fetch?url=…
-   and WebView2 only ever sees that URL (no double loading). The handler
-   below fetches the original with wreq (BoringSSL, Chrome emulation) — this
-   is what lets extensionless and Cloudflare-gated image URLs through —
-   verifies the response really is an image, and streams it back.
+   and WebView2 only ever sees that URL (no double loading). The default build
+   fetches with ureq/rustls, verifies the response really is an image, and
+   streams it back. The old Chrome TLS impersonation (wreq/BoringSSL) cost
+   clang + NASM at build time and only bought the Cloudflare-gated subset, so
+   it now lives behind the off-by-default `tls-emulation` feature (§12). */
 
-   Two shared singletons instead of per-request state: one tokio runtime
-   (2 worker threads) and two clients (30s for images, 4s for link probes).
-   wreq is async-only; block_on() from the protocol-handler threads is what
-   wry's background thread pool calls us on. */
-fn remote_runtime() -> &'static tokio::runtime::Runtime {
-    static REMOTE_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    REMOTE_RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("remote fetch tokio runtime must build")
-    })
-}
+/// A realistic browser UA. Hosts that key on UA for images behave normally;
+/// what is lost is the TLS-fingerprint-gated subset, which the product accepts.
+#[cfg(not(feature = "tls-emulation"))]
+const IMAGE_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
 
-fn remote_client() -> Result<&'static wreq::Client, String> {
-    static REMOTE_CLIENT: OnceLock<wreq::Client> = OnceLock::new();
-    if let Some(c) = REMOTE_CLIENT.get() {
-        return Ok(c);
-    }
-    let c = wreq::Client::builder()
-        .emulation(wreq_util::Emulation::Chrome147)
-        .timeout(Duration::from_secs(30))
+#[cfg(not(feature = "tls-emulation"))]
+fn http_agent(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .max_redirects(5)
         .build()
-        .map_err(|e| format!("client build error: {e}"))?;
-    Ok(REMOTE_CLIENT.get_or_init(|| c))
+        .new_agent()
 }
 
-fn probe_client() -> Result<&'static wreq::Client, String> {
-    static PROBE_CLIENT: OnceLock<wreq::Client> = OnceLock::new();
-    if let Some(c) = PROBE_CLIENT.get() {
-        return Ok(c);
-    }
-    let c = wreq::Client::builder()
-        .emulation(wreq_util::Emulation::Chrome147)
-        .timeout(Duration::from_secs(4))
-        .build()
-        .map_err(|e| format!("client build error: {e}"))?;
-    Ok(PROBE_CLIENT.get_or_init(|| c))
+#[cfg(not(feature = "tls-emulation"))]
+fn image_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| http_agent(Duration::from_secs(30)))
 }
 
-/// Send a GET/HEAD with manual redirect handling: up to 5 hops, each joined
-/// against the previous URL (relative Location headers included). wreq does
-/// not follow redirects out of the box, and image CDNs love them.
-async fn send_with_redirects(client: &wreq::Client, url: &str, head: bool) -> Result<wreq::Response, String> {
-    let mut current = url.to_string();
-    for _ in 0..6 {
-        let resp = if head {
-            client.head(&current).send().await
-        } else {
-            client.get(&current).send().await
-        }
-        .map_err(|e| format!("request failed: {e}"))?;
-        let status = resp.status();
-        if status.as_u16() >= 300 && status.as_u16() < 400 {
-            let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
-                return Ok(resp);
-            };
-            let next = url::Url::parse(&current)
-                .and_then(|base| base.join(loc))
-                .map(|u| u.to_string())
-                .map_err(|e| format!("redirect join failed: {e}"))?;
-            current = next;
-            continue;
-        }
-        return Ok(resp);
-    }
-    Err("too many redirects".to_string())
+#[cfg(not(feature = "tls-emulation"))]
+fn probe_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| http_agent(Duration::from_secs(4)))
 }
 
-/// Fetch a remote image with Chrome impersonation. Single GET (redirects
-/// aside) — the response headers are checked *before* the body is read, so a
-/// non-image response is rejected without downloading anything.
+/// Fetch a remote image. The response headers are checked before the body is
+/// read, and the body is read with a hard cap, so a non-image or an oversized
+/// response costs no download. Any failure is an error, never a partial file.
+#[cfg(not(feature = "tls-emulation"))]
 fn fetch_remote_image(url: &str) -> Result<(String, Vec<u8>), String> {
-    let client = remote_client()?;
-    remote_runtime().block_on(async move {
-        let resp = send_with_redirects(client, url, false).await?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(format!("HTTP {status}"));
+    let mut resp = image_agent()
+        .get(url)
+        .header("User-Agent", IMAGE_UA)
+        .header("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+        .call()
+        .map_err(|e| format!("request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {status}"));
+    }
+    let ctype = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !ctype.starts_with("image/") {
+        return Err(format!("not an image: {ctype}"));
+    }
+    if let Some(len) = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        if len > MAX_MEDIA_BYTES {
+            return Err(format!("too large: {len} bytes"));
         }
-        let ctype = resp
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if !ctype.starts_with("image/") {
-            return Err(format!("not an image: {ctype}"));
-        }
-        if let Some(len) = resp
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-        {
-            if len > MAX_MEDIA_BYTES {
-                return Err(format!("too large: {len} bytes"));
-            }
-        }
-        let bytes = resp.bytes().await.map_err(|e| format!("read failed: {e}"))?;
-        if bytes.len() as u64 > MAX_MEDIA_BYTES {
-            return Err(format!("too large: {} bytes", bytes.len()));
-        }
-        let mime = ctype.split(';').next().unwrap_or(&ctype).trim().to_string();
-        Ok((mime, bytes.to_vec()))
-    })
+    }
+    let bytes = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_MEDIA_BYTES)
+        .read_to_vec()
+        .map_err(|e| format!("read failed: {e}"))?;
+    if bytes.is_empty() {
+        return Err("empty image".into());
+    }
+    let mime = ctype.split(';').next().unwrap_or(&ctype).trim().to_string();
+    Ok((mime, bytes))
+}
+
+#[cfg(feature = "tls-emulation")]
+fn fetch_remote_image(url: &str) -> Result<(String, Vec<u8>), String> {
+    impersonate::fetch_remote_image(url)
 }
 
 /// Create a fetch URL for the protocol handler.
@@ -1153,21 +1123,169 @@ fn probe_remote_link(url: &str) -> Option<String> {
     if !LINK_PROBE_NETWORK.load(Ordering::Relaxed) {
         return None;
     }
-    let client = probe_client().ok()?;
-    remote_runtime().block_on(async move {
-        let resp = send_with_redirects(client, url, true).await.ok()?;
-        let ctype = resp
-            .headers()
+    probe_content_type(url)
+}
+
+#[cfg(not(feature = "tls-emulation"))]
+fn probe_content_type(url: &str) -> Option<String> {
+    let resp = probe_agent()
+        .head(url)
+        .header("User-Agent", IMAGE_UA)
+        .header("Accept", "image/*,*/*;q=0.8")
+        .call()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let ctype = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ctype.starts_with("image/") {
+        Some(ctype.split(';').next().unwrap_or("").trim().to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(feature = "tls-emulation")]
+fn probe_content_type(url: &str) -> Option<String> {
+    impersonate::probe_content_type(url)
+}
+
+/// The opt-in Chrome TLS/HTTP2 impersonation path (feature `tls-emulation`).
+/// It is the pre-Phase-1 implementation, kept verbatim so the Cloudflare-gated
+/// image subset can be restored without rediscovering the redirect/limit
+/// handling. Never compiled into the shipping build.
+#[cfg(feature = "tls-emulation")]
+mod impersonate {
+    use super::*;
+
+    fn runtime() -> &'static tokio::runtime::Runtime {
+        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+        RT.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("remote fetch tokio runtime must build")
+        })
+    }
+
+    fn client(timeout: Duration) -> Result<wreq::Client, String> {
+        wreq::Client::builder()
+            .emulation(wreq_util::Emulation::Chrome147)
+            .timeout(timeout)
+            .build()
+            .map_err(|e| format!("client build error: {e}"))
+    }
+
+    fn image_client() -> Result<&'static wreq::Client, String> {
+        static C: OnceLock<wreq::Client> = OnceLock::new();
+        if let Some(c) = C.get() {
+            return Ok(c);
+        }
+        let c = client(Duration::from_secs(30))?;
+        Ok(C.get_or_init(|| c))
+    }
+
+    fn probe_client() -> Result<&'static wreq::Client, String> {
+        static C: OnceLock<wreq::Client> = OnceLock::new();
+        if let Some(c) = C.get() {
+            return Ok(c);
+        }
+        let c = client(Duration::from_secs(4))?;
+        Ok(C.get_or_init(|| c))
+    }
+
+    /// Up to five redirect hops, each joined against the previous URL
+    /// (relative Location headers included): wreq does not follow redirects
+    /// by itself, and image CDNs love them.
+    async fn send_with_redirects(
+        client: &wreq::Client,
+        url: &str,
+        head: bool,
+    ) -> Result<wreq::Response, String> {
+        let mut current = url.to_string();
+        for _ in 0..6 {
+            let resp = if head {
+                client.head(&current).send().await
+            } else {
+                client.get(&current).send().await
+            }
+            .map_err(|e| format!("request failed: {e}"))?;
+            let status = resp.status();
+            if status.as_u16() >= 300 && status.as_u16() < 400 {
+                let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
+                    return Ok(resp);
+                };
+                current = url::Url::parse(&current)
+                    .and_then(|base| base.join(loc))
+                    .map(|u| u.to_string())
+                    .map_err(|e| format!("redirect join failed: {e}"))?;
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err("too many redirects".to_string())
+    }
+
+    fn content_type(resp: &wreq::Response) -> String {
+        resp.headers()
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
-            .to_ascii_lowercase();
-        if ctype.starts_with("image/") {
-            Some(ctype.split(';').next().unwrap_or("").trim().to_string())
-        } else {
-            None
-        }
-    })
+            .to_ascii_lowercase()
+    }
+
+    pub fn fetch_remote_image(url: &str) -> Result<(String, Vec<u8>), String> {
+        let client = image_client()?;
+        runtime().block_on(async move {
+            let resp = send_with_redirects(client, url, false).await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(format!("HTTP {status}"));
+            }
+            let ctype = content_type(&resp);
+            if !ctype.starts_with("image/") {
+                return Err(format!("not an image: {ctype}"));
+            }
+            if let Some(len) = resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                if len > MAX_MEDIA_BYTES {
+                    return Err(format!("too large: {len} bytes"));
+                }
+            }
+            let bytes = resp.bytes().await.map_err(|e| format!("read failed: {e}"))?;
+            if bytes.len() as u64 > MAX_MEDIA_BYTES {
+                return Err(format!("too large: {} bytes", bytes.len()));
+            }
+            let mime = ctype.split(';').next().unwrap_or(&ctype).trim().to_string();
+            Ok((mime, bytes.to_vec()))
+        })
+    }
+
+    pub fn probe_content_type(url: &str) -> Option<String> {
+        let client = probe_client().ok()?;
+        runtime().block_on(async move {
+            let resp = send_with_redirects(client, url, true).await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let ctype = content_type(&resp);
+            if ctype.starts_with("image/") {
+                Some(ctype.split(';').next().unwrap_or("").trim().to_string())
+            } else {
+                None
+            }
+        })
+    }
 }
 
 /// Markdown links whose target *is* an image must render as one (extension
@@ -1177,6 +1295,8 @@ fn probe_remote_link(url: &str) -> Option<String> {
 #[derive(Clone, Copy, PartialEq)]
 enum LinkKind {
     Image,
+    Video,
+    Audio,
     NotImage,
     Unknown,
 }
@@ -1186,12 +1306,12 @@ fn link_kind_of(url: &str) -> LinkKind {
     let last = path.rsplit('/').next().unwrap_or(path);
     match ext_of(last).as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" | "avif" => LinkKind::Image,
-        "html" | "htm" | "xhtml" | "pdf" | "mp4" | "m4v" | "webm" | "mov" | "ogv" | "mp3" | "wav"
-        | "ogg" | "zip" | "tar" | "gz" | "rar" | "7z" | "exe" | "msi" | "css" | "js" | "mjs" | "cjs"
-        | "json" | "xml" | "csv" | "md" | "markdown" | "txt" | "yaml" | "yml" | "toml" | "wasm"
-        | "woff" | "woff2" | "ttf" | "otf" | "dmg" | "iso" | "apk" | "deb" | "rpm" => {
-            LinkKind::NotImage
-        }
+        "mp4" | "m4v" | "webm" | "mov" | "ogv" => LinkKind::Video,
+        "mp3" | "wav" | "ogg" | "m4a" | "aac" | "flac" | "opus" => LinkKind::Audio,
+        "html" | "htm" | "xhtml" | "pdf" | "zip" | "tar" | "gz" | "rar" | "7z" | "exe" | "msi"
+        | "css" | "js" | "mjs" | "cjs" | "json" | "xml" | "csv" | "md" | "markdown" | "txt"
+        | "yaml" | "yml" | "toml" | "wasm" | "woff" | "woff2" | "ttf" | "otf" | "dmg" | "iso"
+        | "apk" | "deb" | "rpm" => LinkKind::NotImage,
         _ => LinkKind::Unknown,
     }
 }
@@ -1366,21 +1486,25 @@ fn upgrade_image_links(html: String) -> String {
         return html;
     }
     // Decide per anchor.
-    let mut decisions: Vec<Option<bool>> = Vec::with_capacity(anchors.len()); // true = upgrade
+    #[derive(Clone, Copy, PartialEq)]
+    enum Upgrade {
+        Image,
+        Video,
+        Audio,
+    }
+    let mut decisions: Vec<Option<Upgrade>> = Vec::with_capacity(anchors.len());
     let mut probe_idx: Vec<usize> = Vec::new();
     for a in &anchors {
         let inner_too_big = a.inner.len() > 400 || a.inner.contains('<');
         if !is_http_url(&a.href) || inner_too_big {
-            decisions.push(Some(false));
+            decisions.push(None);
             continue;
         }
         match link_kind_of(&a.href) {
-            LinkKind::Image => {
-                decisions.push(Some(true));
-            }
-            LinkKind::NotImage => {
-                decisions.push(Some(false));
-            }
+            LinkKind::Image => decisions.push(Some(Upgrade::Image)),
+            LinkKind::Video => decisions.push(Some(Upgrade::Video)),
+            LinkKind::Audio => decisions.push(Some(Upgrade::Audio)),
+            LinkKind::NotImage => decisions.push(None),
             LinkKind::Unknown => {
                 decisions.push(None);
                 probe_idx.push(decisions.len() - 1);
@@ -1408,28 +1532,46 @@ fn upgrade_image_links(html: String) -> String {
         }
     }
     for &idx in &probe_idx {
-        decisions[idx] = Some(results.get(&idx).copied().unwrap_or(false));
+        if results.get(&idx).copied().unwrap_or(false) {
+            decisions[idx] = Some(Upgrade::Image);
+        }
     }
     // Rebuild the document in one pass over segments.
     let mut out = String::with_capacity(html.len() + 64);
     let mut cursor = 0usize;
     for (idx, a) in anchors.iter().enumerate() {
-        if decisions[idx] != Some(true) {
-            continue;
-        }
+        let Some(upgrade) = decisions[idx] else { continue };
         out.push_str(&html[cursor..a.start]);
-        let alt = strip_tags(&a.inner);
-        let alt = alt.trim();
-        let alt: String = alt
-            .chars()
-            .take(160)
-            .map(|c| if c == '"' { '\'' } else { c })
-            .collect();
-        out.push_str("<img src=\"");
-        out.push_str(&to_fetch_url(&a.href));
-        out.push_str("\" alt=\"");
-        out.push_str(&alt);
-        out.push_str("\">");
+        match upgrade {
+            Upgrade::Image => {
+                let alt = strip_tags(&a.inner);
+                let alt = alt.trim();
+                let alt: String = alt
+                    .chars()
+                    .take(160)
+                    .map(|c| if c == '"' { '\'' } else { c })
+                    .collect();
+                out.push_str("<img src=\"");
+                out.push_str(&to_fetch_url(&a.href));
+                out.push_str("\" alt=\"");
+                out.push_str(&alt);
+                out.push_str("\">");
+            }
+            Upgrade::Video | Upgrade::Audio => {
+                // Media links get an inline player (§6.6). No JS upgrades
+                // these: a markdown link that names a media file *is* the
+                // player request.
+                let tag = if upgrade == Upgrade::Video { "video" } else { "audio" };
+                out.push('<');
+                out.push_str(tag);
+                out.push_str(" controls preload=\"metadata\" src=\"");
+                out.push_str(&a.href);
+                out.push_str("\">");
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+            }
+        }
         cursor = a.end;
     }
     if cursor == 0 {
@@ -1597,6 +1739,13 @@ fn handle_ipc(body: &str, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) {
         Ok(v) => v,
         Err(_) => return,
     };
+    // Capability check first, before any command is even named. The token is
+    // generated per launch and injected into the app's own bootstrap script;
+    // document markup never sees it because raw HTML is sanitized and cannot
+    // execute. A message without the exact token is not from our page.
+    if !ipc_authorized(&v) {
+        return;
+    }
     // `id` is the bridge's request-correlation key — it is NOT a document id.
     // Payload keys must never carry `id` (see `doc_id` below); if one ever
     // does, the answer is routed to a nonexistent pending entry and the JS
@@ -1634,6 +1783,9 @@ fn handle_ipc(body: &str, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) {
         }
         "read_file" => {
             let path = v.get("path").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            // A pasted/typed path is a user action: it becomes an open root,
+            // so links inside the opened document can reach its neighbours.
+            grant_open_root(&path);
             let p2 = proxy.clone();
             std::thread::spawn(move || {
                 send_ipc_result(&p2, &id, read_file_limited(&path, MAX_MD_BYTES));
@@ -1667,6 +1819,12 @@ fn handle_ipc(body: &str, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) {
             std::thread::spawn(move || {
                 let res: Result<String, String> = (|| {
                     let path = decode_local_media_url(&url).ok_or("bad link".to_string())?;
+                    // Confinement: a link in a document may only open files in
+                    // a folder the user actually opened. Without this, one
+                    // crafted link can launch or read anything on disk.
+                    if !path_is_within_open_roots(&path) {
+                        return Err("blocked: outside the document's folder".into());
+                    }
                     if is_doc_path(&path) {
                         let text = read_file_limited(&path, MAX_MD_BYTES)?;
                         Ok(serde_json::to_string(&json!({
@@ -1677,6 +1835,9 @@ fn handle_ipc(body: &str, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) {
                         }))
                         .unwrap_or_default())
                     } else {
+                        if is_launchable_path(&path) {
+                            return Err("blocked: document links cannot launch programs".into());
+                        }
                         open_external(&path);
                         Ok("{\"opened\":true}".to_string())
                     }
@@ -1738,6 +1899,11 @@ fn handle_ipc(body: &str, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) {
                     r.map_err(|e| e.to_string())
                 })
                 .and_then(|d| serde_json::to_string(&d).map_err(|e| e.to_string()));
+            if res.is_ok() {
+                // A saved document's base is where the user opened it; links
+                // in it stay confined to that folder after a restart too.
+                grant_open_root(&base);
+            }
             send_ipc_result(&proxy, &id, res);
         }
         "open_document" => {
@@ -1863,6 +2029,28 @@ fn handle_ipc(body: &str, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) {
     }
 }
 
+/// Per-launch capability for the IPC bridge. `RandomState` is seeded from the
+/// OS, so two hashes of fixed constants yield 128 unpredictable bits without a
+/// new dependency. It is not a cryptographic secret; it is an unguessable,
+/// unreadable-from-markup value that closes the "document markup drives IPC"
+/// path.
+fn ipc_token() -> &'static str {
+    static TOKEN: OnceLock<String> = OnceLock::new();
+    TOKEN.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut a = std::collections::hash_map::RandomState::new().build_hasher();
+        a.write_u64(0x9e37_79b9_7f4a_7c15);
+        let mut b = std::collections::hash_map::RandomState::new().build_hasher();
+        b.write_u64(0xd1b5_4a32_d192_ed03);
+        format!("{:016x}{:016x}", a.finish(), b.finish())
+    })
+}
+
+/// The whole authority check for one IPC message, in one place.
+fn ipc_authorized(v: &serde_json::Value) -> bool {
+    v.get("token").and_then(|t| t.as_str()) == Some(ipc_token())
+}
+
 fn send_ipc_result(
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
     id: &str,
@@ -1881,6 +2069,63 @@ fn send_ipc_result(
         ),
     };
     let _ = proxy.send_event(UserEvent::IpcEval(js));
+}
+
+/// Directories the user has actually opened content from. A local link inside
+/// a document may only reach into these roots (or their three parent levels,
+/// mirroring `resolve_file_ref`), so document content can never make the app
+/// read or launch an arbitrary file elsewhere on disk. Grants come exclusively
+/// from user-initiated opens: argv, OS drag-drop, the file picker, a pasted
+/// path that the page asked us to read, and every tab Rust opens itself.
+static OPEN_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+const MAX_OPEN_ROOTS: usize = 32;
+
+/// Record the directory a user just opened something from. Only that
+/// directory is granted: links may reach files the document's author could
+/// reasonably ship next to the document, and nothing above it. The path is
+/// canonicalised so a symlink cannot make a granted folder alias another one.
+fn grant_open_root(path_or_dir: &str) {
+    if path_or_dir.contains("://") {
+        return;
+    }
+    let p = Path::new(path_or_dir.trim());
+    let dir = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| normalize_path(dir));
+    let Ok(mut roots) = OPEN_ROOTS.lock() else { return };
+    if dir.as_os_str().is_empty() || roots.iter().any(|r| r == &dir) {
+        return;
+    }
+    roots.push(dir);
+    if roots.len() > MAX_OPEN_ROOTS {
+        roots.remove(0);
+    }
+}
+
+/// Comparison key for a path. Windows paths are case-insensitive and accept
+/// both separators; other platforms compare exactly. `canonicalize` supplies a
+/// `\\?\` prefix on Windows, which both sides of the comparison share.
+fn path_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let s = s.trim_end_matches('/').to_string();
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s
+    }
+}
+
+/// True when `target` sits inside a granted root. Canonicalising the target
+/// resolves symlinks before the check, and the separator boundary stops
+/// `C:\docs2` from matching a grant for `C:\docs`.
+fn path_is_within_open_roots(target: &str) -> bool {
+    let raw = Path::new(target.trim());
+    let target = std::fs::canonicalize(raw).unwrap_or_else(|_| normalize_path(raw));
+    let t = path_key(&target);
+    let Ok(roots) = OPEN_ROOTS.lock() else { return false };
+    roots.iter().any(|root| {
+        let r = path_key(root);
+        t == r || t.starts_with(&format!("{r}/"))
+    })
 }
 
 fn read_file_limited(path: &str, max: usize) -> Result<String, String> {
@@ -1982,7 +2227,10 @@ fn read_path_as_doc(path: &PathBuf) -> Option<InitialDoc> {
     let s = path.to_string_lossy().to_string();
     read_file_limited(&s, MAX_MD_BYTES)
         .ok()
-        .map(|text| InitialDoc { name: short_name(&s), text, base: parent_dir_of(&s), source: s.clone() })
+        .map(|text| {
+            grant_open_root(&s);
+            InitialDoc { name: short_name(&s), text, base: parent_dir_of(&s), source: s.clone() }
+        })
 }
 
 /* ============ paths -> docs (drops / clipboard / file dialog) ============ */
@@ -2023,6 +2271,7 @@ fn push_doc(p: &Path, docs: &mut Vec<DocPayload>) {
         return;
     }
     if let Ok(text) = read_file_limited(&s, MAX_MD_BYTES) {
+        grant_open_root(&s);
         docs.push(DocPayload { text, name: short_name(&s), base: parent_dir_of(&s), source: s.clone() });
     }
 }
@@ -2215,6 +2464,7 @@ fn build_html(initial: &InitialDoc) -> String {
         .replacen("__MDVIEW_HLJS_JS__", &hljs_js(), 1)
         .replacen("__MDVIEW_HLJS_LIGHT_CSS__", include_str!("../frontend/vendor/hljs-light.css"), 1)
         .replacen("__MDVIEW_HLJS_DARK_CSS__", &scope_css(include_str!("../frontend/vendor/hljs-dark.css"), "html.dark"), 1)
+        .replace("__MDVIEW_IPC_TOKEN__", ipc_token())
 }
 
 /// highlight.js is vendored (gzipped, ~43KB) and inlined: code highlighting
@@ -2346,6 +2596,91 @@ mod tests {
         let html = render_markdown_to_html(&md, Some(&base));
         std::fs::write(&out, &html).expect("fixture output must be writable");
         eprintln!("fixture: {} -> {} ({} bytes)", md_path, out, html.len());
+    }
+
+    #[test]
+    fn ipc_requires_the_launch_token() {
+        // The exact payload an injected handler could post: no token, a wrong
+        // token, a null token, and the real one.
+        assert!(!ipc_authorized(&json!({ "cmd": "read_file", "path": "C:/x" })));
+        assert!(!ipc_authorized(&json!({ "cmd": "read_file", "token": "deadbeef" })));
+        assert!(!ipc_authorized(&json!({ "cmd": "read_file", "token": null })));
+        assert!(!ipc_authorized(&json!({ "cmd": "read_file", "token": 5 })));
+        assert!(ipc_authorized(&json!({ "cmd": "read_file", "token": ipc_token() })));
+    }
+
+    #[test]
+    fn local_links_are_confined_to_opened_folders() {
+        let dir = std::env::temp_dir().join(format!(
+            "mdview-roots-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(dir.join("paper")).unwrap();
+        std::fs::create_dir_all(dir.join("figures")).unwrap();
+        let doc = dir.join("paper").join("paper.md");
+        let fig = dir.join("figures").join("fig1.png");
+        std::fs::write(&doc, "# x").unwrap();
+        std::fs::write(&fig, b"png").unwrap();
+        let doc_s = doc.to_string_lossy().to_string();
+        let fig_s = fig.to_string_lossy().to_string();
+        assert!(!path_is_within_open_roots(&fig_s), "ungranted folder must be closed");
+        grant_open_root(&doc_s);
+        assert!(!path_is_within_open_roots(&fig_s), "only the document's own folder is granted");
+        // A sibling file in the same folder is open; anything outside is not.
+        let same = dir.join("paper").join("notes.txt");
+        std::fs::write(&same, "x").unwrap();
+        assert!(path_is_within_open_roots(&same.to_string_lossy()));
+        assert!(!path_is_within_open_roots("C:\\Windows\\win.ini"));
+        // A prefix-sharing neighbour directory must not inherit the grant.
+        let evil = dir.with_file_name(format!(
+            "{}-evil\\x.md",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
+        assert!(!path_is_within_open_roots(&evil.to_string_lossy()));
+    }
+
+    #[test]
+    fn document_links_cannot_launch_programs() {
+        for p in [
+            "C:\\docs\\payload.exe",
+            "C:\\docs\\run.bat",
+            "C:\\docs\\run.cmd",
+            "C:\\docs\\x.ps1",
+            "C:\\docs\\x.vbs",
+            "C:\\docs\\x.js",
+            "C:\\docs\\x.hta",
+            "C:\\docs\\x.msi",
+            "C:\\docs\\x.lnk",
+            "C:\\docs\\x.scr",
+            "C:\\docs\\x.reg",
+            "C:\\docs\\x.jar",
+        ] {
+            assert!(is_launchable_path(p), "must be refused: {p}");
+        }
+        for p in ["C:\\docs\\a.pdf", "C:\\docs\\a.mp4", "C:\\docs\\a.png", "C:\\docs\\a.md"] {
+            assert!(!is_launchable_path(p), "must stay openable: {p}");
+        }
+    }
+
+    #[test]
+    fn page_carries_a_launch_token() {
+        let html = build_html(&InitialDoc {
+            name: String::new(),
+            text: String::new(),
+            base: String::new(),
+            source: String::new(),
+        });
+        assert!(!html.contains("__MDVIEW_IPC_TOKEN__"), "placeholder left in page");
+        let token = ipc_token();
+        assert_eq!(token.len(), 32);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(html.contains(token), "launch token not injected");
+        // Stable within a launch: every page build gets the same capability.
+        assert_eq!(token, ipc_token());
     }
 
     #[test]
@@ -2610,21 +2945,68 @@ mod tests {
     #[test]
     fn render_strips_scripts() {
         let html = render_markdown_to_html("# hi\n\n<script>alert(1)</script>\n\n[text](javascript:alert(1))", None);
-        assert!(!html.to_lowercase().contains("<script"));
-        assert!(!html.contains("javascript:"));
+        assert!(!html.to_lowercase().contains("<script"), "{html}");
+        assert!(!html.contains("javascript:"), "{html}");
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"), "{html}");
         assert!(html.contains("hi"));
+    }
+
+    #[test]
+    fn hostile_raw_html_is_inert_end_to_end() {
+        // The five payloads that drove the Phase 0 finding, through the real
+        // renderer: no tag, no handler, no scriptable URL survives.
+        let payloads = [
+            r#"<img src=x onerror="window.__pwn=1">"#,
+            r#"<img src=x onerror="window.ipc.postMessage('x')">"#,
+            r#"<iframe srcdoc="&lt;script&gt;parent.ipc.postMessage('x')&lt;/script&gt;"></iframe>"#,
+            r#"<a href="java&#x73;cript:alert(1)">x</a>"#,
+            r#"<script>window.__pwn=2</script>"#,
+            r#"<svg onload="window.__pwn=3"><circle/></svg>"#,
+            r#"<object data="javascript:alert(1)"></object>"#,
+            r##"<a href="#x" onclick="window.__pwn=4">x</a>"##,
+        ];
+        for p in payloads {
+            let html = render_markdown_to_html(p, None);
+            let low = html.to_ascii_lowercase();
+            for bad in [
+                "<script", "<iframe", "<object", "<svg", "onerror=\"", "onclick=\"", "onload=\"",
+                "srcdoc=\"", "href=\"javascript:", "src=\"javascript:",
+            ] {
+                assert!(!low.contains(bad), "payload leaked {bad}: {p} -> {html}");
+            }
+        }
+    }
+
+    #[test]
+    fn raw_html_allow_list_renders_only_five_tags() {
+        let html = render_markdown_to_html(
+            "<br><hr><details open><summary>s</summary>body</details><img src=\"a.png\" alt=\"a\"><a href=\"https://e.x\" title=\"t\">link</a>",
+            None,
+        );
+        assert!(html.contains("<br>"), "{html}");
+        assert!(html.contains("<hr>"), "{html}");
+        assert!(html.contains("<details open>"), "{html}");
+        assert!(html.contains("<img src=\"a.png\" alt=\"a\">"), "{html}");
+        assert!(html.contains("<a href=\"https://e.x\" title=\"t\">link</a>"), "{html}");
+        // summary is not in the allow-list
+        assert!(html.contains("&lt;summary&gt;s&lt;/summary&gt;"), "{html}");
     }
 
     #[test]
     fn media_urls_resolve_against_http_base() {
         let base = "https://raw.githubusercontent.com/u/r/refs/heads/main/README.md";
-        let html = render_markdown_to_html("![a](./demo.gif)\n\n![b](../x/y.png)\n\n![c](/root.png)\n\n![d](https://x.io/i.png)\n\n<video src=\"clip.mp4\"></video>", Some(base));
+        let html = render_markdown_to_html(
+            "![a](./demo.gif)\n\n![b](../x/y.png)\n\n![c](/root.png)\n\n![d](https://x.io/i.png)\n\n[clip](./clip.mp4)\n\n[song](./a.mp3)",
+            Some(base),
+        );
         assert!(html.contains("https://raw.githubusercontent.com/u/r/refs/heads/main/demo.gif"), "{}", html);
         assert!(html.contains("https://raw.githubusercontent.com/u/r/refs/heads/x/y.png"), "{}", html);
         assert!(html.contains("https://raw.githubusercontent.com/root.png"), "{}", html);
         assert!(html.contains("https://x.io/i.png"), "{}", html);
-        assert!(html.contains("https://raw.githubusercontent.com/u/r/refs/heads/main/clip.mp4"), "{}", html);
         assert!(html.contains("<video controls"), "{}", html);
+        assert!(html.contains("src=\"https://raw.githubusercontent.com/u/r/refs/heads/main/clip.mp4\""), "{}", html);
+        assert!(html.contains("<audio controls"), "{}", html);
+        assert!(html.contains("src=\"https://raw.githubusercontent.com/u/r/refs/heads/main/a.mp3\""), "{}", html);
     }
 
     #[test]
@@ -2744,7 +3126,8 @@ mod tests {
         assert!(html.contains("🌍"));
         assert!(!html.to_lowercase().contains("<script"));
         assert!(html.contains("https://x.io/u/r/main/img/"), "{}", html);
-        assert!(html.contains("<video controls"));
+        // Raw <video> is outside the allow-list; the markup is literal text.
+        assert!(html.contains("&lt;video src=&quot;v.mp4&quot;&gt;"), "{}", html);
     }
 
     /* ================= block spans (editor mapping) ================= */

@@ -12,17 +12,22 @@ license = "MIT"
 tao = "0.37"
 wry = "0.57"
 pulldown-cmark = "0.13"
+# Spec tokenizer for the raw-HTML allow-list sanitizer (Phase 0). Only the
+# tokenizer is used; no DOM is built. Pure Rust, already in the lock graph.
+html5ever = "0.39"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+## Default build: one HTTP stack, no C++ TLS, no clang/NASM at build time.
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+# Escape hatch, off by default: Chrome TLS/HTTP2 impersonation for the
+# Cloudflare-gated image subset. It needs clang (bindgen) and NASM (BoringSSL)
+# on the build machine, which is why it is not part of the shipping build.
+wreq = { version = "0.16", optional = true }
+wreq-util = { version = "0.2", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
+
 http = "1"
 url = "2"
-# Remote images: fetched by the app with Chrome TLS/HTTP2 impersonation so
-# extensionless and Cloudflare-gated image URLs load. BoringSSL -> btls-sys
-# needs NASM at *build* time only; nothing of it ships in the app binary.
-tokio = { version = "1", features = ["rt-multi-thread"] }
-wreq = "0.16"
-wreq-util = "0.2"
 # Internal document database: compressed markdown + FTS5 search + SimHash.
 # Bundled so the app ships one SQLite build and never depends on the OS copy.
 rusqlite = { version = "0.42", features = ["bundled"] }
@@ -32,6 +37,13 @@ miniz_oxide = { version = "0.9", default-features = false, features = ["with-all
 global-hotkey = "0.8"
 tray-icon = "0.25"
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_Foundation"] }
+
+[features]
+default = []
+# Bring back the pre-Phase-1 fetch path (Chrome TLS fingerprint via
+# wreq/BoringSSL) for the image subset §12 accepts losing. Off by default so a
+# plain `cargo build` needs only rustup + MSVC.
+tls-emulation = ["dep:wreq", "dep:wreq-util", "dep:tokio"]
 
 [profile.release]
 opt-level = "z"

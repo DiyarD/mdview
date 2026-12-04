@@ -482,12 +482,33 @@ corpus, not a toy fixture:
 - **Exit:** hostile fixtures cannot invoke any IPC command, and the tests that prove it fail if the
   sanitizer is reverted to the current blacklist.
 
+**Status (2026-12-04).** `src/sanitize.rs` tokenizes raw HTML with html5ever and re-emits only
+`br`, `img`, `hr`, `details`, `a` (with per-tag attribute filters and a URL scheme allow-list);
+everything else becomes literal text. `sanitize_event` applies it to `Event::Html`/`Event::InlineHtml`
+before the writer, so fenced code (including `html`) is untouched. IPC now requires a per-launch
+128-bit token that only the app's own bootstrap script holds, `open_path`/`read_file` are confined to
+folders the user actually opened, and document links cannot launch executables or scripts.
+Proof: `node tools/test-sanitizer.js` renders the hostile fixtures through the real Rust renderer,
+inserts them with `innerHTML` in headless Chrome, and fails unless a control page demonstrates that
+the probe detects execution. Unit coverage lives in `sanitize`'s tests plus
+`hostile_raw_html_is_inert_end_to_end`, `ipc_requires_the_launch_token`,
+`local_links_are_confined_to_opened_folders`, and `document_links_cannot_launch_programs`.
+
 ### Phase 1 — Kill the build-chain dependency (days)
 - Replace `wreq`/`wreq-util` with `ureq` (rustls) for both the remote-image fetch and the
   ambiguous-link HEAD probe (`probe_remote_link`); keep a feature flag so the emulation can come back.
 - Remove `btls`, `tokio-btls`, `btls-sys`, `bindgen` from the tree.
 - **Exit:** `cargo build --release` succeeds on a machine with only rustup + MSVC (no clang, no NASM);
   exe measurably smaller; build time measurably lower. Document the Cloudflare-image regression.
+
+**Status (2026-12-04).** `wreq`/`wreq-util`/`btls`/`tokio-btls`/`btls-sys`/`bindgen` are out of the
+default graph; remote images and the ambiguous-link probe use `ureq` + rustls with a browser
+`User-Agent`, capped bodies, and redirect limits. With only rustup and MSVC on `PATH` (verified absent:
+`nasm`, `clang`, `LIBCLANG_PATH`), `cargo build --release --bin mdview` finished in 49.8 s and produced
+a 5,926,400-byte exe (5.65 MB) versus the 8.75 MB baseline. The pre-Phase-1 fetcher is preserved behind
+the off-by-default `tls-emulation` feature for the §12 Cloudflare subset; a plain build never touches
+clang or NASM. Regression: images served only to a Chrome TLS fingerprint now fail to load and surface
+the normal fetch error instead of a silently wrong image.
 
 ### Phase 2 — Shrink the asset budget (days–weeks)
 - Move highlighting from `hljs` to Rust (`syntect` + `two-face` grammars, trimmed syntax set) — the

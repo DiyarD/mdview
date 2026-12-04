@@ -601,6 +601,11 @@
 "use strict";
 window.__MDVIEW_INITIAL__ = __MDVIEW_INITIAL_JSON__;
 window.__MDVIEW_PREFS__ = __MDVIEW_PREFS_JSON__;
+// Per-launch capability for the IPC bridge. Rust refuses any message without
+// it, so markup injected into a document (which can never execute) has no
+// path to file/database commands even if a future sanitizer regression
+// reintroduces an event handler. Assigned by Rust at page build time.
+window.__MDVIEW_IPC_TOKEN__ = "__MDVIEW_IPC_TOKEN__";
 // Rust serves the app's own vendored assets over the custom protocol (the
 // view has an opaque origin, so nothing resolves relatively).
 const MDVIEW_ASSET = "http://mdview.localhost/asset/";
@@ -676,7 +681,7 @@ function rust(cmd, payload){
     if(!useIpc()){ reject(new Error("no-rust-ipc")); return; }
     const id = "r"+(++reqSeq);
     pending.set(id,{resolve,reject,cmd});
-    window.ipc.postMessage(JSON.stringify(Object.assign({cmd,id},payload)));
+    window.ipc.postMessage(JSON.stringify(Object.assign({cmd,id},payload,{token:window.__MDVIEW_IPC_TOKEN__})));
   });
 }
 window.__mdview_ipc_result = function(id, ok, data){
