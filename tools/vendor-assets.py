@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compress the compressible vendored assets in place (gzip level 9).
 
-Mermaid/KaTeX/hljs are stored gzipped inside the binary and inflated by Rust
+Mermaid/KaTeX are stored gzipped inside the binary and inflated by Rust
 on demand (see gunzip() in src/main.rs). Fonts (.woff2) are already
 deflate-resistant and are left alone — compressing them makes them bigger.
 Run after updating any vendor file, then rebuild.
@@ -18,7 +18,6 @@ TARGETS = [
     ("mermaid/mermaid.min.js", True),
     ("katex/katex.min.js", True),
     ("katex/katex.min.css", True),
-    ("hljs.min.js", True),
 ]
 
 

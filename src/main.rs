@@ -22,6 +22,7 @@ use wry::{DragDropEvent, NewWindowResponse, PageLoadEvent, WebViewBuilder};
 
 mod appicon;
 mod db;
+mod highlight;
 mod sanitize;
 
 const SINGLE_ADDR: &str = "127.0.0.1:17842";
@@ -543,6 +544,12 @@ fn render_markdown_to_html(md: &str, base: Option<&str>) -> String {
     let mut depth: i32 = 0;
     let mut top_open = 0usize;
     let mut blk_index = 0usize;
+    // Phase 2: a fenced block's single Text event is rewritten to highlighted
+    // HTML before the writer sees it. Start/End stay pulldown's, so the
+    // <pre><code class="language-…"> wrapper and block boundaries are
+    // untouched; only the text inside changes representation.
+    let mut fence_lang: Option<String> = None;
+    let mut in_fence = false;
     let flush = |out: &mut String, buf: &mut Vec<pulldown_cmark::Event<'_>>, blk_index: &mut usize, wrapped: bool| {
         if buf.is_empty() {
             return;
@@ -559,12 +566,35 @@ fn render_markdown_to_html(md: &str, base: Option<&str>) -> String {
         }
     };
     for (ev, _range) in Parser::new_ext(&md, opts).into_offset_iter() {
-        let ev = sanitize_event(ev.into_static());
+        let mut ev = sanitize_event(ev.into_static());
+        if let pulldown_cmark::Event::Start(pulldown_cmark::Tag::CodeBlock(kind)) = &ev {
+            in_fence = true;
+            fence_lang = match kind {
+                pulldown_cmark::CodeBlockKind::Fenced(info) => info
+                    .split_whitespace()
+                    .next()
+                    .map(|s| s.to_ascii_lowercase()),
+                pulldown_cmark::CodeBlockKind::Indented => None,
+            };
+        }
+        if in_fence {
+            if let (Some(lang), pulldown_cmark::Event::Text(code)) = (fence_lang.as_deref(), &ev) {
+                if let highlight::Highlighted::Html(h) = highlight::highlight(code, lang) {
+                    ev = pulldown_cmark::Event::Html(pulldown_cmark::CowStr::Boxed(
+                        h.into_boxed_str(),
+                    ));
+                }
+            }
+        }
         let opens_block = matches!(&ev, pulldown_cmark::Event::Start(tag) if top_block_kind(tag).is_some());
         if depth == 0 && opens_block && !buf.is_empty() {
             // Streams from our option set never do this; flush the stray
             // buffer rather than losing its bytes.
             flush(&mut out, &mut buf, &mut blk_index, false);
+        }
+        if matches!(&ev, pulldown_cmark::Event::End(pulldown_cmark::TagEnd::CodeBlock)) {
+            in_fence = false;
+            fence_lang = None;
         }
         match &ev {
             pulldown_cmark::Event::Start(_) => depth += 1,
@@ -2461,44 +2491,11 @@ fn build_html(initial: &InitialDoc) -> String {
     template
         .replacen("__MDVIEW_INITIAL_JSON__", &init_json, 1)
         .replacen("__MDVIEW_PREFS_JSON__", &load_prefs_json(), 1)
-        .replacen("__MDVIEW_HLJS_JS__", &hljs_js(), 1)
-        .replacen("__MDVIEW_HLJS_LIGHT_CSS__", include_str!("../frontend/vendor/hljs-light.css"), 1)
-        .replacen("__MDVIEW_HLJS_DARK_CSS__", &scope_css(include_str!("../frontend/vendor/hljs-dark.css"), "html.dark"), 1)
+        .replacen("__MDVIEW_CODE_CSS__", include_str!("../frontend/code-highlight.css"), 1)
+        // Harness-only seam: a test driver injects fixture shims here; the
+        // shipped page has nothing to add before boot().
+        .replacen("__MDVIEW_BOOT_SCRIPT__", "", 1)
         .replace("__MDVIEW_IPC_TOKEN__", ipc_token())
-}
-
-/// highlight.js is vendored (gzipped, ~43KB) and inlined: code highlighting
-/// works fully offline with zero CDN dependence and zero load flash.
-fn hljs_js() -> String {
-    // `</script` inside the bundle would prematurely close our inline tag;
-    // `<\/script` is identical semantics in both JS strings and regexes.
-    String::from_utf8(gunzip(include_bytes!(
-        "../frontend/vendor/hljs.min.js.gz"
-    ))
-    .expect("vendored hljs.min.js.gz must inflate"))
-    .expect("hljs bundle is utf-8")
-    .replace("</script", "<\\/script")
-}
-
-/// Prefix every rule's selectors with a scope (e.g. `html.dark`), so the
-/// dark theme applies purely by class — no stylesheet toggling needed.
-fn scope_css(css: &str, scope: &str) -> String {
-    let mut out = String::with_capacity(css.len() + 256);
-    for chunk in css.split('}') {
-        if let Some(pos) = chunk.find('{') {
-            let (sel, decl) = chunk.split_at(pos);
-            let scoped: Vec<String> = sel
-                .split(',')
-                .map(|s| format!("{} {}", scope, s.trim()))
-                .collect();
-            out.push_str(&scoped.join(","));
-            out.push_str(decl);
-            out.push('}');
-        } else {
-            out.push_str(chunk);
-        }
-    }
-    out
 }
 
 /* ================= preferences (Rust-owned file) ================= */
@@ -2675,6 +2672,14 @@ mod tests {
             source: String::new(),
         });
         assert!(!html.contains("__MDVIEW_IPC_TOKEN__"), "placeholder left in page");
+        for p in [
+            "__MDVIEW_INITIAL_JSON__",
+            "__MDVIEW_PREFS_JSON__",
+            "__MDVIEW_CODE_CSS__",
+            "__MDVIEW_BOOT_SCRIPT__",
+        ] {
+            assert!(!html.contains(p), "unsubstituted placeholder {p} left in page");
+        }
         let token = ipc_token();
         assert_eq!(token.len(), 32);
         assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
@@ -2828,10 +2833,6 @@ mod tests {
         // rather than silently at runtime as a blank page.
         for (name, gz) in [
             (
-                "hljs",
-                &include_bytes!("../frontend/vendor/hljs.min.js.gz")[..],
-            ),
-            (
                 "katex.js",
                 &include_bytes!("../frontend/vendor/katex/katex.min.js.gz")[..],
             ),
@@ -2855,7 +2856,6 @@ mod tests {
             // look for a marker that must appear somewhere in each one.
             let text = String::from_utf8_lossy(&out);
             let marker = match name {
-                "hljs" => "highlight.js",
                 "katex.css" => "KaTeX",
                 "katex.js" => "katex",
                 "mermaid" => "mermaid",
@@ -3283,13 +3283,53 @@ mod tests {
     }
 
     #[test]
-    fn hljs_vendoring_is_safe() {
-        // Inline <script> must never contain a literal closing tag...
-        assert!(!hljs_js().contains("</script"));
-        assert!(hljs_js().contains("highlightAuto"));
-        // ...and dark rules must be scoped so light is the default.
-        let scoped = scope_css(".hljs{color:#fff}.hljs-kw,.hljs-str{color:#000}", "html.dark");
-        assert_eq!(scoped, "html.dark .hljs{color:#fff}html.dark .hljs-kw,html.dark .hljs-str{color:#000}");
+    fn fenced_code_is_highlighted_in_rust() {
+        // The renderer, not the page, owns highlighting now: a tagged fence
+        // must arrive with syntect spans inside pulldown's own <pre><code>.
+        let html = render_markdown_to_html("```rust\nfn main() { let x = 1; }\n```\n", None);
+        assert!(html.contains("class=\"language-rust\""), "{html}");
+        assert!(html.contains("hl-"), "expected syntect spans: {html}");
+        assert!(html.contains("main"), "code text must survive: {html}");
+        // A tagged fence is wrapped exactly once by pulldown; syntect emits
+        // spans only, so there is still a single <code> element.
+        assert_eq!(html.matches("<code").count(), 1, "{html}");
+    }
+
+    #[test]
+    fn untagged_unknown_and_indented_fences_stay_plain() {
+        // No language token => nothing to trust, nothing to guess: keep the
+        // escaped bytes instead of auto-detecting like the old JS did.
+        for md in [
+            "```\nplain text here\n```\n",
+            "```definitely-not-a-language\nplain text here\n```\n",
+            "    indented code here\n",
+        ] {
+            let html = render_markdown_to_html(md, None);
+            assert!(!html.contains("hl-"), "{md:?} unexpectedly highlighted: {html}");
+            assert!(html.contains("plain text here") || html.contains("indented code here"), "{html}");
+        }
+    }
+
+    #[test]
+    fn highlight_stylesheet_covers_every_atom_it_colors() {
+        // The palette is the only stylesheet for fenced code. If an atom the
+        // highlighter emits loses its rule, that token silently falls back to
+        // body ink — a legibility regression, not a crash, so pin it here.
+        let css = include_str!("../frontend/code-highlight.css");
+        for atom in [
+            "comment", "string", "constant", "numeric", "keyword", "storage",
+            "control", "type", "variable", "entity", "support",
+        ] {
+            let plain = format!(".markdown-body .hl-{atom}");
+            let darkened = format!("html.dark .markdown-body .hl-{atom}");
+            assert!(
+                css.contains(&plain) || css.contains(&darkened),
+                "code-highlight.css has no rule for hl-{atom}"
+            );
+        }
+        // Function names are promoted by a two-class rule over the generic
+        // entity ink, so they are checked as the compound selector they are.
+        assert!(css.contains(".hl-entity.hl-function"), "no function-name rule");
     }
 
     #[test]

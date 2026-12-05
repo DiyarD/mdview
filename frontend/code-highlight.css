@@ -1,0 +1,31 @@
+/* Code-fence palette for syntect output (Phase 2).
+   One rule set, warm paper light + warm charcoal dark, matching the app's
+   existing editorial ink. The Rust highlighter emits allow-listed
+   <span class="hl-…"> atoms only; these are the only classes that can reach
+   the page, so this file is the single source of colour for fenced code.
+
+   Selector order is load-bearing: every span carries several scope atoms
+   (e.g. `hl-storage hl-type hl-function`). Equal-specificity rules resolve by
+   source order, so broader atoms come first and the one we want to win comes
+   last. `hl-entity.hl-function` is the two-class exception that promotes a
+   real function name to its own ink over the generic entity brown. */
+
+.markdown-body .hl-comment{ color:#9c8f74; font-style:italic; }
+.markdown-body .hl-string{ color:#4e7a52; }
+.markdown-body .hl-constant,.markdown-body .hl-numeric{ color:#8a6414; }
+.markdown-body .hl-keyword,.markdown-body .hl-storage,
+.markdown-body .hl-control,.markdown-body .hl-type{ color:#9a5b2e; }
+.markdown-body .hl-variable{ color:#8a6414; }
+.markdown-body .hl-entity{ color:#7a5c48; }
+.markdown-body .hl-support{ color:#7a5c48; }
+.markdown-body .hl-entity.hl-function{ color:#3f5a78; }
+
+html.dark .markdown-body .hl-comment{ color:#8f8069; }
+html.dark .markdown-body .hl-string{ color:#a4c08a; }
+html.dark .markdown-body .hl-constant,html.dark .markdown-body .hl-numeric{ color:#d9b36a; }
+html.dark .markdown-body .hl-keyword,html.dark .markdown-body .hl-storage,
+html.dark .markdown-body .hl-control,html.dark .markdown-body .hl-type{ color:#d69a63; }
+html.dark .markdown-body .hl-variable{ color:#d9b36a; }
+html.dark .markdown-body .hl-entity{ color:#c09a72; }
+html.dark .markdown-body .hl-support{ color:#c09a72; }
+html.dark .markdown-body .hl-entity.hl-function{ color:#a9c0d4; }

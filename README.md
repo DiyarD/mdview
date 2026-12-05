@@ -102,9 +102,11 @@ by the document are fetched (see below), never the viewer itself.
 
 ### Code
 
-Fenced blocks are highlighted by a vendored [highlight.js](https://highlightjs.org)
-that is inflated out of binary at boot. An **unlabelled fence is auto-detected**
-across a 20-language subset, so a stray ``` block usually still comes out right.
+Fenced blocks are highlighted in Rust by [syntect](https://github.com/trishume/syntect),
+using the bat/Sublime grammar set, so there is no JavaScript highlighter and no
+CDN. An **unlabelled or unknown fence stays plain text** — nothing is guessed —
+and a single fence is capped at 256 KiB so a pathological block can never stall
+the page.
 
 ![Code blocks, syntax highlighted](docs/screenshots/04-code.png)
 
@@ -590,7 +592,7 @@ node tools/vendor-cm6.mjs                            # -> frontend/vendor/codemi
      ┌──────────────┴───────────────┐
      ▼                              ▼
   WebView2 IPC                 mdview:// handler
-  render · read_file           KaTeX · Mermaid · hljs
+  render · read_file           KaTeX · Mermaid · CodeMirror
   fetch_url · pick_file        remote images (Chrome impersonation,
   clipboard_files · prefs      image/* verified) · local media
   blocks · save_document       block spans & edits for the editor
@@ -693,7 +695,7 @@ Honest list, so nobody has to rediscover these:
 
 ```
 frontend/index.html        the entire interface: markup, CSS and JS in one file
-frontend/vendor/           KaTeX, Mermaid, highlight.js — committed gzipped
+frontend/vendor/           KaTeX, Mermaid, CodeMirror — committed gzipped
 src/main.rs                window, WebView2, renderer, protocol handler, CLI
 src/bin/mdview-tray.rs     the tray helper that owns the global hotkey
 src/appicon.rs             procedurally drawn app + tray icons (no asset files)
@@ -734,7 +736,7 @@ non-zero if any of that breaks.
 ### Regenerating the screenshots
 
 The screenshots in this README are **not** mockups — they are produced from the
-real renderer, the real stylesheet and the real highlight.js/KaTeX/Mermaid
+real renderer, the real stylesheet and the real code palette/KaTeX/Mermaid
 bundles. The page is assembled standalone and driven in headless Chrome with a
 shimmed IPC boundary, so the shipping pipeline runs unmodified.
 
@@ -772,6 +774,7 @@ Other tools:
 MIT — see [LICENSE](LICENSE).
 
 Markdown parsing by [`pulldown-cmark`](https://github.com/pulldown-cmark/pulldown-cmark),
-syntax highlighting by [highlight.js](https://highlightjs.org), math by
-[KaTeX](https://katex.org), diagrams by [Mermaid](https://mermaid.js.org) — all
-vendored under their own licences.
+syntax highlighting by Rust [`syntect`](https://github.com/trishume/syntect) with
+[`two-face`](https://github.com/CosmicHorrorDev/two-face) grammars, math by
+[KaTeX](https://katex.org), diagrams by [Mermaid](https://mermaid.js.org) — the
+browser-side bundles vendored under their own licences.

@@ -12,7 +12,7 @@
 const fs = require("fs");
 const path = require("path");
 const {
-  ROOT, hljsBundle, buildPage, startServer, waitFor, sleep, spawnChrome, newPage,
+  ROOT, buildPage, startServer, waitFor, sleep, spawnChrome, newPage,
 } = require("./page-harness");
 
 const CDP_PORT = 9334;
@@ -196,11 +196,10 @@ async function main() {
   fs.rmSync(work, { recursive: true, force: true });
   fs.mkdirSync(work, { recursive: true });
   const html = fs.readFileSync(path.join(ROOT, "frontend", "index.html"), "utf8");
-  const hljsJs = hljsBundle();
   fs.writeFileSync(path.join(work, "index.html"), buildPage(html, {
     initial: { name: "", text: "", base: "", source: "" },
     prefs: { theme: "light", fontScale: 1.0, readWidth: 860, tocPos: "center" },
-    hljsJs: shim + "\n" + hljsJs,
+    bootScript: shim,
   }));
 
   const server = startServer({ work, rootForLocal: work });

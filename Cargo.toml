@@ -15,6 +15,11 @@ pulldown-cmark = "0.13"
 # Spec tokenizer for the raw-HTML allow-list sanitizer (Phase 0). Only the
 # tokenizer is used; no DOM is built. Pure Rust, already in the lock graph.
 html5ever = "0.39"
+# Syntax highlighting in Rust (Phase 2): no JS runtime, no CDN, pure-Rust
+# fancy-regex backend (never onig/C). two-face supplies the bat/Sublime grammar
+# set (TypeScript, INI, TOML, …) that syntect's own defaults lack.
+syntect = { version = "5.3", default-features = false, features = ["html", "parsing", "regex-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ## Default build: one HTTP stack, no C++ TLS, no clang/NASM at build time.
@@ -32,7 +37,7 @@ url = "2"
 # Bundled so the app ships one SQLite build and never depends on the OS copy.
 rusqlite = { version = "0.42", features = ["bundled"] }
 # Pure-Rust DEFLATE decoder, used only to unpack the vendored JS/CSS assets
-# (mermaid/katex/hljs are stored gzipped in the binary to keep it small).
+# (mermaid/katex are stored gzipped in the binary to keep it small).
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 global-hotkey = "0.8"
 tray-icon = "0.25"

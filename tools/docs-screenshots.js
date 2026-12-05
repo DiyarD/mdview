@@ -5,7 +5,7 @@
 // binary, so a plain browser cannot produce a faithful screenshot. Instead of
 // reimplementing the renderer, we ask the real one for its output and shim the
 // IPC boundary, so the page runs its genuine boot -> render -> enhance pipeline
-// (highlight.js, KaTeX, Mermaid, contents pill) against that HTML.
+// (code palette, KaTeX, Mermaid, contents pill) against that HTML.
 //
 // Step 1 (Rust, produces target/fixture-body.html):
 //   cargo test --release fixture_render -- --ignored --nocapture
@@ -23,7 +23,7 @@ const fs = require("fs");
 const path = require("path");
 const {
   ROOT, VENDOR, VIEW_W, sleep,
-  gunzip, hljsBundle, buildPage, startServer,
+  gunzip, buildPage, startServer,
   cdp, newPage, waitForRender, settle, docHeight, spawnChrome,
 } = require("./page-harness");
 
@@ -91,8 +91,6 @@ async function main() {
   for (const f of fs.readdirSync(path.join(VENDOR, "katex", "fonts"))) {
     fs.copyFileSync(path.join(VENDOR, "katex", "fonts", f), path.join(work, "katex", "fonts", f));
   }
-  const hljsJs = hljsBundle();
-
   // Answers the IPC calls boot() makes, so the real pipeline runs untouched.
   const shim =
     "window.__MDVIEW_FIXTURE_HTML__ = " + JSON.stringify(bodyHtml) + ";\n" +
@@ -103,11 +101,10 @@ async function main() {
     "  else if (m.cmd === 'save_prefs') reply(true, true);\n" +
     "  else reply(true, true);\n" +
     "} };\n";
-
   const pageFor = (prefs) => buildPage(fs.readFileSync(path.join(ROOT, "frontend", "index.html"), "utf8"),
     { initial: { name: path.basename(mdPath), text: mdText, base: mdDir, source: mdPath },
       prefs,
-      hljsJs: shim + "\n" + hljsJs });
+      bootScript: shim });
 
   // ---- shots -----------------------------------------------------------------
   async function shoot(send, name, clip) {
@@ -182,6 +179,11 @@ async function main() {
     fs.writeFileSync(path.join(work, "index.html"), pageFor(shot.prefs));
     // A taller viewport lets the contents menu and clipped sections fit whole.
     const page = await newPage(ws, "http://127.0.0.1:" + port + "/index.html", shot.height);
+    // `newPage` defaults to 1x for the test suites; README images are captured
+    // at 2x so they stay crisp on high-DPI screens. Print keeps its own 1x.
+    if (shot.mode !== "print") {
+      await page.send("Emulation.setDeviceMetricsOverride", { width: VIEW_W, height: shot.height || 900, deviceScaleFactor: SCALE, mobile: false });
+    }
     const ok = await waitForRender(page.send, 25000);
     if (!ok) console.warn("  ! render marker missing for " + shot.name);
     await settle(page.send, 1800);           // mermaid + katex settle

@@ -52,9 +52,10 @@ clickable, which keeps pasted documents byte-identical to their source.
 
 ## Code
 
-Fenced blocks are highlighted by a vendored copy of **highlight.js** that is
-inflated out of the executable at boot. An unlabelled fence is auto-detected
-across a 20-language subset, so a stray ``` block usually still comes out right.
+Fenced blocks are highlighted in Rust by **syntect**, using the bat/Sublime
+grammar set, so there is no JavaScript highlighter and no CDN. An unlabelled or
+unknown fence stays plain text — nothing is guessed — and a single fence is
+capped at 256 KiB.
 
 ```rust
 // src/main.rs — relative media references, resolved against the document's own base
@@ -84,7 +85,7 @@ cargo build --release
 .\target\release\mdview.exe --install-hotkey
 ```
 
-An unlabelled fence, to show auto-detection:
+An unlabelled fence stays plain text — nothing is guessed:
 
 ```
 fn main() {

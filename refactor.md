@@ -518,6 +518,25 @@ the normal fetch error instead of a silently wrong image.
 - Optionally merge the tray into `mdview.exe` (hand-rolled Win32) and drop `tray-icon`/`muda`.
 - **Exit:** `frontend/vendor` contains only what is still needed; each removal has a decision record.
 
+**Status (2026-12-05) — code highlighting done.** Fences are highlighted in Rust by `syntect` 5.3
+(`fancy-regex`, pure Rust) with `two-face` 0.5.3's bat/Sublime grammar set; 19 common fence tokens are
+pinned as supported. `src/highlight.rs` classifies only fenced blocks (a tagged fence with a known
+grammar), never auto-detects, caps a single fence at 256 KiB, and emits only `<span class="hl-…">`
+atoms — no wrapper, no JS. The page no longer loads `hljs`: the three `__MDVIEW_HLJS_*` placeholders,
+the `.hljs-*` overrides, the `highlightBlock`/`AUTO_SUBSET` pass, `hljs_js()`/`scope_css()`, and the
+three vendored files are gone. One `frontend/code-highlight.css` carries the warm light/dark palette,
+injected through `__MDVIEW_CODE_CSS__`; its 12 semantic atoms are covered by a unit test, and
+`tools/test-code-highlight.js` reads the *computed* colours in headless Chrome to prove
+`#9a5b2e/#4e7a52/#3f5a78` (light) and `#d69a63/#a4c08a/#a9c0d4` (dark) actually resolve. Untagged and
+unknown fences stay plain text; `</code></pre><script>` inside an `html` fence is escaped, not executed.
+The syntax set is lazy (`OnceLock`), so its cost is paid only when a page contains code. Measured in
+release: syntax set load 4.3 ms (221 grammars), 410 KB / 500 fences rendered in 100 ms. Exe is now
+8,158,208 B (+2.23 MB over the Phase 1 5.93 MB) — the price of an offline grammar engine; a
+default-only syntect set would be 7,539,200 B but loses TypeScript, TOML, INI, C#, and Kotlin, so
+feature parity wins. The same commit fixes a latent Phase 0 defect: the injected IPC token was used as
+a dot-property (`window.<hex>`), which is a syntax error whenever the random token starts with a digit;
+access is now bracket-string (`window["<hex>"]`).
+
 ### Phase 3 — Keystone refactor: a real document model (weeks)
 - Build `Block`/`Inline` enums from the same pulldown event stream; keep the HTML emitter as the first
   backend, then assert **byte parity** of old vs new emitter over the whole fixture corpus.

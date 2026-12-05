@@ -24,31 +24,18 @@ const gunzip = (p) => zlib.gunzipSync(fs.readFileSync(p));
 // ---- shared page assembly ---------------------------------------------------
 // Replaces every placeholder Rust fills in build_html(), then re-points the
 // mdview.localhost asset/local prefixes at the loopback fixture server.
-function scopeCss(css, scope) { // mirrors scope_css() in src/main.rs
-  let out = "";
-  for (const chunk of css.split("}")) {
-    const pos = chunk.indexOf("{");
-    if (pos !== -1) {
-      const sel = chunk.slice(0, pos), decl = chunk.slice(pos);
-      out += sel.split(",").map((s) => scope + " " + s.trim()).join(",") + decl + "}";
-    } else out += chunk;
-  }
-  return out;
-}
-// highlight.js, inflated and escaped exactly as the binary inlines it
-function hljsBundle() {
-  return gunzip(path.join(VENDOR, "hljs.min.js.gz")).toString("utf8").split("</script").join("<\\/script");
-}
-function hljsLightCss() { return fs.readFileSync(path.join(VENDOR, "hljs-light.css"), "utf8"); }
-function hljsDarkScopedCss() { return scopeCss(fs.readFileSync(path.join(VENDOR, "hljs-dark.css"), "utf8"), "html.dark"); }
+function codeHighlightCss() { return fs.readFileSync(path.join(ROOT, "frontend", "code-highlight.css"), "utf8"); }
 
-function buildPage(html, { initial, prefs, hljsJs }) {
+// A fixed token keeps the harness deterministic; real builds inject random hex.
+const HARNESS_IPC_TOKEN = "0123456789abcdef0123456789abcdef";
+
+function buildPage(html, { initial, prefs, bootScript = "" }) {
   html = html
     .split("__MDVIEW_INITIAL_JSON__").join(JSON.stringify(initial))
     .split("__MDVIEW_PREFS_JSON__").join(JSON.stringify(prefs))
-    .split("__MDVIEW_HLJS_JS__").join(hljsJs)
-    .split("__MDVIEW_HLJS_LIGHT_CSS__").join(hljsLightCss())
-    .split("__MDVIEW_HLJS_DARK_CSS__").join(hljsDarkScopedCss());
+    .split("__MDVIEW_CODE_CSS__").join(codeHighlightCss())
+    .split("__MDVIEW_BOOT_SCRIPT__").join(bootScript)
+    .split("__MDVIEW_IPC_TOKEN__").join(HARNESS_IPC_TOKEN);
   return html
     .split("http://mdview.localhost/asset/").join("/")
     .split("http://mdview.localhost/local/").join("/local/");
@@ -165,7 +152,7 @@ async function spawnChrome({ userDir, cdpPort }) {
 
 module.exports = {
   ROOT, VENDOR, CHROME, VIEW_W, MIME, sleep,
-  gunzip, scopeCss, hljsBundle, hljsLightCss, hljsDarkScopedCss,
+  gunzip, codeHighlightCss, HARNESS_IPC_TOKEN,
   buildPage, startServer,
   cdp, newPage, waitFor, waitForRender, settle, docHeight, spawnChrome,
 };

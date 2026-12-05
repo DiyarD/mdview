@@ -4,8 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>mdview</title>
-<style>__MDVIEW_HLJS_LIGHT_CSS__</style>
-<style>__MDVIEW_HLJS_DARK_CSS__</style>
+<style>__MDVIEW_CODE_CSS__</style>
 <style>
   /* Warm editorial minimalism: paper, ink, clay + sage. Calm, academic,
      never corporate. Dark side is "warm charcoal library", not inverted gray. */
@@ -107,31 +106,6 @@
     border:1px solid var(--border); box-shadow:var(--shadow); padding:18px 20px; border-radius:10px;
     overflow:auto; margin:0 0 1.4em; }
   .markdown-body pre code{ background:transparent; padding:0; font-size:100%; }
-  /* hljs theme spans: never let theme background fight our own surfaces */
-  .markdown-body pre code.hljs{ background:transparent !important; }
-  /* Muted editorial code palette (overrides vendored GitHub colors) */
-  .markdown-body .hljs-keyword,.markdown-body .hljs-selector-tag,.markdown-body .hljs-doctag,
-  .markdown-body .hljs-template-tag,.markdown-body .hljs-type{ color:#9a5b2e; }
-  .markdown-body .hljs-string,.markdown-body .hljs-regexp,.markdown-body .hljs-meta .hljs-string{ color:#4e7a52; }
-  .markdown-body .hljs-number,.markdown-body .hljs-literal,.markdown-body .hljs-attr,
-  .markdown-body .hljs-operator,.markdown-body .hljs-variable,.markdown-body .hljs-template-variable{ color:#8a6414; }
-  .markdown-body .hljs-comment,.markdown-body .hljs-quote,.markdown-body .hljs-formula{ color:#9c8f74; font-style:italic; }
-  .markdown-body .hljs-title,.markdown-body .hljs-title.function_,.markdown-body .hljs-section{ color:#3f5a78; }
-  .markdown-body .hljs-built_in,.markdown-body .hljs-symbol,.markdown-body .hljs-name{ color:#7a5c48; }
-  html.dark .markdown-body .hljs-keyword,html.dark .markdown-body .hljs-selector-tag,
-  html.dark .markdown-body .hljs-doctag,html.dark .markdown-body .hljs-template-tag,
-  html.dark .markdown-body .hljs-type{ color:#d69a63; }
-  html.dark .markdown-body .hljs-string,html.dark .markdown-body .hljs-regexp,
-  html.dark .markdown-body .hljs-meta .hljs-string{ color:#a4c08a; }
-  html.dark .markdown-body .hljs-number,html.dark .markdown-body .hljs-literal,
-  html.dark .markdown-body .hljs-attr,html.dark .markdown-body .hljs-operator,
-  html.dark .markdown-body .hljs-variable,html.dark .markdown-body .hljs-template-variable{ color:#d9b36a; }
-  html.dark .markdown-body .hljs-comment,html.dark .markdown-body .hljs-quote,
-  html.dark .markdown-body .hljs-formula{ color:#8f8069; font-style:italic; }
-  html.dark .markdown-body .hljs-title,html.dark .markdown-body .hljs-title.function_,
-  html.dark .markdown-body .hljs-section{ color:#a9c0d4; }
-  html.dark .markdown-body .hljs-built_in,html.dark .markdown-body .hljs-symbol,
-  html.dark .markdown-body .hljs-name{ color:#c09a72; }
   /* Editorial tables: hairline frame, micro-header, tabular numerals, no grid.
      Every table arrives wrapped in .tw (done by the Rust renderer), and .tw is
      the scroll container. That containment is the whole trick: a sticky element
@@ -596,16 +570,18 @@
   </div>
 </div>
 
-<script>__MDVIEW_HLJS_JS__</script>
 <script>
 "use strict";
+__MDVIEW_BOOT_SCRIPT__
 window.__MDVIEW_INITIAL__ = __MDVIEW_INITIAL_JSON__;
 window.__MDVIEW_PREFS__ = __MDVIEW_PREFS_JSON__;
 // Per-launch capability for the IPC bridge. Rust refuses any message without
 // it, so markup injected into a document (which can never execute) has no
 // path to file/database commands even if a future sanitizer regression
 // reintroduces an event handler. Assigned by Rust at page build time.
-window.__MDVIEW_IPC_TOKEN__ = "__MDVIEW_IPC_TOKEN__";
+// Bracket notation, not dot: the injected token is random hex and may start
+// with a digit, which is illegal after a dot but fine as a string key.
+window["__MDVIEW_IPC_TOKEN__"] = "__MDVIEW_IPC_TOKEN__";
 // Rust serves the app's own vendored assets over the custom protocol (the
 // view has an opaque origin, so nothing resolves relatively).
 const MDVIEW_ASSET = "http://mdview.localhost/asset/";
@@ -681,7 +657,7 @@ function rust(cmd, payload){
     if(!useIpc()){ reject(new Error("no-rust-ipc")); return; }
     const id = "r"+(++reqSeq);
     pending.set(id,{resolve,reject,cmd});
-    window.ipc.postMessage(JSON.stringify(Object.assign({cmd,id},payload,{token:window.__MDVIEW_IPC_TOKEN__})));
+    window.ipc.postMessage(JSON.stringify(Object.assign({cmd,id},payload,{token:window["__MDVIEW_IPC_TOKEN__"]})));
   });
 }
 window.__mdview_ipc_result = function(id, ok, data){
@@ -2823,26 +2799,6 @@ function loadScript(src){
   loaded[src] = new Promise((res,rej)=>{ const s=document.createElement("script"); s.src=src; s.onload=res; s.onerror=rej; document.head.appendChild(s); });
   return loaded[src];
 }
-// highlight.js is inlined at boot by Rust, so there is nothing to fall back
-// to: if the bundle were missing the viewer would be broken, and silently
-// reaching for a CDN would only mask that. No remote dependency anywhere.
-const AUTO_SUBSET = ["python","javascript","typescript","rust","bash","shell","json","yaml","xml","html","css","cpp","c","csharp","java","go","sql","markdown","ini","diff"];function highlightBlock(b){
-  const cls = b.className||"";
-  const m = cls.match(/language-([\w+-]+)/);
-  const lang = m && m[1].toLowerCase();
-  try{
-    if(lang && !/^(plaintext|text|nohighlight|none)$/.test(lang) && window.hljs.getLanguage(lang)){
-      window.hljs.highlightElement(b);
-      return;
-    }
-    // Untagged or bogus-tagged fence (very common in pasted chatbot output):
-    // auto-detect. Threshold keeps prose/terminal dumps plain instead of
-    // confidently mis-highlighted.
-    if(/^(plaintext|text|nohighlight|none)$/.test(lang||"")) return;
-    const r = window.hljs.highlightAuto(b.textContent, AUTO_SUBSET);
-    if(r && r.relevance > 4){ b.innerHTML = r.value; b.classList.add("hljs"); }
-  }catch(e){}
-}
 // ---- Mermaid label ink ------------------------------------------------
 // `style X fill:…` / `classDef … fill:…` beat our theme (mermaid emits them
 // with !important), but node labels are HTML inside a foreignObject, so `fill`
@@ -2893,9 +2849,8 @@ function mdvFixInk(svg){
   for(const [s, ink] of edits) s.style.color = ink;     // write phase, after all reads
 }
 async function enhance(page, srcMd){
-  // code highlight (hljs is inlined at boot by Rust — nothing to fetch)
-  const codes = page.querySelectorAll("pre code");
-  if(codes.length && window.hljs) codes.forEach(highlightBlock);
+  // Fenced code is already highlighted by the Rust renderer (syntect), so
+  // there is no per-load JS pass and no boot-time bundle to inflate.
   // Mermaid in paper/charcoal dress, matching the theme (base theme + vars).
   function mermaidOpts(){
     return isDark()
@@ -3140,7 +3095,7 @@ function applyTheme(rerender){
   const h = document.documentElement;
   h.classList.toggle("dark", darkMode);
   h.classList.toggle("light", !darkMode);
-  // (hljs light/dark CSS is inlined pre-scoped under html.dark — nothing to swap.)
+  // (the code palette is one stylesheet; dark is the `html.dark` branch of it.)
   if(window.mermaid) try{ window.mermaid.initialize(Object.assign({startOnLoad:false}, mermaidOpts())); }catch(e){}
   // Re-render only the visible tab; hidden ones refresh lazily on switch.
   // (Re-rendering everything per click caused cascading async waves that
