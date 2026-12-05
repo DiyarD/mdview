@@ -537,10 +537,11 @@ unit test, and `tools/test-code-highlight.js` reads the *computed* colours in he
 prove `#9a5b2e/#4e7a52/#3f5a78` (light) and `#d69a63/#a4c08a/#a9c0d4` (dark) actually resolve.
 Untagged and unknown fences stay plain text; `</code></pre><script>` inside an `html` fence is
 escaped, not executed. The syntax set is lazy (`OnceLock`), so its cost is paid only when a page
-contains code. Measured in release on a 418 KB / 500-fence document: ~140 ms warm for a
-single-language document; a mixed 20-language document takes ~0.93 s on first use because syntect
-compiles each grammar's regexes on demand, then ~130 ms for every later document in the same process
-(grammar compilation is per-process, not per-document). Exe is now 8,161,280 B (+2.23 MB over the
+contains code. Measured in release on a 418 KB / 500-fence document of small one-line fences (~20 KB of
+code): ~140 ms warm for a single-language document; a mixed 20-language document takes ~0.93 s on
+first use because syntect compiles each grammar's regexes on demand, then ~130 ms for every later
+document in the same process (grammar compilation is per-process, not per-document). Code-dense
+documents scale with the amount of code, not just the markdown size. Exe is now 8,161,280 B (+2.23 MB over the
 Phase 1 5.93 MB) — the price of an offline grammar engine; a default-only syntect set would be
 7,539,200 B but loses TypeScript, TOML, INI, C#, and Kotlin, so feature parity wins. The same work
 fixes a latent Phase 0 defect: the injected IPC token was used as a dot-property (`window.<hex>`), a
