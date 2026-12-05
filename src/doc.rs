@@ -54,7 +54,6 @@ pub struct BlockSpan {
     pub end_line: usize,
 }
 
-#[derive(Debug, Clone, PartialEq)]
 pub struct Document {
     pub blocks: Vec<Block>,
     pub spans: Vec<BlockSpan>,
@@ -62,7 +61,6 @@ pub struct Document {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
 pub enum Block {
     Heading(Box<Heading>),
     Paragraph(Vec<Inline>),
@@ -94,7 +92,6 @@ pub enum Block {
     DisplayMath(String),
 }
 
-#[derive(Debug, Clone, PartialEq)]
 pub struct Heading {
     pub level: HeadingLevel,
     pub id: Option<String>,
@@ -103,7 +100,6 @@ pub struct Heading {
     pub inlines: Vec<Inline>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
 pub struct CodeBlock {
     /// Full fence info string (None for indented code).
     pub info: Option<String>,
@@ -112,14 +108,12 @@ pub struct CodeBlock {
     pub chunks: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
 pub struct TableBlock {
     pub alignments: Vec<Alignment>,
     pub head: Vec<Vec<Inline>>,
     pub rows: Vec<Vec<Vec<Inline>>>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
 pub enum Inline {
     Text(String),
     Code(String),
@@ -144,7 +138,6 @@ pub enum Inline {
     Image(Box<ImageInline>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
 pub struct LinkInline {
     pub dest: String,
     pub title: String,
@@ -152,7 +145,6 @@ pub struct LinkInline {
     pub content: Vec<Inline>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
 pub struct ImageInline {
     pub dest: String,
     pub title: String,
@@ -826,7 +818,6 @@ fn document_text(blocks: &[Block]) -> String {
                 }
                 Block::List { items, .. } => {
                     for item in items.iter().rev() {
-                        stack.push(Task::Newline);
                         stack.push(Task::Block(item));
                     }
                 }
