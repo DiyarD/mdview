@@ -563,18 +563,20 @@ unit test pinning the form.
 same pulldown stream. The HTML backend is a model walker (`Document::to_html`) that reproduces
 pulldown's writer exactly (escaping is pulldown's own `pulldown-cmark-escape`, not a reimplementation).
 `render_markdown_to_html` is now model-only; the old event writer survives as `#[cfg(test)]
-render_markdown_reference`, and `block_spans()` returns the model's spans (the old independent line
-scanner is likewise test-only). Two tests pin the exit criterion over a corpus of the repo's five
+render_markdown_reference`. Two tests pin the exit criterion over a corpus of the repo's five
 markdown files plus 22 generated edge cases (headings with attributes, aligned tables, footnotes,
 math, frontmatter, allow-listed/hostile HTML, tight/loose lists, tasks, alerts, every fence flavour,
 CRLF, unicode, entities, media/image links, wide tables): `model_html_matches_the_event_writer_byte_for_byte`
-and `model_spans_match_the_line_scanner` both pass. Measured on a 1 MB / 31,850-block fixture in
-release: reference 889 ms vs model 907 ms (~2%, within run noise), parse 41 ms, emit 545 ms, output
-identical at 11,467,630 bytes. Peak working set 43.9 MB vs 39.7 MB (+4.2 MB transient; the tree is
-dropped as it is emitted and idle RAM is unchanged). Boxing the fat enum variants, merging adjacent
-text runs and consuming the model during emission took the peak from 70 MB to 43.9 MB. Decision:
-accept the ~4 MB transient and ~2% time for a typed structure that the native renderer, find and
-annotations can share; revisit with a borrowed/arena model if Phase 4 profiles it.
+and `model_spans_match_the_fast_path` both pass. The builder, HTML emitter, text-index walk and the
+model's `Drop` are all iterative with explicit work stacks: 10,000 nested blockquotes, 2,000 nested
+lists and 10,000 nested emphasis render byte-identically to the old writer on a 1 MiB thread stack
+(`deep_nesting_does_not_overflow_the_stack`), where the first recursive cut aborted the process.
+`block_spans()` uses `doc::spans_only`, a span-only event scan whose equality with the model spans is
+pinned by the test above: on a 4 MB document it is 83 ms / 68.7 MB peak versus 196 ms / 166 MB for a
+full model parse. Measured on a 1 MB / 31,850-block fixture in release: model 885 ms vs reference
+895 ms, peak working set 38.3 MB vs 39.3 MB (no regression; the model is consumed as it is emitted),
+output identical at 11,467,630 bytes. Exe: 8,222,208 B. Decision: the model is the shipping path;
+the old writer and span scanner remain only under `#[cfg(test)]` as parity oracles.
 
 ### Phase 4 — Native reading renderer behind a flag (weeks–months)
 - `parley` for text, own block flow, `tiny-skia` or `vello` for paint, own scroll container; math via

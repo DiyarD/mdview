@@ -43,11 +43,36 @@ pub fn raw_html(input: &str) -> String {
     out
 }
 
-struct Sink {
-    out: RefCell<String>,
+/// Plain text of one raw HTML fragment: tags, attributes and comments are
+/// dropped, character data (entities decoded) is kept. The document model's
+/// text index uses this so it never contains markup.
+pub fn raw_text(input: &str) -> String {
+    struct TextSink {
+        out: RefCell<String>,
+    }
+    impl TokenSink for TextSink {
+        type Handle = ();
+        fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
+            match token {
+                Token::CharacterTokens(text) => self.out.borrow_mut().push_str(&text),
+                Token::NullCharacterToken => self.out.borrow_mut().push('\u{fffd}'),
+                _ => {}
+            }
+            TokenSinkResult::Continue
+        }
+    }
+    let sink = TextSink { out: RefCell::new(String::with_capacity(input.len())) };
+    let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
+    let queue = BufferQueue::default();
+    queue.push_back(input.into());
+    let _ = tokenizer.feed(&queue);
+    tokenizer.end();
+    tokenizer.sink.out.into_inner()
 }
 
-impl TokenSink for Sink {
+struct Sink {
+    out: RefCell<String>,
+}impl TokenSink for Sink {
     type Handle = ();
 
     fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
