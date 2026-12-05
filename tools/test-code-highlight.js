@@ -43,6 +43,14 @@ const FIXTURE = [
   "</code></pre><script>window.__nope=1</script>",
   "```",
   "",
+  "```diff",
+  "--- a/f",
+  "+++ b/f",
+  "@@ -1 +1 @@",
+  "-old",
+  "+new",
+  "```",
+  "",
 ].join("\n");
 
 function findChrome() {
@@ -103,7 +111,9 @@ function proofPage(fragment) {
         string: "pre code .hl-string",
         comment: "pre code .hl-comment",
         fn: "pre code .hl-entity.hl-function",
-        number: "pre code .hl-numeric"
+        number: "pre code .hl-numeric",
+        inserted: "pre code .hl-inserted",
+        deleted: "pre code .hl-deleted"
       };
       for (const [k, sel] of Object.entries(map)) set(tag + k, col(sel));
     }
@@ -178,11 +188,15 @@ function main() {
   eq(a.lightcomment, "#9c8f74", "light comment");
   eq(a.lightfn, "#3f5a78", "light function");
   eq(a.lightnumber, "#8a6414", "light number");
+  eq(a.lightinserted, "#4e7a52", "light diff insertion");
+  eq(a.lightdeleted, "#9a5b2e", "light diff deletion");
   eq(a.darkkeyword, "#d69a63", "dark keyword");
   eq(a.darkstring, "#a4c08a", "dark string");
   eq(a.darkcomment, "#8f8069", "dark comment");
   eq(a.darkfn, "#a9c0d4", "dark function");
   eq(a.darknumber, "#d9b36a", "dark number");
+  eq(a.darkinserted, "#a4c08a", "dark diff insertion");
+  eq(a.darkdeleted, "#d69a63", "dark diff deletion");
 
   if (a.scriptcount !== "0") throw new Error("highlighted fence created a <script> element");
   if (!/main/.test(a.rusttext || "")) throw new Error("rust code text was lost: " + a.rusttext);
@@ -191,6 +205,7 @@ function main() {
   console.log("PASS  Rust emits syntect spans inside <pre><code>");
   console.log("PASS  light palette resolves (#9a5b2e keyword, #4e7a52 string, #3f5a78 function, …)");
   console.log("PASS  dark palette resolves (#d69a63 keyword, #a4c08a string, #a9c0d4 function, …)");
+  console.log("PASS  diff insertions/deletions carry their own light/dark ink");
   console.log("PASS  hostile/untagged/unknown fences stay inert plain text");
   console.log("work dir: " + work);
 }

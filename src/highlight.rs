@@ -39,38 +39,85 @@ pub enum Highlighted {
     Html(String),
 }
 
-/// Short language aliases people actually type in fences. `find_syntax_by_token`
-/// already covers most (js, py, rs, yml, …); these are the ones it misses or
-/// maps ambiguously.
+/// Normalize a fence info string: lowercase, drop a leading `language-`, and
+/// keep only the token before a `,`, `;`, space, or `{` annotation. So
+/// `rust,ignore`, `js {focus}`, and `language-python` all reduce to a bare
+/// token, matching how GitHub and highlight.js read fence info strings.
+fn normalize(lang: &str) -> String {
+    let lower = lang.trim().to_ascii_lowercase();
+    let base = lower.strip_prefix("language-").unwrap_or(&lower);
+    let end = base.find([',', ';', ' ', '{']).unwrap_or(base.len());
+    base[..end].to_string()
+}
+
+/// Map the spellings people actually write in fences onto the token the bundled
+/// grammar set understands. `find_syntax_by_token` already matches extensions
+/// and syntax names, so this only covers alternate names, dialects that share a
+/// grammar, and template languages that sit on top of HTML.
 fn canonical(lang: &str) -> &str {
     match lang {
+        // C family and CLR alternate spellings.
         "c++" => "cpp",
-        "c#" | "csharp" | "cs" => "cs",
-        "golang" => "go",
+        "c#" | "csharp" => "cs",
+        "objectivec" | "objective-c" | "obj-c" | "objc" => "objective-c",
+        "objective-c++" | "objcpp" => "mm",
+        "f#" | "fsharp" | "fs" => "f#",
+        // A bare `h` is a C header far more often than an Objective-C one; the
+        // C grammar parses headers fine, Objective-C owns the `h` extension.
+        "h" => "c",
+        // Shells.
         "shell" | "sh" | "zsh" => "bash",
-        "md" | "markdown" => "markdown",
-        "ts" => "typescript",
+        "batch" => "bat",
+        // Web: the Sublime JavaScript grammar embeds JSX, and template
+        // languages are HTML with embedded tags.
         "js" => "javascript",
+        "jsx" | "javascriptreact" => "javascript",
+        "ts" => "typescript",
+        "hbs" | "handlebars" | "mustache" | "liquid" | "ejs" | "razor" | "cshtml" => "html",
+        // No Pug/Jade grammar is bundled; the Ruby Slim grammar is a different
+        // language, so those fences stay honest plain text.
+        "php-template" => "php",
+        "python-repl" | "pycon" => "python",
+        // Data and configuration.
         "yml" => "yaml",
+        "md" => "markdown",
         "rb" => "ruby",
         "kt" => "kotlin",
-        "objc" => "objective-c",
-        "ps1" | "powershell" => "powershell",
+        "docker" => "dockerfile",
+        "terraform" | "tfvars" => "tf",
+        "starlark" => "python",
+        // SQL dialects share one grammar.
+        "pgsql" | "postgres" | "postgresql" | "plsql" | "mysql" => "sql",
+        // Miscellaneous.
+        "golang" => "go",
+        "scheme" => "scm",
+        "assembly" | "assembler" => "asm",
+        "fortran" => "f90",
+        "delphi" => "pas",
+        "regex" | "regexp" => "re",
+        "cython" => "pyx",
+        "elisp" | "emacs" | "emacs-lisp" => "el",
+        "apache" | "apacheconf" => "apache conf",
+        "viml" | "nvim" => "vim",
+        "caddy" => "caddyfile",
         other => other,
     }
 }
 
 fn resolve<'a>(set: &'a SyntaxSet, lang: &str) -> Option<&'a SyntaxReference> {
-    let lang = canonical(lang);
-    set.find_syntax_by_token(lang)
-        .or_else(|| set.find_syntax_by_extension(lang))
+    let lang = normalize(lang);
+    let key = canonical(&lang);
+    // `find_syntax_by_token` matches file extensions and lowercase syntax names,
+    // which covers the whole bundled set; the fallback is belt and braces.
+    set.find_syntax_by_token(key)
+        .or_else(|| set.syntaxes().iter().find(|s| s.name.eq_ignore_ascii_case(key)))
 }
 
 /// `true` for fence info strings that explicitly ask for no highlighting.
 pub fn is_plain_language(lang: &str) -> bool {
     matches!(
-        lang.trim().to_ascii_lowercase().as_str(),
-        "plaintext" | "text" | "txt" | "nohighlight" | "none" | "plain"
+        normalize(lang).as_str(),
+        "plaintext" | "text" | "txt" | "nohighlight" | "none" | "plain" | "plain text"
     )
 }
 
@@ -154,10 +201,113 @@ mod tests {
         for (code, lang) in [
             ("const x = 1;\n", "js"),
             ("let x: number = 1;\n", "ts"),
+            ("const el = <div>hi</div>;\n", "jsx"),
             ("echo hi\n", "sh"),
+            ("echo hi\n", "shell"),
             ("key: value\n", "yml"),
+            ("public class A {}\n", "csharp"),
+            ("@interface A : NSObject\n@end\n", "objc"),
+            ("package main\nfunc main() {}\n", "golang"),
+            ("module Main where\nx = 1\n", "hs"),
+            ("fn main() { }\n", "rust,ignore"),
+            ("fn main() { }\n", "language-rust"),
+            ("fn main() { }\n", "Rust"),
         ] {
-            assert!(matches!(highlight(code, lang), Highlighted::Html(_)), "{lang}");
+            assert!(
+                matches!(highlight(code, lang), Highlighted::Html(_)),
+                "{lang} fell back to plain text"
+            );
+        }
+    }
+
+    #[test]
+    fn info_string_annotations_are_stripped() {
+        assert_eq!(normalize("  Rust,ignore"), "rust");
+        assert_eq!(normalize("language-Python"), "python");
+        assert_eq!(normalize("js {focus}"), "js");
+        assert_eq!(normalize("ts;title=x"), "ts");
+    }
+
+    #[test]
+    fn broad_fence_token_coverage() {
+        // Every token here must resolve to a bundled grammar. This is the
+        // guard against a "small subset" regression: two-face ships 221
+        // grammars, and this pins the spellings a README or LLM actually emits.
+        let tokens = [
+            // C family
+            "c", "h", "cpp", "c++", "cc", "cxx", "csharp", "c#", "cs", "objc",
+            "objective-c", "objectivec", "mm", "objective-c++", "d",
+            // JVM / CLR / systems
+            "java", "kotlin", "kt", "kts", "scala", "groovy", "gradle", "clojure",
+            "clj", "fsharp", "f#", "fs", "go", "golang", "rust", "rs", "zig",
+            "nim", "crystal", "ada", "pascal", "pas", "delphi", "fortran", "f90",
+            "cobol", "dart", "haskell", "hs", "ocaml", "ml", "elm", "purescript",
+            "idris", "lean", "odin", "sml", "racket", "scheme", "scm", "lisp",
+            // Web
+            "javascript", "js", "jsx", "typescript", "ts", "tsx", "json", "html",
+            "htm", "xhtml", "xml", "svg", "css", "scss", "sass", "less", "stylus",
+            "styl", "vue", "svelte", "graphql", "gql", "handlebars", "hbs",
+            "mustache", "liquid", "ejs", "razor", "twig", "jinja",
+            "jinja2", "erb", "actionscript", "as", "qml",
+            // Scripting
+            "python", "py", "python-repl", "ruby", "rb", "perl", "pl", "php",
+            "php-template", "lua", "julia", "r", "matlab", "tcl", "awk", "elixir",
+            "ex", "erlang", "erl", "coffee", "coffeescript", "vim", "viml",
+            "elisp", "emacs", "assembly", "asm", "nasm",
+            // Shells
+            "bash", "sh", "shell", "zsh", "fish", "batch", "bat", "cmd",
+            // Data / config / markup
+            "yaml", "yml", "toml", "ini", "properties", "dotenv", "env", "diff",
+            "patch", "markdown", "md", "rst", "asciidoc", "adoc", "org", "tex",
+            "latex", "bibtex", "bib", "makefile", "make", "cmake", "docker",
+            "dockerfile", "terraform", "tf", "hcl", "nix", "jsonnet", "starlark",
+            "protobuf", "proto", "regex", "regexp", "sql", "pgsql", "postgresql",
+            "mysql", "nginx", "apache", "http", "glsl", "wgsl", "verilog",
+            "systemverilog", "vhdl", "solidity", "sol", "typst", "rego", "vyper",
+            "gitignore", "gitconfig", "caddy", "puppet",
+        ];
+        let mut missing = Vec::new();
+        for lang in tokens {
+            if matches!(highlight("x\n", lang), Highlighted::Plain) {
+                missing.push(lang);
+            }
+        }
+        assert!(missing.is_empty(), "unresolved fence tokens: {missing:?}");
+    }
+
+    #[test]
+    fn aliases_pick_the_right_grammar() {
+        // "Something highlighted" is too weak an oracle: an alias can resolve
+        // to the wrong language (F# once landed on GLSL because both own `fs`).
+        let set = syntaxes();
+        for (lang, want) in [
+            ("fsharp", "F#"),
+            ("f#", "F#"),
+            ("fs", "F#"),
+            ("csharp", "C#"),
+            ("objc", "Objective-C"),
+            ("golang", "Go"),
+            ("shell", "Bourne Again Shell (bash)"),
+            ("yml", "YAML"),
+            ("jsx", "JavaScript"),
+            ("pgsql", "SQL"),
+            ("docker", "Dockerfile"),
+            ("terraform", "Terraform"),
+            ("h", "C"),
+            ("rust", "Rust"),
+            ("python", "Python"),
+            ("typescript", "TypeScript"),
+        ] {
+            assert_eq!(
+                resolve(set, lang).map(|s| s.name.as_str()),
+                Some(want),
+                "{lang} resolved to the wrong grammar"
+            );
+        }
+        // No bundled grammar: these must stay honest plain text, not be
+        // coloured by an unrelated language.
+        for lang in ["pug", "jade", "powershell", "wasm"] {
+            assert!(resolve(set, lang).is_none(), "{lang} should not resolve");
         }
     }
 

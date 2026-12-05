@@ -519,23 +519,34 @@ the normal fetch error instead of a silently wrong image.
 - **Exit:** `frontend/vendor` contains only what is still needed; each removal has a decision record.
 
 **Status (2026-12-05) — code highlighting done.** Fences are highlighted in Rust by `syntect` 5.3
-(`fancy-regex`, pure Rust) with `two-face` 0.5.3's bat/Sublime grammar set; 19 common fence tokens are
-pinned as supported. `src/highlight.rs` classifies only fenced blocks (a tagged fence with a known
-grammar), never auto-detects, caps a single fence at 256 KiB, and emits only `<span class="hl-…">`
-atoms — no wrapper, no JS. The page no longer loads `hljs`: the three `__MDVIEW_HLJS_*` placeholders,
-the `.hljs-*` overrides, the `highlightBlock`/`AUTO_SUBSET` pass, `hljs_js()`/`scope_css()`, and the
-three vendored files are gone. One `frontend/code-highlight.css` carries the warm light/dark palette,
-injected through `__MDVIEW_CODE_CSS__`; its 12 semantic atoms are covered by a unit test, and
-`tools/test-code-highlight.js` reads the *computed* colours in headless Chrome to prove
-`#9a5b2e/#4e7a52/#3f5a78` (light) and `#d69a63/#a4c08a/#a9c0d4` (dark) actually resolve. Untagged and
-unknown fences stay plain text; `</code></pre><script>` inside an `html` fence is escaped, not executed.
-The syntax set is lazy (`OnceLock`), so its cost is paid only when a page contains code. Measured in
-release: syntax set load 4.3 ms (221 grammars), 410 KB / 500 fences rendered in 100 ms. Exe is now
-8,158,208 B (+2.23 MB over the Phase 1 5.93 MB) — the price of an offline grammar engine; a
-default-only syntect set would be 7,539,200 B but loses TypeScript, TOML, INI, C#, and Kotlin, so
-feature parity wins. The same commit fixes a latent Phase 0 defect: the injected IPC token was used as
-a dot-property (`window.<hex>`), which is a syntax error whenever the random token starts with a digit;
-access is now bracket-string (`window["<hex>"]`).
+(`fancy-regex`, pure Rust) with `two-face` 0.5.3's bat/Sublime grammar set. That set is **221
+grammars**, more than the ~36-language highlight.js *common* build the app used to vendor, though the
+old build's `vbnet` and `wasm` have no bundled grammar and now render as plain text (as does
+PowerShell; README lists this). `src/highlight.rs` adds a normalization/alias layer (`csharp`/`c#`,
+`objectivec`/`objc`, `golang`, `shell`, `jsx`, `pgsql`, `docker`, `terraform`, `elisp`, `rust,ignore`,
+`language-python`, …) so the token written in a fence resolves; an `aliases_pick_the_right_grammar`
+test asserts the resolved *grammar name* (F# must not land on GLSL, which owns the `fs` extension),
+and `broad_fence_token_coverage` pins ~200 real-world fence spellings. `src/highlight.rs` classifies
+only fenced blocks (a tagged fence with a known grammar), never auto-detects, caps a single fence at
+256 KiB, and emits only `<span class="hl-…">` atoms — no wrapper, no JS. The page no longer loads
+`hljs`: the three `__MDVIEW_HLJS_*` placeholders, the `.hljs-*` overrides, the
+`highlightBlock`/`AUTO_SUBSET` pass, `hljs_js()`/`scope_css()`, and the three vendored files are gone.
+One `frontend/code-highlight.css` carries the warm light/dark palette, injected through
+`__MDVIEW_CODE_CSS__`; its 14 semantic atoms (including diff `inserted`/`deleted`) are covered by a
+unit test, and `tools/test-code-highlight.js` reads the *computed* colours in headless Chrome to
+prove `#9a5b2e/#4e7a52/#3f5a78` (light) and `#d69a63/#a4c08a/#a9c0d4` (dark) actually resolve.
+Untagged and unknown fences stay plain text; `</code></pre><script>` inside an `html` fence is
+escaped, not executed. The syntax set is lazy (`OnceLock`), so its cost is paid only when a page
+contains code. Measured in release on a 418 KB / 500-fence document: ~140 ms warm for a
+single-language document; a mixed 20-language document takes ~0.93 s on first use because syntect
+compiles each grammar's regexes on demand, then ~130 ms for every later document in the same process
+(grammar compilation is per-process, not per-document). Exe is now 8,161,280 B (+2.23 MB over the
+Phase 1 5.93 MB) — the price of an offline grammar engine; a default-only syntect set would be
+7,539,200 B but loses TypeScript, TOML, INI, C#, and Kotlin, so feature parity wins. The same work
+fixes a latent Phase 0 defect: the injected IPC token was used as a dot-property (`window.<hex>`), a
+syntax error whenever the random token starts with a digit; the page and the close fallback now use
+bracket-string access (`window["<hex>"]`), and the close script interpolates the token value with a
+unit test pinning the form.
 
 ### Phase 3 — Keystone refactor: a real document model (weeks)
 - Build `Block`/`Inline` enums from the same pulldown event stream; keep the HTML emitter as the first

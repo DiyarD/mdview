@@ -298,15 +298,7 @@ fn main() {
                     // anything uncommitted, prompts, flushes, and only then
                     // posts "confirm_close". If the page cannot answer, fall
                     // through to the plain close it would have done anyway.
-                    let _ = webview.evaluate_script(
-                        "if(window.__mdview_before_close){\
-                           Promise.resolve(window.__mdview_before_close()).catch(function(){\
-                             if(window.ipc){window.ipc.postMessage(JSON.stringify({cmd:'confirm_close',id:'close',token:window.__MDVIEW_IPC_TOKEN__}));}\
-                           });\
-                         }else if(window.ipc){\
-                           window.ipc.postMessage(JSON.stringify({cmd:'confirm_close',id:'close',token:window.__MDVIEW_IPC_TOKEN__}));\
-                         }",
-                    );
+                    let _ = webview.evaluate_script(&close_script());
                 }
                 WindowEvent::DroppedFile(path) => {
                     // OS-level file drop (JS drop handler covers the WebView area too).
@@ -2081,6 +2073,25 @@ fn ipc_authorized(v: &serde_json::Value) -> bool {
     v.get("token").and_then(|t| t.as_str()) == Some(ipc_token())
 }
 
+/// JS run when the OS asks the window to close: give the page one chance to
+/// flush or veto, then ask the host to confirm. The launch token is a global
+/// whose *name* is the token itself (`frontend/index.html` assigns it in
+/// bracket form and `build_html` substitutes the placeholder), so it must be
+/// interpolated here. A dot property would be a syntax error whenever the
+/// random token starts with a digit.
+fn close_script() -> String {
+    let token = ipc_token();
+    format!(
+        "if(window.__mdview_before_close){{\
+           Promise.resolve(window.__mdview_before_close()).catch(function(){{\
+             if(window.ipc){{window.ipc.postMessage(JSON.stringify({{cmd:'confirm_close',id:'close',token:window[\"{token}\"]}}));}}\
+           }});\
+         }}else if(window.ipc){{\
+           window.ipc.postMessage(JSON.stringify({{cmd:'confirm_close',id:'close',token:window[\"{token}\"]}}));\
+         }}"
+    )
+}
+
 fn send_ipc_result(
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
     id: &str,
@@ -2686,6 +2697,19 @@ mod tests {
         assert!(html.contains(token), "launch token not injected");
         // Stable within a launch: every page build gets the same capability.
         assert_eq!(token, ipc_token());
+    }
+
+    #[test]
+    fn close_script_reads_the_token_global_in_bracket_form() {
+        let script = close_script();
+        let token = ipc_token();
+        // The page's global is *named* by the token value, so the script must
+        // interpolate it, not reference the placeholder name.
+        assert!(script.contains(&format!("window[\"{token}\"]")), "{script}");
+        assert!(!script.contains("__MDVIEW_IPC_TOKEN__"), "{script}");
+        assert!(!script.contains(&format!("window.{token}")), "{script}");
+        // A digit-leading token is the case a dot property would break.
+        assert!(script.contains("token:window[\""));
     }
 
     #[test]
@@ -3318,7 +3342,8 @@ mod tests {
         let css = include_str!("../frontend/code-highlight.css");
         for atom in [
             "comment", "string", "constant", "numeric", "keyword", "storage",
-            "control", "type", "variable", "entity", "support",
+            "control", "type", "variable", "entity", "support", "inserted",
+            "deleted",
         ] {
             let plain = format!(".markdown-body .hl-{atom}");
             let darkened = format!("html.dark .markdown-body .hl-{atom}");

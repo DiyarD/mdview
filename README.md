@@ -103,10 +103,17 @@ by the document are fetched (see below), never the viewer itself.
 ### Code
 
 Fenced blocks are highlighted in Rust by [syntect](https://github.com/trishume/syntect),
-using the bat/Sublime grammar set, so there is no JavaScript highlighter and no
-CDN. An **unlabelled or unknown fence stays plain text** — nothing is guessed —
-and a single fence is capped at 256 KiB so a pathological block can never stall
-the page.
+using the bat/Sublime grammar set — **221 grammars**, from C, Rust and Go to
+TypeScript, Kotlin, Elixir, Haskell, SQL, Dockerfile, TOML and LaTeX. Common
+spellings are normalized (`csharp`, `c#`, `golang`, `objectivec`, `shell`,
+`jsx`, `rust,ignore`, `language-python`), so the tag people actually type
+resolves. There is no JavaScript highlighter and no CDN.
+
+An **unlabelled or unknown fence stays plain text** — nothing is guessed — and a
+single fence is capped at 256 KiB so a pathological block can never stall the
+page. A fence whose language has no bundled grammar (for example PowerShell,
+VB.NET, WebAssembly or Pug) is still rendered as readable monospace text rather
+than being dropped.
 
 ![Code blocks, syntax highlighted](docs/screenshots/04-code.png)
 

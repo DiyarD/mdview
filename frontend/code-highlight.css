@@ -18,6 +18,8 @@
 .markdown-body .hl-variable{ color:#8a6414; }
 .markdown-body .hl-entity{ color:#7a5c48; }
 .markdown-body .hl-support{ color:#7a5c48; }
+.markdown-body .hl-inserted{ color:#4e7a52; }
+.markdown-body .hl-deleted{ color:#9a5b2e; }
 .markdown-body .hl-entity.hl-function{ color:#3f5a78; }
 
 html.dark .markdown-body .hl-comment{ color:#8f8069; }
@@ -28,4 +30,6 @@ html.dark .markdown-body .hl-control,html.dark .markdown-body .hl-type{ color:#d
 html.dark .markdown-body .hl-variable{ color:#d9b36a; }
 html.dark .markdown-body .hl-entity{ color:#c09a72; }
 html.dark .markdown-body .hl-support{ color:#c09a72; }
+html.dark .markdown-body .hl-inserted{ color:#a4c08a; }
+html.dark .markdown-body .hl-deleted{ color:#d69a63; }
 html.dark .markdown-body .hl-entity.hl-function{ color:#a9c0d4; }
