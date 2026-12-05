@@ -558,6 +558,24 @@ unit test pinning the form.
   the only thing the UI consumes for structure; the emitter stays linear — measured ms/block and
   peak RSS on the 1 MB / 10k-block fixture do not regress against the old emitter.
 
+**Status (2026-12-05) — model shipped, parity proven.** `src/doc.rs` now owns the parse: typed
+`Block`/`Inline` enums, per-top-level-block `BlockSpan`s and a flat plain-text index, built from the
+same pulldown stream. The HTML backend is a model walker (`Document::to_html`) that reproduces
+pulldown's writer exactly (escaping is pulldown's own `pulldown-cmark-escape`, not a reimplementation).
+`render_markdown_to_html` is now model-only; the old event writer survives as `#[cfg(test)]
+render_markdown_reference`, and `block_spans()` returns the model's spans (the old independent line
+scanner is likewise test-only). Two tests pin the exit criterion over a corpus of the repo's five
+markdown files plus 22 generated edge cases (headings with attributes, aligned tables, footnotes,
+math, frontmatter, allow-listed/hostile HTML, tight/loose lists, tasks, alerts, every fence flavour,
+CRLF, unicode, entities, media/image links, wide tables): `model_html_matches_the_event_writer_byte_for_byte`
+and `model_spans_match_the_line_scanner` both pass. Measured on a 1 MB / 31,850-block fixture in
+release: reference 889 ms vs model 907 ms (~2%, within run noise), parse 41 ms, emit 545 ms, output
+identical at 11,467,630 bytes. Peak working set 43.9 MB vs 39.7 MB (+4.2 MB transient; the tree is
+dropped as it is emitted and idle RAM is unchanged). Boxing the fat enum variants, merging adjacent
+text runs and consuming the model during emission took the peak from 70 MB to 43.9 MB. Decision:
+accept the ~4 MB transient and ~2% time for a typed structure that the native renderer, find and
+annotations can share; revisit with a borrowed/arena model if Phase 4 profiles it.
+
 ### Phase 4 — Native reading renderer behind a flag (weeks–months)
 - `parley` for text, own block flow, `tiny-skia` or `vello` for paint, own scroll container; math via
   RaTeX and diagrams via Merman (both return SVG, so the paint path is shared with `resvg`).

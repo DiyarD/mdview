@@ -12,6 +12,9 @@ license = "MIT"
 tao = "0.37"
 wry = "0.57"
 pulldown-cmark = "0.13"
+# The HTML backend reuses pulldown's own escaping so byte parity with the old
+# event-stream writer is exact rather than reimplemented.
+pulldown-cmark-escape = "0.11"
 # Spec tokenizer for the raw-HTML allow-list sanitizer (Phase 0). Only the
 # tokenizer is used; no DOM is built. Pure Rust, already in the lock graph.
 html5ever = "0.39"

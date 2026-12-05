@@ -22,6 +22,7 @@ use wry::{DragDropEvent, NewWindowResponse, PageLoadEvent, WebViewBuilder};
 
 mod appicon;
 mod db;
+mod doc;
 mod highlight;
 mod sanitize;
 
@@ -393,29 +394,13 @@ fn main() {
 /// Every markdown option the renderer understands — block-span extraction must
 /// see exactly the same document the HTML renderer sees.
 fn md_options() -> pulldown_cmark::Options {
-    use pulldown_cmark::Options;
-    let mut opts = Options::empty();
-    opts.insert(Options::ENABLE_TABLES);
-    opts.insert(Options::ENABLE_FOOTNOTES);
-    opts.insert(Options::ENABLE_STRIKETHROUGH);
-    opts.insert(Options::ENABLE_TASKLISTS);
-    opts.insert(Options::ENABLE_HEADING_ATTRIBUTES);
-    opts.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
-    opts.insert(Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS);
-    // Math is parsed here (so GFM emphasis can't mangle subscripts like
-    // $s_{it}$) but NOT typeset here: it lands as
-    // <span class="math math-inline|math-display">latex</span>, which the
-    // page hands to KaTeX directly. (Rendering the MathML pulldown-cmark
-    // would otherwise emit needs a full MathML typesetter, and stripping the
-    // $ delimiters breaks KaTeX's delimiter-driven auto-render.)
-    opts.insert(Options::ENABLE_MATH);
-    opts.insert(Options::ENABLE_GFM);
-    opts
+    doc::md_options()
 }
 
 /// The kind of one top-level markdown block — used to tag rendered blocks for
 /// the editor (and for sanity-checking the DOM). `None` = not a top-level
 /// block start.
+#[cfg(test)]
 fn top_block_kind(tag: &pulldown_cmark::Tag) -> Option<&'static str> {
     use pulldown_cmark::Tag;
     Some(match tag {
@@ -433,18 +418,16 @@ fn top_block_kind(tag: &pulldown_cmark::Tag) -> Option<&'static str> {
     })
 }
 
-/// One top-level markdown block, in line coordinates. Byte offsets are
-/// deliberately not exposed: the page is UTF-16 and we refuse to let JS do
-/// byte math. `start_line` inclusive, `end_line` exclusive.
-#[derive(serde::Serialize, Debug, Clone, PartialEq)]
-pub(crate) struct BlockSpan {
-    pub index: usize,
-    pub kind: &'static str,
-    pub start_line: usize,
-    pub end_line: usize,
+/// One top-level markdown block, in line coordinates (see `doc::BlockSpan`).
+pub(crate) use doc::BlockSpan;
+
+/// Collect top-level block spans of the document from the same model the
+/// renderer uses, so structure has one source of truth.
+pub(crate) fn block_spans(md: &str) -> Vec<BlockSpan> {
+    doc::Document::parse(md).spans
 }
 
-/// Line starts (byte offset of each line's first byte) and the line of a byte.
+#[cfg(test)]
 fn line_table(md: &str) -> Vec<usize> {
     let mut starts = vec![0usize];
     for (i, b) in md.bytes().enumerate() {
@@ -455,6 +438,7 @@ fn line_table(md: &str) -> Vec<usize> {
     starts
 }
 
+#[cfg(test)]
 fn line_of(table: &[usize], byte: usize) -> usize {
     match table.binary_search(&byte) {
         Ok(n) => n,
@@ -462,9 +446,8 @@ fn line_of(table: &[usize], byte: usize) -> usize {
     }
 }
 
-/// Collect top-level block spans of the (already truncated) document. Runs
-/// the exact same parser configuration as the renderer.
-pub(crate) fn block_spans(md: &str) -> Vec<BlockSpan> {
+#[cfg(test)]
+fn block_spans_reference(md: &str) -> Vec<BlockSpan> {
     use pulldown_cmark::{Event, Parser};
     let opts = md_options();
     let table = line_table(md);
@@ -518,11 +501,15 @@ pub(crate) fn block_spans(md: &str) -> Vec<BlockSpan> {
     spans
 }
 
+#[cfg(test)]
 fn kind_of(tag: &pulldown_cmark::Tag) -> &'static str {
     top_block_kind(tag).unwrap_or("unknown")
 }
 
-fn render_markdown_to_html(md: &str, base: Option<&str>) -> String {
+/// Reference writer: the pre-model event-stream path, kept only so the parity
+/// test can prove the model's HTML backend is byte-identical.
+#[cfg(test)]
+fn render_markdown_reference(md: &str, base: Option<&str>) -> String {
     use pulldown_cmark::{html, Parser};
     let md = truncate_str(md, MAX_MD_BYTES);
     let opts = md_options();
@@ -612,6 +599,18 @@ fn render_markdown_to_html(md: &str, base: Option<&str>) -> String {
         }
     }
     flush(&mut out, &mut buf, &mut blk_index, false);
+    let out = resolve_media_urls(out, base);
+    let out = upgrade_image_links(out);
+    let out = ensure_video_controls(out);
+    wrap_tables(out)
+}
+
+/// The document rendered through the typed model (`doc`): the only shipping
+/// HTML backend. The model owns structure; this applies the URL/media/table
+/// post-passes that operate on the emitted fragment.
+fn render_markdown_to_html(md: &str, base: Option<&str>) -> String {
+    let md = truncate_str(md, MAX_MD_BYTES);
+    let out = doc::Document::parse(md).to_html();
     let out = resolve_media_urls(out, base);
     let out = upgrade_image_links(out);
     let out = ensure_video_controls(out);
@@ -3331,6 +3330,120 @@ mod tests {
             let html = render_markdown_to_html(md, None);
             assert!(!html.contains("hl-"), "{md:?} unexpectedly highlighted: {html}");
             assert!(html.contains("plain text here") || html.contains("indented code here"), "{html}");
+        }
+    }
+
+    fn parity_corpus() -> Vec<(String, String)> {
+        let mut corpus = Vec::new();
+        for path in [
+            "README.md",
+            "refactor.md",
+            "edit_mode_refactor.md",
+            "editing_plan.md",
+            "docs/demo/field-notes.md",
+        ] {
+            if let Ok(md) = std::fs::read_to_string(path) {
+                corpus.push((path.to_string(), md));
+            }
+        }
+        let generated: &[(&str, &str)] = &[
+            ("empty", ""),
+            ("headings", "# One\n\n## Two {#custom .cls key=val}\n\n### Three ###\n"),
+            (
+                "inline",
+                "Text with *em*, **strong**, ~~strike~~, `code`, [link](https://x.test/a?b=1&c=2 \"t\"), and ![alt *em* `code`](img.png \"pic\").\n",
+            ),
+            (
+                "table",
+                "| left | center | right | none |\n|:--|:-:|--:|---|\n| a | b | c | d |\n| 1 | 2 | 3 | 4 |\n",
+            ),
+            (
+                "footnotes",
+                "Ref[^a] and again[^a] and other[^b].\n\n[^a]: first\n\n    second para\n\n[^b]: second\n",
+            ),
+            (
+                "math",
+                "Inline $a_{it} + b$ here.\n\n$$\n\\sum_{i=0}^n i\n$$\n",
+            ),
+            (
+                "frontmatter",
+                "---\ntitle: x\ntags: [a, b]\n---\n\n# Body\n\n+++\nk = 1\n+++\n\nafter\n",
+            ),
+            (
+                "html",
+                "<details><summary>s</summary>\n\nraw **md** inside\n\n</details>\n\n<img src=\"x.png\" onerror=\"alert(1)\">\n\npara <br> tail <script>x</script>\n",
+            ),
+            (
+                "lists",
+                "- a\n- b\n  - nested\n\n3. three\n4. four\n\n- [ ] todo\n- [x] done\n",
+            ),
+            (
+                "quote",
+                "> quoted\n> > nested\n\n> [!NOTE]\n> alert body\n\n> [!WARNING]\n> warn\n",
+            ),
+            (
+                "code",
+                "```rust\nfn main() { let x = 1; }\n```\n\n```\nplain <b>\n```\n\n    indented code\n\n```html\n</code></pre><script>alert(1)</script>\n```\n\n```rust ignore\nlet y = 2;\n```\n\n```\n```\n",
+            ),
+            ("rule", "a\n\n---\n\nb\n"),
+            ("breaks", "soft\nline\n\nhard  \nline\n"),
+            (
+                "media",
+                "![rel](pic.png) ![abs](https://x.test/i.png) ![data](data:image/png;base64,AA)\n\n[![wrapped](inner.png)](https://x.test/page)\n\n<video src=\"clip.mp4\"></video>\n\n[doc](note.md) [pdf](a.pdf)\n",
+            ),
+            ("crlf", "# Win\r\n\r\ntext\r\n\r\n- a\r\n- b\r\n"),
+            ("unicode", "# Héllo → 世界\n\nEmoji 🎉 and combining é.\n"),
+            ("entities", "a & b < c > d \" q ' z\n\n`<tag> & stuff`\n"),
+            (
+                "wide-table",
+                "| a very long header | another very long header |\n|---|---|\n| 1 | 2 |\n",
+            ),
+            ("display-math-block", "$$\nx = 1\n$$\n"),
+            ("task-nested", "- [x] done\n  - [ ] child\n"),
+            ("image-alt-html", "![a <b>bold</b> c](x.png)\n"),
+        ];
+        for (name, md) in generated {
+            corpus.push((name.to_string(), md.to_string()));
+        }
+        corpus
+    }
+
+    #[test]
+    fn model_html_matches_the_event_writer_byte_for_byte() {
+        // Phase 3 exit criterion: the typed model's HTML backend must be
+        // indistinguishable from the old event-stream writer on every fixture.
+        let corpus = parity_corpus();
+        assert!(corpus.len() >= 20, "corpus shrank: {}", corpus.len());
+        let mut failures = Vec::new();
+        for (name, md) in corpus {
+            let old = render_markdown_reference(&md, Some("C:/docs"));
+            let new = render_markdown_to_html(&md, Some("C:/docs"));
+            if old != new {
+                let at = old
+                    .bytes()
+                    .zip(new.bytes())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(old.len().min(new.len()));
+                failures.push(format!(
+                    "{name}: first difference at byte {at}\n old: {:?}\n new: {:?}",
+                    &old[at.saturating_sub(40)..(at + 80).min(old.len())],
+                    &new[at.saturating_sub(40)..(at + 80).min(new.len())],
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{} fixture(s) diverged:\n{}", failures.len(), failures.join("\n"));
+    }
+
+    #[test]
+    fn model_spans_match_the_line_scanner() {
+        // Structure has one source of truth: the model's spans must equal the
+        // old independent event scan on every fixture.
+        for (name, md) in parity_corpus() {
+            assert_eq!(
+                block_spans_reference(&md),
+                block_spans(&md),
+                "spans diverged on {name}"
+            );
         }
     }
 

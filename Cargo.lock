@@ -1596,6 +1596,7 @@ dependencies = [
  "http",
  "miniz_oxide 0.9.1",
  "pulldown-cmark",
+ "pulldown-cmark-escape",
  "rusqlite",
  "serde",
  "serde_json",
