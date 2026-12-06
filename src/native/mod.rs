@@ -27,7 +27,7 @@ use tao::{
 };
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
-use crate::doc::{Block, Document, Heading, Inline, TableBlock};
+use crate::doc::{Block, Document, Heading, ImageInline, Inline, TableBlock};
 
 /* ================================= theme ================================= */
 
@@ -119,6 +119,15 @@ pub enum Placed {
     Text(PlacedText),
     Rect(PlacedRect),
     Line(PlacedLine),
+    Image(PlacedImage),
+}
+
+pub struct PlacedImage {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub pixmap: Pixmap,
 }
 
 #[derive(Default)]
@@ -132,6 +141,8 @@ pub struct LaidOut {
 pub struct Engine {
     font_cx: FontContext,
     layout_cx: LayoutContext<Brush>,
+    /// DPI factor of the current layout; set by `layout`.
+    scale: f32,
 }
 
 const SERIF: &str = "Georgia";
@@ -155,18 +166,32 @@ impl Engine {
         Self {
             font_cx: FontContext::new(),
             layout_cx: LayoutContext::new(),
+            scale: 1.0,
         }
     }
 
-    /// Lay the whole document out at `width` logical pixels.
-    pub fn layout(&mut self, document: &Document, width: f32, theme: &Theme) -> LaidOut {
+    /// Lay the whole document out at `width` physical pixels for a display
+    /// `scale` (DPI factor). Parley receives the scale, so style lengths stay
+    /// logical while all coordinates come out in physical pixels.
+    pub fn layout(
+        &mut self,
+        document: &Document,
+        width: f32,
+        scale: f32,
+        base: Option<&str>,
+        theme: &Theme,
+    ) -> LaidOut {
+        let scale = scale.max(1.0);
+        self.scale = scale;
         let mut cursor = Cursor {
             engine: self,
             out: LaidOut::default(),
-            width: width.max(160.0),
+            width: width.max(160.0 * scale),
             y: 0.0,
             theme,
             indent: 0.0,
+            scale,
+            base,
         };
         for block in &document.blocks {
             cursor.block(block, 0);
@@ -185,7 +210,9 @@ impl Engine {
         styles: &[StyleRun],
         line_height: f32,
     ) -> Layout<Brush> {
-        let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, text, 1.0, true);
+        let mut builder = self
+            .layout_cx
+            .ranged_builder(&mut self.font_cx, text, self.scale, true);
         builder.push_default(StyleProperty::FontFamily(FontFamily::Source(family.into())));
         builder.push_default(StyleProperty::FontSize(base_size));
         builder.push_default(StyleProperty::LineHeight(
@@ -380,6 +407,11 @@ struct Cursor<'a> {
     y: f32,
     theme: &'a Theme,
     indent: f32,
+    /// DPI factor: font sizes go through parley's scale, fixed spacings are
+    /// multiplied here.
+    scale: f32,
+    /// Document base (directory or URL) for resolving relative media refs.
+    base: Option<&'a str>,
 }
 
 const BODY: f32 = 16.0;
@@ -426,36 +458,24 @@ impl<'a> Cursor<'a> {
 
     fn block(&mut self, block: &Block, depth: usize) {
         let theme = *self.theme;
+        let s = self.scale;
         let left = self.indent;
-        let width = (self.width - left).max(80.0);
+        let width = (self.width - left).max(80.0 * s);
         if depth >= MAX_NEST {
             let text = crate::doc::text_of_blocks(std::slice::from_ref(block));
             let h = self.text(&text, left, width, BODY, SERIF, color(theme.fg), &[], LINE);
-            self.y += h + 10.0;
+            self.y += h + 10.0 * s;
             return;
         }
         match block {
             Block::Heading(heading) => {
-                self.y += 14.0;
+                self.y += 14.0 * s;
                 self.heading(heading, left, width, depth);
-                self.y += 6.0;
+                self.y += 6.0 * s;
             }
-            Block::Paragraph(inlines) | Block::Inline(inlines) => {
-                let flat = FlatInline::from_inlines(inlines, accent(*self.theme));
-                let h = self.text(
-                    &flat.text,
-                    left,
-                    width,
-                    BODY,
-                    SERIF,
-                    color(theme.fg),
-                    &flat.styles,
-                    LINE,
-                );
-                self.y += h + 10.0;
-            }
+            Block::Paragraph(inlines) | Block::Inline(inlines) => self.paragraph(inlines),
             Block::CodeBlock(code) => {
-                let pad = 12.0;
+                let pad = 12.0 * s;
                 let text = code.chunks.concat();
                 let mut layouts = Vec::new();
                 let mut total = 0.0f32;
@@ -472,19 +492,19 @@ impl<'a> Cursor<'a> {
                     total += layout.height();
                     layouts.push(layout);
                 }
-                let h = total.max(18.2) + pad * 2.0;
-                self.rect(left, self.y, width, h, [theme.pre_bg[0], theme.pre_bg[1], theme.pre_bg[2], 255], 8.0);
+                let h = total.max(18.2 * s) + pad * 2.0;
+                self.rect(left, self.y, width, h, [theme.pre_bg[0], theme.pre_bg[1], theme.pre_bg[2], 255], 8.0 * s);
                 let mut inner_y = self.y + pad;
                 for layout in layouts {
                     let lh = layout.height();
                     self.push(Placed::Text(PlacedText { x: left + pad, y: inner_y, layout }));
                     inner_y += lh;
                 }
-                self.y += h + 12.0;
+                self.y += h + 12.0 * s;
             }
             Block::BlockQuote { kind, children } => {
-                let bar = 3.0;
-                let pad = 14.0;
+                let bar = 3.0 * s;
+                let pad = 14.0 * s;
                 let start = self.y;
                 self.indent += bar + pad;
                 for child in children {
@@ -494,7 +514,7 @@ impl<'a> Cursor<'a> {
                 let h = (self.y - start).max(1.0);
                 self.rect(left, start, bar, h, [theme.quote_bar[0], theme.quote_bar[1], theme.quote_bar[2], 255], 0.0);
                 let _ = kind;
-                self.y += 6.0;
+                self.y += 6.0 * s;
             }
             Block::List { items, start } => {
                 let mut number = start.unwrap_or(1);
@@ -507,7 +527,7 @@ impl<'a> Cursor<'a> {
                         number += 1;
                         // Wide enough for the marker at this digit count, so a
                         // 3-digit ordered list never wraps its own number.
-                        let marker_w = marker.chars().count() as f32 * 9.0;
+                        let marker_w = marker.chars().count() as f32 * 9.0 * s;
                         let marker_y = self.y;
                         self.text(
                             &marker,
@@ -525,11 +545,11 @@ impl<'a> Cursor<'a> {
                         }
                         self.indent -= marker_w;
                         if self.y == marker_y {
-                            self.y += BODY * LINE;
+                            self.y += BODY * LINE * s;
                         }
                     }
                 }
-                self.y += 4.0;
+                self.y += 4.0 * s;
             }
             Block::ListItem(children) => {
                 for child in children {
@@ -538,7 +558,7 @@ impl<'a> Cursor<'a> {
             }
             Block::Table(table) => {
                 self.table(table, left, width);
-                self.y += 12.0;
+                self.y += 12.0 * s;
             }
             Block::FootnoteDefinition { name, children } => {
                 let h = self.text(
@@ -552,38 +572,108 @@ impl<'a> Cursor<'a> {
                     1.4,
                 );
                 self.y += h;
-                self.indent += 18.0;
+                self.indent += 18.0 * s;
                 for child in children {
                     self.block(child, depth + 1);
                 }
-                self.indent -= 18.0;
-                self.y += 6.0;
+                self.indent -= 18.0 * s;
+                self.y += 6.0 * s;
             }
             Block::HtmlBlock(html) => {
                 let text = crate::sanitize::raw_text(html);
                 if !text.trim().is_empty() {
                     let h = self.text(&text, left, width, BODY, SERIF, color(theme.fg), &[], LINE);
-                    self.y += h + 8.0;
+                    self.y += h + 8.0 * s;
                 }
             }
             Block::MetadataBlock { .. } => {}
             Block::Rule => {
-                self.y += 12.0;
+                self.y += 12.0 * s;
                 self.line(
                     left,
                     self.y,
                     left + width,
                     self.y,
-                    1.0,
+                    s.max(1.0),
                     [theme.border[0], theme.border[1], theme.border[2], 255],
                 );
-                self.y += 14.0;
+                self.y += 14.0 * s;
             }
             Block::DisplayMath(text) => {
-                let h = self.placeholder(&format!("math: {}", first_line(text)), left, width, 72.0);
-                self.y += h + 10.0;
+                let h = self.placeholder(&format!("math: {}", first_line(text)), left, width, 72.0 * s);
+                self.y += h + 10.0 * s;
             }
         }
+    }
+
+    /// A paragraph or tight-list content: text runs with any image placed in
+    /// the flow (an image gets its own row; inline images inside a sentence
+    /// are rare and would need parley inline boxes).
+    fn paragraph(&mut self, inlines: &[Inline]) {
+        let s = self.scale;
+        let mut start = 0;
+        for (i, inline) in inlines.iter().enumerate() {
+            if let Inline::Image(image) = inline {
+                if start < i {
+                    self.text_run(&inlines[start..i]);
+                }
+                self.image(image, s);
+                start = i + 1;
+            }
+        }
+        if start < inlines.len() {
+            self.text_run(&inlines[start..]);
+        }
+    }
+
+    fn text_run(&mut self, inlines: &[Inline]) {
+        let flat = FlatInline::from_inlines(inlines, accent(*self.theme));
+        let h = self.text(
+            &flat.text,
+            self.indent,
+            self.width - self.indent,
+            BODY,
+            SERIF,
+            color(self.theme.fg),
+            &flat.styles,
+            LINE,
+        );
+        self.y += h + 10.0 * self.scale;
+    }
+
+    /// Place one image, scaled to the column. Undecodable or remote images
+    /// fall back to their alt text rather than vanishing.
+    fn image(&mut self, image: &ImageInline, s: f32) {
+        let Some(pixmap) = load_image(&image.dest, self.base) else {
+            let alt = FlatInline::from_inlines(&image.alt, accent(*self.theme));
+            if !alt.text.trim().is_empty() {
+                let h = self.text(
+                    &alt.text,
+                    self.indent,
+                    self.width - self.indent,
+                    13.0,
+                    SANS,
+                    color(self.theme.quote),
+                    &alt.styles,
+                    1.4,
+                );
+                self.y += h + 6.0 * s;
+            }
+            return;
+        };
+        let max_w = (self.width - self.indent).max(40.0);
+        let src_w = pixmap.width() as f32;
+        let src_h = pixmap.height() as f32;
+        let w = src_w.min(max_w);
+        let h = src_h * w / src_w.max(1.0);
+        self.push(Placed::Image(PlacedImage {
+            x: self.indent,
+            y: self.y,
+            w,
+            h,
+            pixmap,
+        }));
+        self.y += h + 10.0 * s;
     }
 
     fn heading(&mut self, heading: &Heading, left: f32, width: f32, _depth: usize) {
@@ -609,18 +699,19 @@ impl<'a> Cursor<'a> {
 
     fn placeholder(&mut self, label: &str, left: f32, width: f32, height: f32) -> f32 {
         let theme = *self.theme;
+        let s = self.scale;
         self.rect(
             left,
             self.y,
             width,
             height,
             [theme.pre_bg[0], theme.pre_bg[1], theme.pre_bg[2], 255],
-            8.0,
+            8.0 * s,
         );
         self.text(
             label,
-            left + 12.0,
-            width - 24.0,
+            left + 12.0 * s,
+            width - 24.0 * s,
             12.0,
             MONO,
             color(theme.quote),
@@ -632,20 +723,21 @@ impl<'a> Cursor<'a> {
 
     fn table(&mut self, table: &TableBlock, left: f32, width: f32) {
         let theme = *self.theme;
+        let s = self.scale;
         let columns = table
             .head
             .len()
             .max(table.rows.iter().map(|r| r.len()).max().unwrap_or(0))
             .max(1);
         let col_w = width / columns as f32;
-        let pad = 8.0;
+        let pad = 8.0 * s;
         self.table_row(&table.head, left, col_w, pad, true);
         self.line(
             left,
             self.y,
             left + width,
             self.y,
-            1.0,
+            s.max(1.0),
             [theme.tbl_head_line[0], theme.tbl_head_line[1], theme.tbl_head_line[2], 255],
         );
         for (i, row) in table.rows.iter().enumerate() {
@@ -667,14 +759,15 @@ impl<'a> Cursor<'a> {
             self.y,
             left + width,
             self.y,
-            1.0,
+            s.max(1.0),
             [theme.border[0], theme.border[1], theme.border[2], 255],
         );
     }
 
     fn table_row_height(&mut self, cells: &[Vec<Inline>], col_w: f32, pad: f32) -> f32 {
         let theme = *self.theme;
-        let mut h: f32 = 26.0;
+        let s = self.scale;
+        let mut h: f32 = 26.0 * s;
         for cell in cells {
             let flat = FlatInline::from_inlines(cell, accent(theme));
             let layout = self.engine.text_layout(
@@ -686,7 +779,7 @@ impl<'a> Cursor<'a> {
                 &flat.styles,
                 1.35,
             );
-            h = h.max(layout.height() + 12.0);
+            h = h.max(layout.height() + 12.0 * s);
         }
         h
     }
@@ -700,8 +793,9 @@ impl<'a> Cursor<'a> {
         header: bool,
     ) -> f32 {
         let theme = *self.theme;
+        let s = self.scale;
         let top = self.y;
-        let mut row_h: f32 = 26.0;
+        let mut row_h: f32 = 26.0 * s;
         for (i, cell) in cells.iter().enumerate() {
             let flat = FlatInline::from_inlines(cell, accent(theme));
             let layout = self.engine.text_layout(
@@ -714,9 +808,9 @@ impl<'a> Cursor<'a> {
                 1.35,
             );
             let h = layout.height();
-            row_h = row_h.max(h + 12.0);
+            row_h = row_h.max(h + 12.0 * s);
             let x = left + i as f32 * col_w + pad;
-            let y = top + 6.0;
+            let y = top + 6.0 * s;
             self.push(Placed::Text(PlacedText { x, y, layout }));
         }
         self.line(
@@ -724,7 +818,7 @@ impl<'a> Cursor<'a> {
             top + row_h,
             left + col_w * cells.len() as f32,
             top + row_h,
-            1.0,
+            s.max(1.0),
             [theme.border[0], theme.border[1], theme.border[2], 255],
         );
         self.y += row_h;
@@ -732,8 +826,18 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn first_line(text: &str) -> String {
-    let line = text.lines().next().unwrap_or("").trim();
+/// Decode a local image reference. Remote images need the async fetch pipeline
+/// (the WebView path's job today), so they fall back to alt text here.
+fn load_image(dest: &str, base: Option<&str>) -> Option<Pixmap> {
+    let resolved = crate::resolve_media_ref(dest, base);
+    let path = crate::decode_local_media_url(&resolved)?;
+    let bytes = std::fs::read(path).ok()?;
+    let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let (w, h) = image.dimensions();
+    Pixmap::from_vec(image.into_raw(), tiny_skia::IntSize::from_wh(w, h)?)
+}
+
+fn first_line(text: &str) -> String {    let line = text.lines().next().unwrap_or("").trim();
     if line.chars().count() > 60 {
         line.chars().take(60).collect::<String>() + "…"
     } else {
@@ -749,9 +853,9 @@ fn first_line(text: &str) -> String {
 /// snappy page and a slideshow.
 #[derive(Default)]
 pub struct GlyphCache {
-    /// Rasterized coverage masks, keyed by (font blob, face, size, x phase,
-    /// y phase). Rendering a mask is ~10x the cost of blitting it, and a
-    /// document repeats a few hundred glyph shapes millions of times.
+    /// Rasterized coverage masks, keyed by (font blob, face, size, glyph id,
+    /// x phase, y phase). Rendering a mask is ~10x the cost of blitting it,
+    /// and a document repeats a few hundred glyph shapes millions of times.
     masks: std::collections::HashMap<(usize, u32, u32, u32, u8, u8), Option<GlyphMask>>,
 }
 
@@ -945,6 +1049,29 @@ pub fn paint(
                 stats.items_visited += 1;
                 stats.glyphs_painted += paint_text(out, t, scroll, cache);
             }
+            Placed::Image(img) => {
+                if img.y + img.h < top || img.y > bottom {
+                    continue;
+                }
+                stats.items_visited += 1;
+                let mut paint = tiny_skia::PixmapPaint::default();
+                paint.quality = tiny_skia::FilterQuality::Bilinear;
+                let sx = img.w / img.pixmap.width().max(1) as f32;
+                let sy = img.h / img.pixmap.height().max(1) as f32;
+                let transform = if (sx - 1.0).abs() < 0.001 && (sy - 1.0).abs() < 0.001 {
+                    Transform::identity()
+                } else {
+                    Transform::from_scale(sx, sy)
+                };
+                out.draw_pixmap(
+                    img.x as i32,
+                    (img.y - scroll) as i32,
+                    img.pixmap.as_ref(),
+                    &paint,
+                    transform,
+                    None,
+                );
+            }
         }
     }
     stats
@@ -1059,8 +1186,11 @@ pub struct NativeView {
     pub theme: Theme,
     pub width: u32,
     pub height: u32,
+    pub scale: f32,
     pub scroll: f32,
     pub content_height: f32,
+    /// Document base (directory or URL) for relative media refs.
+    pub base: Option<String>,
     pub engine: Engine,
     laid: Option<LaidOut>,
     cache: GlyphCache,
@@ -1074,8 +1204,10 @@ impl NativeView {
             theme: Theme::from_background(background),
             width: 1100,
             height: 750,
+            scale: 1.0,
             scroll: 0.0,
             content_height: 0.0,
+            base: None,
             engine: Engine::new(),
             laid: None,
             cache: GlyphCache::new(),
@@ -1088,6 +1220,15 @@ impl NativeView {
             self.width = width;
             self.height = height;
             self.laid = None;
+        }
+    }
+
+    pub fn set_scale(&mut self, scale: f32) {
+        let scale = scale.max(1.0);
+        if (self.scale - scale).abs() > f32::EPSILON {
+            self.scale = scale;
+            self.laid = None;
+            self.cache = GlyphCache::new();
         }
     }
 
@@ -1106,9 +1247,16 @@ impl NativeView {
         if self.laid.is_some() {
             return;
         }
-        let margin = ((self.width as f32 - 860.0) / 2.0).max(24.0);
+        let s = self.scale;
+        let margin = ((self.width as f32 - 860.0 * s) / 2.0).max(24.0 * s);
         let mut engine = std::mem::replace(&mut self.engine, Engine::new());
-        let laid = engine.layout(&self.document, self.width as f32 - margin * 2.0, &self.theme);
+        let laid = engine.layout(
+            &self.document,
+            self.width as f32 - margin * 2.0,
+            self.scale,
+            self.base.as_deref(),
+            &self.theme,
+        );
         self.engine = engine;
         self.content_height = laid.height + margin;
         // Shift every item by the reading margin.
@@ -1117,6 +1265,7 @@ impl NativeView {
             match item {
                 Placed::Text(t) => t.x += margin,
                 Placed::Rect(r) => r.x += margin,
+                Placed::Image(i) => i.x += margin,
                 Placed::Line(l) => {
                     l.x1 += margin;
                     l.x2 += margin;
@@ -1134,8 +1283,9 @@ impl NativeView {
         paint(pixmap, laid, &self.theme, scroll, &mut self.cache);
         // Scrollbar
         if self.content_height > self.height as f32 {
+            let s = self.scale;
             let track_h = self.height as f32;
-            let thumb_h = (track_h * track_h / self.content_height).max(32.0);
+            let thumb_h = (track_h * track_h / self.content_height).max(32.0 * s);
             let thumb_y = (track_h - thumb_h) * self.scroll
                 / (self.content_height - track_h).max(1.0);
             let mut paint = Paint::default();
@@ -1145,7 +1295,9 @@ impl NativeView {
                 self.theme.quote_bar[2],
                 200,
             );
-            if let Some(rect) = tiny_skia::Rect::from_xywh(self.width as f32 - 8.0, thumb_y, 4.0, thumb_h) {
+            if let Some(rect) =
+                tiny_skia::Rect::from_xywh(self.width as f32 - 8.0 * s, thumb_y, 4.0 * s, thumb_h)
+            {
                 pixmap.fill_rect(rect, &paint, Transform::identity(), None);
             }
         }
@@ -1156,7 +1308,12 @@ impl NativeView {
     }
 }
 
-pub fn run(initial_text: &str, name: String, background: (u8, u8, u8, u8)) {
+pub fn run(
+    initial_text: &str,
+    name: String,
+    base: String,
+    background: (u8, u8, u8, u8),
+) {
     let event_loop = EventLoop::new();
     let title = if name.is_empty() {
         "mdview — native".to_string()
@@ -1176,6 +1333,10 @@ pub fn run(initial_text: &str, name: String, background: (u8, u8, u8, u8)) {
     let context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
     let mut surface = softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
     let mut view = NativeView::new(initial_text, name, background);
+    if !base.is_empty() {
+        view.base = Some(base);
+    }
+    view.set_scale(window.scale_factor() as f32);
 
     event_loop.run(move |event, _, control_flow| {
         let window = window.clone();
@@ -1185,6 +1346,10 @@ pub fn run(initial_text: &str, name: String, background: (u8, u8, u8, u8)) {
                 WindowEvent::CloseRequested => *control_flow = ControlFlow::Exit,
                 WindowEvent::Resized(size) => {
                     view.resize(size.width, size.height);
+                    window.request_redraw();
+                }
+                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                    view.set_scale(scale_factor as f32);
                     window.request_redraw();
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
@@ -1220,6 +1385,9 @@ pub fn run(initial_text: &str, name: String, background: (u8, u8, u8, u8)) {
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
+                        view.base = path
+                            .parent()
+                            .map(|p| p.to_string_lossy().into_owned());
                         view.set_document(&text, name.clone());
                         window.set_title(&format!("mdview — {name}"));
                         window.request_redraw();
@@ -1264,7 +1432,83 @@ mod tests {
     }
 
     fn laid(width: f32) -> LaidOut {
-        Engine::new().layout(&fixture_document(), width, &Theme::light())
+        Engine::new().layout(&fixture_document(), width, 1.0, None, &Theme::light())
+    }
+
+    #[test]
+    fn local_images_are_placed_and_missing_ones_fall_back_to_alt() {
+        let dir = std::env::temp_dir().join(format!("mdview-native-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut png = Pixmap::new(400, 200).unwrap();
+        png.fill(tiny_skia::Color::from_rgba8(200, 30, 30, 255));
+        png.save_png(dir.join("pic.png")).unwrap();
+        let document = Document::parse("![alt text](pic.png)\n\n![missing](nope.png)\n");
+        let theme = Theme::light();
+        let laid = Engine::new().layout(
+            &document,
+            600.0,
+            1.0,
+            Some(dir.to_str().unwrap()),
+            &theme,
+        );
+        let images: Vec<_> = laid
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Placed::Image(img) => Some(img),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 1, "only the existing image is placed");
+        assert_eq!((images[0].w, images[0].h), (400.0, 200.0));
+        // The missing image still contributes its alt text as a text run.
+        let text_items = laid
+            .items
+            .iter()
+            .filter(|i| matches!(i, Placed::Text(_)))
+            .count();
+        assert_eq!(text_items, 1, "missing image must fall back to alt text");
+
+        // Wider than the column: scaled down, aspect preserved.
+        let document = Document::parse("![wide](pic.png)\n");
+        let laid = Engine::new().layout(&document, 100.0, 1.0, Some(dir.to_str().unwrap()), &theme);
+        let image = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Image(img) => Some(img),
+                _ => None,
+            })
+            .expect("image placed");
+        assert!((image.w - 160.0).abs() < 1.0, "width {}", image.w);
+        assert!((image.h - 80.0).abs() < 1.0, "height {}", image.h);
+
+        // Painting an image puts its colour on the page.
+        let mut pixmap = Pixmap::new(200, 100).unwrap();
+        paint(&mut pixmap, &laid, &theme, 0.0, &mut GlyphCache::new());
+        let data = pixmap.data();
+        let has_red = data
+            .chunks_exact(4)
+            .any(|px| px[0] > 150 && px[1] < 80 && px[2] < 80);
+        assert!(has_red, "image pixels not painted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layout_scales_with_dpi() {
+        // The same document at 2x DPI and double the pixel width must be
+        // twice as tall: nothing should be laid out in a mix of units.
+        let document = Document::parse(FIXTURE);
+        let theme = Theme::light();
+        let one = Engine::new().layout(&document, 800.0, 1.0, None, &theme);
+        let two = Engine::new().layout(&document, 1600.0, 2.0, None, &theme);
+        let ratio = two.height / one.height;
+        assert!(
+            (ratio - 2.0).abs() < 0.1,
+            "2x DPI height ratio {ratio} ({} vs {})",
+            two.height,
+            one.height
+        );
     }
 
     #[test]
@@ -1290,6 +1534,7 @@ mod tests {
             let (x, y) = match item {
                 Placed::Text(t) => (t.x, t.y),
                 Placed::Rect(r) => (r.x, r.y),
+                Placed::Image(i) => (i.x, i.y),
                 Placed::Line(l) => (l.x1, l.y1),
             };
             assert!(x >= 0.0 && y >= -1.0 && y <= laid.height + 1.0, "item outside: {x},{y}");
@@ -1300,15 +1545,15 @@ mod tests {
     fn layout_is_stable_and_width_responsive() {
         let long = "word ".repeat(160);
         let document = Document::parse(&format!("# H\n\n{long}\n\n```rust\nfn main() {{}}\n```\n"));
-        let narrow = Engine::new().layout(&document, 300.0, &Theme::light());
-        let wide = Engine::new().layout(&document, 900.0, &Theme::light());
+        let narrow = Engine::new().layout(&document, 300.0, 1.0, None, &Theme::light());
+        let wide = Engine::new().layout(&document, 900.0, 1.0, None, &Theme::light());
         assert!(
             narrow.height > wide.height,
             "narrow column should wrap more: {} vs {}",
             narrow.height,
             wide.height
         );
-        let again = Engine::new().layout(&document, 900.0, &Theme::light());
+        let again = Engine::new().layout(&document, 900.0, 1.0, None, &Theme::light());
         assert_eq!(wide.items.len(), again.items.len());
         assert_eq!(wide.height, again.height);
     }
@@ -1358,21 +1603,21 @@ mod tests {
         let md = std::fs::read_to_string("docs/demo/field-notes.md").unwrap_or_else(|_| FIXTURE.into());
         let document = Document::parse(&md);
         let theme = Theme::light();
-        let laid = Engine::new().layout(&document, 860.0, &theme);
+        let laid = Engine::new().layout(&document, 860.0, 1.0, None, &theme);
         let h = (laid.height.ceil() as u32 + 40).min(6000);
         let mut pixmap = Pixmap::new(860, h).unwrap();
         paint(&mut pixmap, &laid, &theme, 0.0, &mut GlyphCache::new());
         std::fs::create_dir_all("target").unwrap();
         pixmap.save_png("target/native-preview.png").unwrap();
         let dark = Theme::dark();
-        let laid = Engine::new().layout(&document, 860.0, &dark);
+        let laid = Engine::new().layout(&document, 860.0, 1.0, None, &dark);
         let mut pixmap = Pixmap::new(860, h).unwrap();
         paint(&mut pixmap, &laid, &dark, 0.0, &mut GlyphCache::new());
         pixmap.save_png("target/native-preview-dark.png").unwrap();
 
         // A small crop of the top of the page, for eyeballing spacing.
         let small = Document::parse("# Title\n\nA paragraph with **bold** text that wraps across a couple of lines when the column is narrow enough to force it.\n\n- one\n- two\n\n> quote\n\n```rust\nfn main() {}\n```\n\n---\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
-        let laid = Engine::new().layout(&small, 520.0, &theme);
+        let laid = Engine::new().layout(&small, 520.0, 1.0, None, &theme);
         let mut pixmap = Pixmap::new(520, 520).unwrap();
         paint(&mut pixmap, &laid, &theme, 0.0, &mut GlyphCache::new());
         pixmap.save_png("target/native-preview-small.png").unwrap();
@@ -1385,7 +1630,7 @@ mod tests {
         // so per-line culling inside paint_text is what keeps the cost fixed.
         let document = Document::parse(&"word ".repeat(200_000));
         let theme = Theme::light();
-        let laid = Engine::new().layout(&document, 860.0, &theme);
+        let laid = Engine::new().layout(&document, 860.0, 1.0, None, &theme);
         let texts = laid.items.iter().filter(|i| matches!(i, Placed::Text(_))).count();
         assert_eq!(texts, 1, "fixture must be one paragraph");
         assert!(laid.height > 100_000.0, "height {}", laid.height);
@@ -1456,7 +1701,7 @@ mod tests {
     fn glyph_mask_cache_is_bounded_and_reused() {
         let document = Document::parse(&"word ".repeat(2_000));
         let theme = Theme::light();
-        let laid = Engine::new().layout(&document, 600.0, &theme);
+        let laid = Engine::new().layout(&document, 600.0, 1.0, None, &theme);
         let mut cache = GlyphCache::new();
         let mut pixmap = Pixmap::new(600, 400).unwrap();
         paint(&mut pixmap, &laid, &theme, 0.0, &mut cache);
@@ -1482,7 +1727,7 @@ mod tests {
         // garbles text while every self-comparing paint test stays green.
         let document = Document::parse("IIW\n");
         let theme = Theme::light();
-        let laid = Engine::new().layout(&document, 400.0, &theme);
+        let laid = Engine::new().layout(&document, 400.0, 1.0, None, &theme);
         let mut cache = GlyphCache::new();
         let mut masks = Vec::new();
         let mut ids = std::collections::BTreeSet::new();
@@ -1558,7 +1803,7 @@ mod tests {
         }
         let document = Document::parse(&md);
         let theme = Theme::light();
-        let laid = Engine::new().layout(&document, 860.0, &theme);
+        let laid = Engine::new().layout(&document, 860.0, 1.0, None, &theme);
         assert!(laid.height > 3_000.0, "fixture too short: {}", laid.height);
         let height = 600u32;
         let tall_h = 8_400u32;
@@ -1669,7 +1914,7 @@ mod tests {
                 spans: Vec::new(),
                 text: String::new(),
             };
-            let laid = Engine::new().layout(&document, 600.0, &theme);
+            let laid = Engine::new().layout(&document, 600.0, 1.0, None, &theme);
             let mut out = Vec::new();
             for item in &laid.items {
                 if let Placed::Text(t) = item {
@@ -1732,7 +1977,7 @@ mod tests {
                     "*a ".repeat(5_000) + "x" + &" b*".repeat(5_000),
                 ] {
                     let document = Document::parse(&md);
-                    let laid = Engine::new().layout(&document, 800.0, &Theme::light());
+                    let laid = Engine::new().layout(&document, 800.0, 1.0, None, &Theme::light());
                     assert!(laid.height > 0.0);
                 }
             })

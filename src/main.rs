@@ -130,7 +130,7 @@ fn main() {
                 base: String::new(),
                 source: String::new(),
             });
-        native::run(&initial.text, initial.name, startup_bg());
+        native::run(&initial.text, initial.name, initial.base, startup_bg());
         return;
     }
     // Never silently fall back to the WebView path: the flag asked for the
@@ -689,7 +689,7 @@ fn to_local_url(abs_path: &str) -> String {
 
 /// Extract the filesystem path from an mdview://local/... URL in ANY wrapping
 /// (mdview://... on some platforms, http://mdview.localhost/... on Windows).
-fn decode_local_media_url(url: &str) -> Option<String> {
+pub(crate) fn decode_local_media_url(url: &str) -> Option<String> {
     let idx = url.find("/local/")?;
     let enc = &url[idx + "/local/".len()..];
     let enc = enc.split(['?', '#']).next().unwrap_or(enc);
@@ -712,7 +712,7 @@ fn decode_local_media_url(url: &str) -> Option<String> {
 }
 
 /// Resolve one raw src/href value against the tab base.
-fn resolve_media_ref(raw: &str, base: Option<&str>) -> String {
+pub(crate) fn resolve_media_ref(raw: &str, base: Option<&str>) -> String {
     let raw_t = raw.trim();
     if raw_t.is_empty() {
         return raw.to_string();
