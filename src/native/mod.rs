@@ -405,6 +405,32 @@ impl Engine {
         styles: &[StyleRun],
         line_height: f32,
     ) -> Layout<Brush> {
+        self.text_layout_at(
+            text,
+            width,
+            base_size,
+            family,
+            brush,
+            styles,
+            line_height,
+            Alignment::Start,
+        )
+    }
+
+    /// `text_layout` with an explicit line alignment (table cells inherit
+    /// their column's `text-align`).
+    #[allow(clippy::too_many_arguments)]
+    fn text_layout_at(
+        &mut self,
+        text: &str,
+        width: f32,
+        base_size: f32,
+        family: &str,
+        brush: Brush,
+        styles: &[StyleRun],
+        line_height: f32,
+        align: Alignment,
+    ) -> Layout<Brush> {
         let mut builder = self
             .layout_cx
             .ranged_builder(&mut self.font_cx, text, self.scale, true);
@@ -474,7 +500,7 @@ impl Engine {
             }
         }
         let mut layout = builder.build(text);
-        layout.set_alignment(Alignment::Start, Default::default());
+        layout.set_alignment(align, Default::default());
         layout.break_all_lines(Some(width));
         layout
     }
@@ -819,6 +845,15 @@ fn cell_display(flat: &FlatInline, header: bool) -> (String, Vec<StyleRun>) {
     });
     styles.extend(flat.styles.iter().cloned());
     (text, styles)
+}
+
+/// A markdown table column's CSS `text-align` as a parley line alignment.
+fn table_alignment(a: Option<&pulldown_cmark::Alignment>) -> Alignment {
+    match a {
+        Some(pulldown_cmark::Alignment::Center) => Alignment::Center,
+        Some(pulldown_cmark::Alignment::Right) => Alignment::End,
+        _ => Alignment::Start,
+    }
 }
 
 impl<'a> Cursor<'a> {
@@ -1469,11 +1504,11 @@ impl<'a> Cursor<'a> {
         // `.tw{ width:max-content; max-width:100%; margin:0 auto; border:1px;
         // border-radius:10px; background:var(--card) }`
         let x = left + ((width - table_w) / 2.0).max(0.0);
-        let head_h = self.table_row_height(&table.head, &wrap, true);
+        let head_h = self.table_row_height(&table.head, &wrap, &table.alignments, true);
         let body_hs: Vec<f32> = table
             .rows
             .iter()
-            .map(|r| self.table_row_height(r, &wrap, false))
+            .map(|r| self.table_row_height(r, &wrap, &table.alignments, false))
             .collect();
         // Every row carries a 1px bottom border except the table's last row.
         let row_count = body_hs.len() + 1;
@@ -1484,7 +1519,7 @@ impl<'a> Cursor<'a> {
         self.rect(x, self.y, table_w, inner + 2.0 * s, border_color, 10.0 * s);
         self.rect(x + s, self.y + s, table_w - 2.0 * s, inner, card, 9.0 * s);
         self.y += s;
-        self.table_row(&table.head, x, &widths, &wrap, pad, true);
+        self.table_row(&table.head, x, &widths, &wrap, &table.alignments, pad, true);
         self.line(
             x,
             self.y,
@@ -1506,7 +1541,7 @@ impl<'a> Cursor<'a> {
                     0.0,
                 );
             }
-            self.table_row(row, x, &widths, &wrap, pad, false);
+            self.table_row(row, x, &widths, &wrap, &table.alignments, pad, false);
             if i + 1 < table.rows.len() {
                 self.line(x, self.y, x + table_w, self.y, s.max(1.0), border_color);
                 self.y += s;
@@ -1533,7 +1568,13 @@ impl<'a> Cursor<'a> {
         layout.width().min(cap)
     }
 
-    fn table_row_height(&mut self, cells: &[Vec<Inline>], wrap: &[f32], header: bool) -> f32 {
+    fn table_row_height(
+        &mut self,
+        cells: &[Vec<Inline>],
+        wrap: &[f32],
+        aligns: &[pulldown_cmark::Alignment],
+        header: bool,
+    ) -> f32 {
         let theme = *self.theme;
         let s = self.scale;
         let size = if header { 16.5 * 0.86 * 0.8 } else { 16.5 * 0.86 };
@@ -1542,7 +1583,7 @@ impl<'a> Cursor<'a> {
             let avail = wrap.get(i).copied().unwrap_or(wrap[0]);
             let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
             let (text, styles) = cell_display(&flat, header);
-            let layout = self.engine.text_layout(
+            let layout = self.engine.text_layout_at(
                 &text,
                 avail,
                 size,
@@ -1550,6 +1591,7 @@ impl<'a> Cursor<'a> {
                 color(theme.fg),
                 &styles,
                 1.68,
+                table_alignment(aligns.get(i)),
             );
             // `th,td{ padding:9px 16px }`; the line box keeps the cell font's
             // strut even when the only inline is smaller (e.g. code).
@@ -1564,6 +1606,7 @@ impl<'a> Cursor<'a> {
         left: f32,
         widths: &[f32],
         wrap: &[f32],
+        aligns: &[pulldown_cmark::Alignment],
         pad: f32,
         header: bool,
     ) -> f32 {
@@ -1590,7 +1633,7 @@ impl<'a> Cursor<'a> {
             let avail = wrap.get(i).copied().unwrap_or(wrap[0]);
             let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
             let (text, styles) = cell_display(&flat, header);
-            let layout = self.engine.text_layout(
+            let layout = self.engine.text_layout_at(
                 &text,
                 avail,
                 // `thead th{ font-size:.8em }`
@@ -1600,6 +1643,7 @@ impl<'a> Cursor<'a> {
                 if header { color(theme.quote) } else { color(theme.fg) },
                 &styles,
                 1.68,
+                table_alignment(aligns.get(i)),
             );
             let size = if header { 16.5 * 0.86 * 0.8 } else { 16.5 * 0.86 };
             let h = strut_height(&layout, size * 1.68);
@@ -5783,6 +5827,56 @@ mod tests {
             1.68,
         );
         assert!(header.layout.width() > plain.width() + 1.0);
+        // Independent oracle: the same text built directly with parley's
+        // properties, not through the app's style mapping. Dropping either
+        // the 600 weight or the letter-spacing changes this width.
+        let mut font_cx = FontContext::new();
+        let mut layout_cx: LayoutContext<Brush> = LayoutContext::new();
+        let size = 16.5 * 0.86 * 0.8;
+        let mut builder = layout_cx.ranged_builder(&mut font_cx, "MMM", 1.0, true);
+        builder.push_default(StyleProperty::FontFamily(FontFamily::Source(SANS.into())));
+        builder.push_default(StyleProperty::FontSize(size));
+        builder.push_default(StyleProperty::LineHeight(
+            parley::LineHeight::FontSizeRelative(1.68),
+        ));
+        builder.push(StyleProperty::FontWeight(FontWeight::new(600.0)), 0..3);
+        builder.push(StyleProperty::LetterSpacing(0.07 * size), 0..3);
+        let mut direct = builder.build("MMM");
+        direct.break_all_lines(Some(1.0e6));
+        assert!(
+            (header.layout.width() - direct.width()).abs() < 0.1,
+            "header {} != direct parley {}",
+            header.layout.width(),
+            direct.width()
+        );
+    }
+
+    #[test]
+    fn table_columns_honour_their_alignment() {
+        // `:--`, `:-:` and `--:` reach the cells as text-align. Identical
+        // columns make the available widths equal, so the offsets are
+        // comparable: left 0, centre half, right full.
+        let document = Document::parse("| mmm | mmm | mmm |\n|:--|:-:|--:|\n| mmm | mmm | mmm |\n");
+        let theme = Theme::light();
+        let laid = Engine::new().layout(&document, 788.0, 1.0, None, &theme);
+        let offsets: Vec<f32> = laid
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Placed::Text(t) => Some(t.layout.lines().next().unwrap().metrics().offset),
+                _ => None,
+            })
+            .take(3)
+            .collect();
+        assert_eq!(offsets.len(), 3);
+        assert!(offsets[0].abs() < 0.1, "left column offset {}", offsets[0]);
+        assert!(offsets[2] > 1.0, "right column not right-aligned: {}", offsets[2]);
+        assert!(
+            (offsets[1] - offsets[2] / 2.0).abs() < 0.1,
+            "centre {} is not half of right {}",
+            offsets[1],
+            offsets[2]
+        );
     }
 
     #[test]
