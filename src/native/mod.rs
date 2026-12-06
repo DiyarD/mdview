@@ -1153,6 +1153,10 @@ fn byte_after(text: &str, at: usize, units: usize) -> usize {
 ///
 /// Everything is compared in the store's own units - UTF-16 code units - so
 /// multibyte and astral text resolve to the same occurrence the WebView picks.
+/// Offsets are `usize` here where JS coerces them with `| 0` (ToInt32); the
+/// store caps them at the document size (4 MiB, db.rs), far below 2^31, so a
+/// stored anchor cannot see the difference - only a caller passing offsets of
+/// 2^32 or more directly could.
 pub fn resolve_anchor(text: &str, a: &AnnotationAnchor) -> Option<std::ops::Range<usize>> {
     if a.exact.trim_matches(js_space).is_empty() {
         return None;
@@ -5832,6 +5836,39 @@ mod tests {
         );
         let px = boxed.pixel(15, 12).unwrap();
         assert_eq!([px.red(), px.green(), px.blue()], theme.bg, "empty index-only annotation painted");
+        // The strongest layer wins on index-only boxes too: a find match
+        // over an annotation paints exactly the match, never the annotation.
+        let mut both = Pixmap::new(100, 100).unwrap();
+        paint_highlights(
+            &mut both,
+            &laid,
+            &theme,
+            0.0,
+            &mut GlyphCache::new(),
+            None,
+            &[0..5],
+            None,
+            &[ann(0..5)],
+        );
+        let mut match_box = Pixmap::new(100, 100).unwrap();
+        paint_highlights(
+            &mut match_box,
+            &laid,
+            &theme,
+            0.0,
+            &mut GlyphCache::new(),
+            None,
+            &[0..5],
+            None,
+            &[],
+        );
+        assert_eq!(
+            both.data(),
+            match_box.data(),
+            "annotation beat the find match on an index box"
+        );
+        let px = both.pixel(15, 12).unwrap();
+        assert_ne!([px.red(), px.green(), px.blue()], [255, 0, 0], "annotation painted");
     }
 
     #[test]
