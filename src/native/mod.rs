@@ -5,8 +5,8 @@
 //! presented through `softbuffer` on a plain `tao` window. No WebView2, no
 //! JavaScript. This first slice covers the reading path: headings,
 //! paragraphs, lists, quotes, code, rules, tables and footnotes; math and
-//! diagrams draw a labelled placeholder until Phase 7, and images a box until
-//! the media phase.
+//! diagrams draw a labelled placeholder until Phase 7, and images render as
+//! their alt text until the media slice.
 
 use std::num::NonZeroU32;
 
@@ -220,10 +220,18 @@ impl Engine {
                     }
                 }
                 InlineStyle::Superscript => {
-                    builder.push(StyleProperty::FontSize(base_size * 0.7), style.range.clone())
+                    builder.push(StyleProperty::FontSize(base_size * 0.7), style.range.clone());
+                    builder.push(
+                        StyleProperty::VerticalAlign(parley::VerticalAlign::SUPER),
+                        style.range.clone(),
+                    );
                 }
                 InlineStyle::Subscript => {
-                    builder.push(StyleProperty::FontSize(base_size * 0.7), style.range.clone())
+                    builder.push(StyleProperty::FontSize(base_size * 0.7), style.range.clone());
+                    builder.push(
+                        StyleProperty::VerticalAlign(parley::VerticalAlign::SUB),
+                        style.range.clone(),
+                    );
                 }
             }
         }
@@ -766,7 +774,21 @@ impl GlyphCache {
     }
 }
 
-pub fn paint(out: &mut Pixmap, laid: &LaidOut, theme: &Theme, scroll: f32, cache: &mut GlyphCache) {
+/// What one `paint` call actually touched, for tests and the budget table.
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+pub struct PaintStats {
+    pub items_visited: usize,
+    pub glyphs_painted: usize,
+}
+
+pub fn paint(
+    out: &mut Pixmap,
+    laid: &LaidOut,
+    theme: &Theme,
+    scroll: f32,
+    cache: &mut GlyphCache,
+) -> PaintStats {
+    let mut stats = PaintStats::default();
     out.fill(tiny_skia::Color::from_rgba8(
         theme.bg[0],
         theme.bg[1],
@@ -783,14 +805,22 @@ pub fn paint(out: &mut Pixmap, laid: &LaidOut, theme: &Theme, scroll: f32, cache
                 if r.y + r.h < top || r.y > bottom {
                     continue;
                 }
+                stats.items_visited += 1;
                 let mut paint = Paint::default();
                 paint.set_color_rgba8(r.color[0], r.color[1], r.color[2], r.color[3]);
                 let rect =
                     tiny_skia::Rect::from_xywh(r.x, r.y - scroll, r.w.max(0.0), r.h.max(0.0));
                 if let Some(rect) = rect {
                     if r.radius > 0.0 {
-                        let path = PathBuilder::from_rect(rect);
-                        out.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                        if let Some(path) = rounded_rect_path(rect, r.radius) {
+                            out.fill_path(
+                                &path,
+                                &paint,
+                                FillRule::Winding,
+                                Transform::identity(),
+                                None,
+                            );
+                        }
                     } else {
                         out.fill_rect(rect, &paint, Transform::identity(), None);
                     }
@@ -800,6 +830,7 @@ pub fn paint(out: &mut Pixmap, laid: &LaidOut, theme: &Theme, scroll: f32, cache
                 if l.y1 < top || l.y1 > bottom {
                     continue;
                 }
+                stats.items_visited += 1;
                 let mut paint = Paint::default();
                 paint.set_color_rgba8(l.color[0], l.color[1], l.color[2], l.color[3]);
                 let (y1, y2) = (l.y1 - scroll, l.y2 - scroll);
@@ -822,15 +853,27 @@ pub fn paint(out: &mut Pixmap, laid: &LaidOut, theme: &Theme, scroll: f32, cache
                 if t.y + t.layout.height() < top || t.y > bottom {
                     continue;
                 }
-                paint_text(out, t, scroll, cache)
+                stats.items_visited += 1;
+                stats.glyphs_painted += paint_text(out, t, scroll, cache);
             }
         }
     }
+    stats
 }
 
-fn paint_text(out: &mut Pixmap, text: &PlacedText, scroll: f32, cache: &mut GlyphCache) {
+/// Paint one text block, returning the glyphs actually rasterized. Lines
+/// outside the viewport are skipped before their items are walked, so one
+/// enormous paragraph costs the viewport, not the paragraph.
+fn paint_text(out: &mut Pixmap, text: &PlacedText, scroll: f32, cache: &mut GlyphCache) -> usize {
     let viewport = out.height() as f32;
+    let mut painted = 0;
     for line in text.layout.lines() {
+        let metrics = line.metrics();
+        let line_top = text.y + metrics.baseline - metrics.line_height - scroll;
+        let line_bottom = text.y + metrics.baseline + metrics.line_height - scroll;
+        if line_bottom < 0.0 || line_top > viewport {
+            continue;
+        }
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(run) = item else {
                 continue;
@@ -852,13 +895,37 @@ fn paint_text(out: &mut Pixmap, text: &PlacedText, scroll: f32, cache: &mut Glyp
                 paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
                 let transform = Transform::from_translate(text.x + glyph.x, y);
                 out.fill_path(path, &paint, FillRule::Winding, transform, None);
+                painted += 1;
             }
         }
     }
+    painted
 }
 
 struct TinyPen {
     builder: PathBuilder,
+}
+
+/// Rounded rectangle as a path (straight edges + quadratic corners); the
+/// radius is clamped so it can never exceed half the shorter side.
+fn rounded_rect_path(rect: tiny_skia::Rect, radius: f32) -> Option<tiny_skia::Path> {
+    let r = radius.max(0.0).min(rect.width().min(rect.height()) / 2.0);
+    if r <= 0.0 {
+        return Some(PathBuilder::from_rect(rect));
+    }
+    let (x, y, w, h) = (rect.x(), rect.y(), rect.width(), rect.height());
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.quad_to(x + w, y, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.quad_to(x + w, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.quad_to(x, y + h, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.quad_to(x, y, x + r, y);
+    pb.close();
+    pb.finish()
 }
 
 impl OutlinePen for TinyPen {
@@ -1210,53 +1277,221 @@ mod tests {
         pixmap.save_png("target/native-preview-small.png").unwrap();
     }
 
+
     #[test]
-    fn paint_cost_tracks_the_viewport_not_the_document() {
-        // A 1 MB document laid out once: only the viewport's slice of it may
-        // be walked when painting, or scrolling could never hit 60 fps.
+    fn one_huge_paragraph_costs_the_viewport() {
+        // A single 1 MB paragraph is one PlacedText: block culling cannot help,
+        // so per-line culling inside paint_text is what keeps the cost fixed.
+        let document = Document::parse(&"word ".repeat(200_000));
+        let theme = Theme::light();
+        let laid = Engine::new().layout(&document, 860.0, &theme);
+        let texts = laid.items.iter().filter(|i| matches!(i, Placed::Text(_))).count();
+        assert_eq!(texts, 1, "fixture must be one paragraph");
+        assert!(laid.height > 100_000.0, "height {}", laid.height);
+        let mut viewport = Pixmap::new(860, 800).unwrap();
+        let t = std::time::Instant::now();
+        let stats = paint(&mut viewport, &laid, &theme, 0.0, &mut GlyphCache::new());
+        eprintln!("1 MB paragraph: {} glyphs painted in {:?}", stats.glyphs_painted, t.elapsed());
+        // ~200k glyphs exist; the viewport may only touch a few thousand.
+        assert!(stats.glyphs_painted < 5_000, "{stats:?}");
+        // And a viewport in the middle of the paragraph paints its own slice.
+        let mut middle = Pixmap::new(860, 800).unwrap();
+        let mid = laid.height / 2.0;
+        let stats = paint(&mut middle, &laid, &theme, mid, &mut GlyphCache::new());
+        assert!(stats.glyphs_painted > 0 && stats.glyphs_painted < 5_000, "{stats:?}");
+    }
+
+    #[test]
+    fn culling_margin_keeps_near_items() {
+        // The 64 px margin is what keeps a block whose box ends just above the
+        // viewport (descenders, glyph overhang) paintable. Pin the contract.
+        let theme = Theme::light();
+        let rect = |y: f32| {
+            Placed::Rect(PlacedRect {
+                x: 0.0,
+                y,
+                w: 10.0,
+                h: 10.0,
+                color: [0, 0, 0, 255],
+                radius: 0.0,
+            })
+        };
+        let mut laid = LaidOut::default();
+        laid.items.push(rect(-30.0)); // just above: inside the margin
+        laid.items.push(rect(-300.0)); // far above: culled
+        laid.items.push(rect(50.0)); // visible
+        laid.items.push(rect(500.0)); // far below: culled
+        let mut pixmap = Pixmap::new(100, 100).unwrap();
+        let stats = paint(&mut pixmap, &laid, &theme, 0.0, &mut GlyphCache::new());
+        assert_eq!(stats.items_visited, 2, "margin contract changed");
+    }
+
+    #[test]
+    fn culling_paints_exactly_the_visible_slice() {
+        // Three independent oracles, so culling cannot be faked:
+        //  - pixel equality with a taller paint's rows (catches over-aggressive
+        //    culling; the tall pixmap is moderate because tiny-skia's edge
+        //    clipping can differ by one AA bit at extreme destination heights),
+        //  - painted-glyph counts (catches culling being disabled),
+        //  - an offset deep inside a tall block (catches culling by top edge
+        //    instead of vertical extent).
         let mut md = String::new();
-        while md.len() < 1_000_000 {
+        // One tall paragraph first, so a viewport can start deep inside a
+        // block while the tall reference paint still covers it.
+        md.push_str(&"word ".repeat(160));
+        md.push('\n');
+        while md.len() < 80_000 {
             md.push_str("## Heading\n\nA paragraph with **bold** and `code` and [link](x.md).\n\n");
-            md.push_str("- item one\n- item two\n\n");
+            md.push_str("- item one\n- item two\n\n> quoted\n\n```rust\nfn f() { let x = 1; }\n```\n\n");
         }
         let document = Document::parse(&md);
         let theme = Theme::light();
         let laid = Engine::new().layout(&document, 860.0, &theme);
-        assert!(laid.height > 10_000.0, "fixture too short: {}", laid.height);
-        let visible = laid
+        assert!(laid.height > 3_000.0, "fixture too short: {}", laid.height);
+        let height = 600u32;
+        let tall_h = 8_400u32;
+        let mut cache = GlyphCache::new();
+        let mut tall = Pixmap::new(860, tall_h).unwrap();
+        let t = std::time::Instant::now();
+        let tall_stats = paint(&mut tall, &laid, &theme, 0.0, &mut cache);
+        let tall_time = t.elapsed();
+        assert!(tall_stats.glyphs_painted > 400, "{tall_stats:?}");
+
+        // A tall block whose top is more than the 64 px culling margin above
+        // the viewport, but whose glyphs still reach into it.
+        let deep = laid
             .items
             .iter()
-            .filter(|item| match item {
-                Placed::Text(t) => t.y + t.layout.height() >= 0.0 && t.y <= 800.0,
-                Placed::Rect(r) => r.y + r.h >= 0.0 && r.y <= 800.0,
-                Placed::Line(l) => l.y1 >= 0.0 && l.y1 <= 800.0,
+            .find_map(|item| match item {
+                Placed::Text(t) if t.layout.height() > 200.0 => Some(t.y.ceil() as u32 + 70),
+                _ => None,
             })
-            .count();
-        assert!(
-            visible * 10 < laid.items.len(),
-            "culling has nothing to do: {visible} visible of {}",
-            laid.items.len()
-        );
-        let mut viewport = Pixmap::new(860, 800).unwrap();
-        let mut cache = GlyphCache::new();
-        let t = std::time::Instant::now();
-        paint(&mut viewport, &laid, &theme, 0.0, &mut cache);
-        let first = t.elapsed();
-        let t = std::time::Instant::now();
-        paint(&mut viewport, &laid, &theme, 0.0, &mut cache);
-        let warm = t.elapsed();
-        eprintln!(
-            "viewport {first:?} first, {warm:?} warm ({visible} of {} items visible)",
-            laid.items.len()
-        );
-        assert!(
-            warm < std::time::Duration::from_millis(250),
-            "warm viewport paint too slow in debug: {warm:?}"
-        );
-        // A scrolled viewport paints different pixels.
-        let mut scrolled = Pixmap::new(860, 800).unwrap();
-        paint(&mut scrolled, &laid, &theme, 5_000.0, &mut cache);
-        assert_ne!(viewport.data(), scrolled.data());
+            .expect("fixture has a tall text block");
+        for offset in [0u32, 37, 300, deep] {
+            assert!(
+                offset + height <= tall_h,
+                "offset {offset} is outside the tall reference paint"
+            );
+            let mut viewport = Pixmap::new(860, height).unwrap();
+            let t = std::time::Instant::now();
+            let stats = paint(&mut viewport, &laid, &theme, offset as f32, &mut cache);
+            let elapsed = t.elapsed();
+            eprintln!(
+                "offset {offset}: {} of {} glyphs in {elapsed:?} (tall {tall_time:?})",
+                stats.glyphs_painted, tall_stats.glyphs_painted
+            );
+            assert!(
+                stats.items_visited * 10 < laid.items.len(),
+                "offset {offset}: visited {} of {} items",
+                stats.items_visited,
+                laid.items.len()
+            );
+            assert!(
+                stats.glyphs_painted * 3 < tall_stats.glyphs_painted,
+                "offset {offset}: painted {} of {} glyphs",
+                stats.glyphs_painted,
+                tall_stats.glyphs_painted
+            );
+            let start = offset as usize * 860 * 4;
+            let want = &tall.data()[start..start + height as usize * 860 * 4];
+            // A shifted paint can differ in the last AA bits (f32 subtraction
+            // changes the subpixel phase slightly), so tolerate small deltas
+            // but nothing structural: a missing glyph or block is 255/many px.
+            let mut max_delta = 0i32;
+            let mut differing = 0usize;
+            for (a, b) in viewport.data().chunks_exact(4).zip(want.chunks_exact(4)) {
+                let delta = (0..3)
+                    .map(|k| (a[k] as i32 - b[k] as i32).abs())
+                    .max()
+                    .unwrap();
+                if delta > 0 {
+                    differing += 1;
+                    max_delta = max_delta.max(delta);
+                }
+            }
+            assert!(
+                max_delta <= 48,
+                "offset {offset}: max channel delta {max_delta} (missing content?)"
+            );
+            assert!(
+                differing * 200 < 860 * 600,
+                "offset {offset}: {differing} pixels differ (>0.5%)"
+            );
+        }
+    }
+
+    #[test]
+    fn rounded_rectangles_are_actually_rounded() {
+        let theme = Theme::light();
+        let mut laid = LaidOut::default();
+        laid.items.push(Placed::Rect(PlacedRect {
+            x: 10.0,
+            y: 10.0,
+            w: 100.0,
+            h: 60.0,
+            color: [0, 0, 0, 255],
+            radius: 12.0,
+        }));
+        let mut pixmap = Pixmap::new(140, 90).unwrap();
+        paint(&mut pixmap, &laid, &theme, 0.0, &mut GlyphCache::new());
+        let pixel = |x: u32, y: u32| {
+            let data = pixmap.data();
+            let i = (y as usize * 140 + x as usize) * 4;
+            [data[i], data[i + 1], data[i + 2]]
+        };
+        // Corner stays paper, the middle and edge midpoints are ink.
+        assert_eq!(pixel(11, 11), theme.bg, "corner was filled");
+        assert_eq!(pixel(60, 40), [0, 0, 0], "centre not filled");
+        assert_eq!(pixel(60, 11), [0, 0, 0], "top edge midpoint not filled");
+        assert_eq!(pixel(11, 40), [0, 0, 0], "left edge midpoint not filled");
+    }
+
+    #[test]
+    fn superscript_and_subscript_shift_the_baseline() {
+        let theme = Theme::light();
+        // Built directly: the app's markdown options don't enable `~sub~`/
+        // `^sup^`, but the model supports them and the renderer must too.
+        let ys = |inlines: Vec<Inline>| {
+            let document = Document {
+                blocks: vec![Block::Paragraph(inlines)],
+                spans: Vec::new(),
+                text: String::new(),
+            };
+            let laid = Engine::new().layout(&document, 600.0, &theme);
+            let mut out = Vec::new();
+            for item in &laid.items {
+                if let Placed::Text(t) = item {
+                    for line in t.layout.lines() {
+                        for item in line.items() {
+                            if let PositionedLayoutItem::GlyphRun(run) = item {
+                                for glyph in run.positioned_glyphs() {
+                                    out.push(glyph.y);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let text = |s: &str| vec![Inline::Text(s.to_string())];
+        let plain = ys(text("H2O"));
+        let sub = ys(vec![
+            Inline::Text("H".into()),
+            Inline::Subscript(text("2")),
+            Inline::Text("O".into()),
+        ]);
+        let sup = ys(vec![
+            Inline::Text("x".into()),
+            Inline::Superscript(text("2")),
+        ]);
+        let spread = |v: &[f32]| {
+            let (min, max) = v.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+            max - min
+        };
+        assert!(spread(&plain) < 0.5, "plain text has one baseline: {plain:?}");
+        assert!(spread(&sub) > 2.0, "subscript not lowered: {sub:?} vs plain {plain:?}");
+        assert!(spread(&sup) > 2.0, "superscript not raised: {sup:?} vs plain {plain:?}");
     }
 
     #[test]

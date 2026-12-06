@@ -921,6 +921,7 @@ impl Drop for Document {
 
 /// Plain text of a block sequence (no markup), for the native renderer's
 /// flattening fallback and any other content-only consumer.
+#[cfg(feature = "native")]
 pub fn text_of_blocks(blocks: &[Block]) -> String {
     document_text(blocks)
 }

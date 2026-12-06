@@ -133,6 +133,13 @@ fn main() {
         native::run(&initial.text, initial.name, startup_bg());
         return;
     }
+    // Never silently fall back to the WebView path: the flag asked for the
+    // native renderer, and a build without it cannot deliver that.
+    #[cfg(not(feature = "native"))]
+    if args.iter().any(|a| a == "--native") {
+        eprintln!("--native requires a build with --features native");
+        std::process::exit(2);
+    }
 
     // ---- single instance: second launch just signals the first, then exits ----
     let primary_listener: TcpListener = match TcpListener::bind(SINGLE_ADDR) {
