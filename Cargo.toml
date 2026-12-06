@@ -10,6 +10,9 @@ license = "MIT"
 
 [dependencies]
 tao = "0.37"
+# Word selection uses the same UAX #29 boundaries the WebView's selection
+# follows; already in the tree through another dependency.
+unicode-segmentation = "1.13"
 wry = "0.57"
 pulldown-cmark = "0.13"
 # The HTML backend reuses pulldown's own escaping so byte parity with the old

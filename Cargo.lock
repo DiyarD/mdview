@@ -1664,6 +1664,7 @@ dependencies = [
  "tiny-skia",
  "tray-icon",
  "two-face",
+ "unicode-segmentation",
  "ureq",
  "url",
  "windows-sys 0.61.2",

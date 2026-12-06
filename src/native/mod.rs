@@ -243,6 +243,68 @@ fn clamp_range(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usi
     start..end.max(start)
 }
 
+/// The word around `offset` in `text`, by UAX #29 word boundaries - the
+/// standard the WebView's own selection follows. Whitespace has no word, so a
+/// click in it takes the next word (or the previous one at the end). CJK text
+/// segments per ideograph (no dictionary), which is UAX #29's default.
+pub fn word_at(text: &str, offset: usize) -> (usize, usize) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let offset = offset.min(text.len());
+    let segs: Vec<(usize, usize)> = text
+        .split_word_bound_indices()
+        .map(|(i, s)| (i, i + s.len()))
+        .collect();
+    if segs.is_empty() {
+        return (0, 0);
+    }
+    // The segment containing offset; at a boundary, the one starting there.
+    let mut idx = segs
+        .iter()
+        .position(|&(s, e)| offset >= s && offset < e)
+        .unwrap_or(segs.len() - 1);
+    let is_word = |i: usize| !text[segs[i].0..segs[i].1].trim().is_empty();
+    if !is_word(idx) {
+        if let Some(j) = (idx + 1..segs.len()).find(|&j| is_word(j)) {
+            idx = j;
+        } else if let Some(j) = (0..idx).rev().find(|&j| is_word(j)) {
+            idx = j;
+        }
+    }
+    segs[idx]
+}
+
+/// The whole-word range between the word under `anchor` and the word under
+/// `focus`: the selection a drag makes after a double click.
+pub fn word_range_near(text: &str, anchor: usize, focus: usize) -> std::ops::Range<usize> {
+    let (anchor_start, anchor_end) = word_at(text, anchor);
+    let (focus_start, focus_end) = word_at(text, focus);
+    if focus >= anchor_end {
+        anchor_start..focus_end
+    } else if focus <= anchor_start {
+        focus_start..anchor_end
+    } else {
+        anchor_start..anchor_end
+    }
+}
+
+/// Whether a press at (x, y) completes a double click: within the Windows
+/// default interval and a few pixels of the previous press.
+fn is_double_click(
+    prev: Option<(std::time::Instant, f64, f64)>,
+    now: std::time::Instant,
+    x: f64,
+    y: f64,
+    scale: f32,
+) -> bool {
+    let Some((then, px, py)) = prev else {
+        return false;
+    };
+    let slop = 4.0 * scale.max(1.0) as f64;
+    now.duration_since(then) < std::time::Duration::from_millis(500)
+        && (x - px).abs() <= slop
+        && (y - py).abs() <= slop
+}
+
 /// Vertical extent of one top-level block, mirroring the HTML renderer's
 /// `<div class="md-block" data-blk="N">` wrappers.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3123,6 +3185,24 @@ impl NativeView {
         }
     }
 
+    /// Double click: select the word around `offset`.
+    pub fn select_word_at(&mut self, offset: usize) {
+        self.layout();
+        let Some(laid) = &self.laid else { return };
+        let (start, end) = word_at(&laid.text, offset);
+        self.selection = Some(Selection { anchor: start, focus: end });
+    }
+
+    /// Drag after a double click: extend the selection by whole words from
+    /// the double-clicked word (`anchor`, its start) to the word under
+    /// `focus`.
+    pub fn extend_selection_by_word(&mut self, anchor: usize, focus: usize) {
+        self.layout();
+        let Some(laid) = &self.laid else { return };
+        let range = word_range_near(&laid.text, anchor, focus);
+        self.selection = Some(Selection { anchor: range.start, focus: range.end });
+    }
+
     pub fn selection_range(&self) -> Option<std::ops::Range<usize>> {
         let selection = self.selection?;
         (!selection.is_empty()).then(|| selection.range())
@@ -3544,6 +3624,10 @@ pub fn run(
 
     let mut cursor = (0.0f64, 0.0f64);
     let mut dragging = false;
+    // Last press, for double-click detection; and the word a double click
+    // started from, while dragging by words.
+    let mut last_click: Option<(std::time::Instant, f64, f64)> = None;
+    let mut word_anchor: Option<usize> = None;
     let mut modifiers = tao::keyboard::ModifiersState::empty();
 
     event_loop.run(move |event, _, control_flow| {
@@ -3567,7 +3651,9 @@ pub fn run(
                         // Cursor positions are physical pixels; the layout
                         // is physical too, so no DPI conversion.
                         if let Some(pos) = view.position_at_cursor(cursor.0, cursor.1) {
-                            if let Some(sel) = &mut view.selection {
+                            if let Some(anchor) = word_anchor {
+                                view.extend_selection_by_word(anchor, pos);
+                            } else if let Some(sel) = &mut view.selection {
                                 sel.focus = pos;
                             }
                             window.request_redraw();
@@ -3579,20 +3665,39 @@ pub fn run(
                     if button == MouseButton::Left {
                         match state {
                             ElementState::Pressed => {
+                                let now = std::time::Instant::now();
+                                let double = is_double_click(
+                                    last_click,
+                                    now,
+                                    cursor.0,
+                                    cursor.1,
+                                    view.scale,
+                                );
+                                last_click = Some((now, cursor.0, cursor.1));
                                 if let Some(pos) = view.position_at_cursor(cursor.0, cursor.1) {
-                                    let anchor = if modifiers.shift_key() {
-                                        view.selection.map_or(pos, |sel| sel.anchor)
+                                    if double {
+                                        view.select_word_at(pos);
+                                        word_anchor = view.selection.map(|s| s.range().start);
                                     } else {
-                                        pos
-                                    };
-                                    view.set_selection(anchor, pos);
+                                        let anchor = if modifiers.shift_key() {
+                                            view.selection.map_or(pos, |sel| sel.anchor)
+                                        } else {
+                                            pos
+                                        };
+                                        view.set_selection(anchor, pos);
+                                        word_anchor = None;
+                                    }
                                 } else {
                                     view.clear_selection();
+                                    word_anchor = None;
                                 }
                                 dragging = true;
                                 window.request_redraw();
                             }
-                            ElementState::Released => dragging = false,
+                            ElementState::Released => {
+                                dragging = false;
+                                word_anchor = None;
+                            }
                             _ => {}
                         }
                     }
@@ -5143,6 +5248,85 @@ mod tests {
         assert_eq!(find_bar_anchor(0.0, 900.0, 500.0, (0.0, 500.0), area, true), (-100.0, 400.0));
         // Mirrored: an RTL run wider than the area, caret at its left edge.
         assert_eq!(find_bar_anchor(0.0, 900.0, 400.0, (400.0, 900.0), area, false), (-300.0, 100.0));
+    }
+
+    #[test]
+    fn word_at_follows_uax29_boundaries() {
+        let text = "hello, world";
+        assert_eq!(word_at(text, 0), (0, 5));
+        assert_eq!(word_at(text, 2), (0, 5));
+        // At the comma and inside it: the punctuation segment.
+        assert_eq!(word_at(text, 5), (5, 6));
+        // In the space: the next word.
+        assert_eq!(word_at(text, 6), (7, 12));
+        assert_eq!(word_at(text, 12), (7, 12));
+        // Past the end clamps.
+        assert_eq!(word_at(text, 99), (7, 12));
+        // Multibyte text never splits a char.
+        let text = "café au lait";
+        assert_eq!(word_at(text, 1), (0, 5));
+        for offset in 0..=text.len() {
+            let (s, e) = word_at(text, offset);
+            assert!(text.is_char_boundary(s) && text.is_char_boundary(e) && s < e);
+        }
+        // CJK segments per ideograph (UAX #29 without a dictionary).
+        assert_eq!(word_at("日本語", 0), (0, 3));
+        // An emoji is its own word.
+        assert_eq!(word_at("a😀b", 2), (1, 5));
+        assert_eq!(word_at("", 0), (0, 0));
+    }
+
+    #[test]
+    fn word_drag_extends_by_whole_words() {
+        let text = "alpha beta gamma";
+        // Double click on "beta" (6..10), drag right into "gamma".
+        let r = word_range_near(text, 6, 13);
+        assert_eq!(&text[r], "beta gamma");
+        // Drag left into "alpha".
+        let r = word_range_near(text, 6, 2);
+        assert_eq!(&text[r], "alpha beta");
+        // Inside the same word stays that word.
+        let r = word_range_near(text, 6, 8);
+        assert_eq!(&text[r], "beta");
+    }
+
+    #[test]
+    fn select_word_at_selects_the_word() {
+        let mut view = NativeView::new("alpha beta gamma\n", String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.select_word_at(7);
+        assert_eq!(view.selection_text().unwrap(), "beta");
+        // Dragging by words from there keeps whole words.
+        view.extend_selection_by_word(6, 14);
+        assert_eq!(view.selection_text().unwrap(), "beta gamma");
+    }
+
+    #[test]
+    fn double_click_needs_the_same_spot_quickly() {
+        let now = std::time::Instant::now();
+        let near = Some((now, 100.0, 100.0));
+        assert!(is_double_click(
+            near,
+            now + std::time::Duration::from_millis(300),
+            102.0,
+            101.0,
+            1.0
+        ));
+        assert!(!is_double_click(
+            near,
+            now + std::time::Duration::from_millis(600),
+            100.0,
+            100.0,
+            1.0
+        ));
+        assert!(!is_double_click(
+            near,
+            now + std::time::Duration::from_millis(100),
+            120.0,
+            100.0,
+            1.0
+        ));
+        assert!(!is_double_click(None, now, 100.0, 100.0, 1.0));
     }
 
     #[test]
