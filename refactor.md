@@ -662,8 +662,18 @@ when selected); and the trailing separator is trimmed. Math and Mermaid are stri
 input by the parity tool because they are Phase 7 placeholders in the native renderer - the
 exclusion happens on the shared input, so any real difference still fails.
 
-Still open for the Phase 5 exit: annotations and re-anchoring, double-click word selection, drag
-auto-scroll, and keyboard caret movement.
+Still open for the Phase 5 exit: keyboard caret movement, the native annotation store wiring, and
+the documented word-selection edge cases (shift+double-click after a click, shift+click after a
+triple click, triple click in a hard-break paragraph or across an inline image). Drag auto-scroll
+and double-click word selection are in (`2493aff`, `d55ae76`).
+
+**Native window chrome (before Phase 8 can retire the WebView).** The native window needs the app's
+own UI, not just the document: a tab strip drawn at the top of the client area (title, close, "+",
+active state, hit-tested like any other rect), per-tab document/find/selection state, the open
+dialog and the home list. Deliberately in-client: keeping OS window decorations means no
+per-platform custom-chrome code (DWM, macOS full-size content view, Linux CSD) and identical
+behaviour on all three targets; title-bar-embedded tabs are a separate, optional slice only if the
+in-client strip ever proves insufficient.
 
 **Find bar (2026-12-06).** Native find over the same text index: matching uses Unicode
 full case folding (a 297-entry table for the code points whose fold differs from lowercase -
