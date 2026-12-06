@@ -747,7 +747,17 @@ fn first_line(text: &str) -> String {
 /// snappy page and a slideshow.
 #[derive(Default)]
 pub struct GlyphCache {
-    paths: std::collections::HashMap<(usize, u32, u32, u32), Option<tiny_skia::Path>>,
+    /// Rasterized coverage masks, keyed by (font blob, face, size, x phase,
+    /// y phase). Rendering a mask is ~10x the cost of blitting it, and a
+    /// document repeats a few hundred glyph shapes millions of times.
+    masks: std::collections::HashMap<(usize, u32, u32, u8, u8), Option<GlyphMask>>,
+}
+
+struct GlyphMask {
+    pixmap: Pixmap,
+    /// Offset of the mask's top-left from the glyph origin.
+    left: i32,
+    top: i32,
 }
 
 impl GlyphCache {
@@ -755,22 +765,92 @@ impl GlyphCache {
         Self::default()
     }
 
-    fn path(
+    #[cfg(test)]
+    fn masks_len(&self) -> usize {
+        self.masks.len()
+    }
+
+    /// Coverage mask for one glyph at quarter-pixel phases (qx, qy).
+    fn mask(
         &mut self,
         font: &parley::FontData,
         size: f32,
         id: u32,
-    ) -> Option<&tiny_skia::Path> {
-        let key = (font.data.as_ref().as_ptr() as usize, font.index, size.to_bits(), id);
-        let entry = self.paths.entry(key).or_insert_with(|| {
+        qx: u8,
+        qy: u8,
+    ) -> Option<&GlyphMask> {
+        let key = (font.data.as_ref().as_ptr() as usize, font.index, size.to_bits(), qx, qy);
+        self.masks.entry(key).or_insert_with(|| {
             let font_ref = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
             let outline = font_ref.outline_glyphs().get(skrifa::GlyphId::new(id))?;
             let mut pen = TinyPen { builder: PathBuilder::new() };
-            let settings = DrawSettings::unhinted(Size::new(size), LocationRef::default());
-            outline.draw(settings, &mut pen).ok()?;
-            pen.builder.finish()
+            outline
+                .draw(DrawSettings::unhinted(Size::new(size), LocationRef::default()), &mut pen)
+                .ok()?;
+            let path = pen.builder.finish()?;
+            let (fx, fy) = (qx as f32 / 4.0, qy as f32 / 4.0);
+            let b = path.bounds();
+            let left = (b.left() + fx).floor() as i32;
+            let top = (b.top() + fy).floor() as i32;
+            let w = ((b.right() + fx).ceil() as i32 - left + 1).max(1) as u32;
+            let h = ((b.bottom() + fy).ceil() as i32 - top + 1).max(1) as u32;
+            // A pathological outline is skipped rather than allocating an
+            // unbounded mask.
+            if w > 512 || h > 512 {
+                return None;
+            }
+            let mut pixmap = Pixmap::new(w, h)?;
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(255, 255, 255, 255);
+            pixmap.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::from_translate(fx - left as f32, fy - top as f32),
+                None,
+            );
+            Some(GlyphMask { pixmap, left, top })
         });
-        entry.as_ref()
+        self.masks.get(&key)?.as_ref()
+    }
+}
+
+/// Exact `x / 255` for x <= 255 * 255, rounded.
+fn div255(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Composite a white coverage mask in `color` over the opaque page.
+fn blit_mask(out: &mut Pixmap, mask: &GlyphMask, x: i32, y: i32, color: [u8; 4]) {
+    let mw = mask.pixmap.width() as i64;
+    let mh = mask.pixmap.height() as i64;
+    let dw = out.width() as i64;
+    let dh = out.height() as i64;
+    let src = mask.pixmap.data();
+    let dst = out.data_mut();
+    let (cr, cg, cb) = (color[0] as u32, color[1] as u32, color[2] as u32);
+    for row in 0..mh {
+        let py = y as i64 + row;
+        if py < 0 || py >= dh {
+            continue;
+        }
+        for col in 0..mw {
+            let px = x as i64 + col;
+            if px < 0 || px >= dw {
+                continue;
+            }
+            let a = src[((row * mw + col) * 4 + 3) as usize] as u32;
+            if a == 0 {
+                continue;
+            }
+            let inv = 255 - a;
+            let d = (py as usize * dw as usize + px as usize) * 4;
+            dst[d] = (div255(cr * a) + div255(dst[d] as u32 * inv)) as u8;
+            dst[d + 1] = (div255(cg * a) + div255(dst[d + 1] as u32 * inv)) as u8;
+            dst[d + 2] = (div255(cb * a) + div255(dst[d + 2] as u32 * inv)) as u8;
+            dst[d + 3] = 255;
+        }
     }
 }
 
@@ -861,9 +941,9 @@ pub fn paint(
     stats
 }
 
-/// Paint one text block, returning the glyphs actually rasterized. Lines
-/// outside the viewport are skipped before their items are walked, so one
-/// enormous paragraph costs the viewport, not the paragraph.
+/// Paint one text block, returning the glyphs actually drawn. Lines outside
+/// the viewport are skipped before their items are walked, so one enormous
+/// paragraph costs the viewport, not the paragraph.
 fn paint_text(out: &mut Pixmap, text: &PlacedText, scroll: f32, cache: &mut GlyphCache) -> usize {
     let viewport = out.height() as f32;
     let mut painted = 0;
@@ -882,19 +962,31 @@ fn paint_text(out: &mut Pixmap, text: &PlacedText, scroll: f32, cache: &mut Glyp
             let font = run.run().font();
             let font_size = run.run().font_size();
             for glyph in run.positioned_glyphs() {
-                let y = text.y + glyph.y - scroll;
+                let oy = text.y + glyph.y - scroll;
+                let ox = text.x + glyph.x;
                 // A glyph is at most one em tall; skip the off-screen ones so
                 // painting cost tracks the viewport.
-                if y < -font_size * 2.0 || y > viewport + font_size * 2.0 {
+                if oy < -font_size * 2.0 || oy > viewport + font_size * 2.0 {
                     continue;
                 }
-                let Some(path) = cache.path(font, font_size, glyph.id) else {
+                // Quarter-pixel subpixel positioning: the mask is cached per
+                // phase, so repeated glyphs are a pure blit.
+                let mut bx = ox.floor() as i32;
+                let mut by = oy.floor() as i32;
+                let mut qx = ((ox - bx as f32) * 4.0).round() as i32;
+                let mut qy = ((oy - by as f32) * 4.0).round() as i32;
+                if qx >= 4 {
+                    qx = 0;
+                    bx += 1;
+                }
+                if qy >= 4 {
+                    qy = 0;
+                    by += 1;
+                }
+                let Some(mask) = cache.mask(font, font_size, glyph.id, qx as u8, qy as u8) else {
                     continue;
                 };
-                let mut paint = Paint::default();
-                paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
-                let transform = Transform::from_translate(text.x + glyph.x, y);
-                out.fill_path(path, &paint, FillRule::Winding, transform, None);
+                blit_mask(out, mask, bx + mask.left, by + mask.top, color);
                 painted += 1;
             }
         }
@@ -1289,9 +1381,23 @@ mod tests {
         assert_eq!(texts, 1, "fixture must be one paragraph");
         assert!(laid.height > 100_000.0, "height {}", laid.height);
         let mut viewport = Pixmap::new(860, 800).unwrap();
+        let mut cache = GlyphCache::new();
         let t = std::time::Instant::now();
-        let stats = paint(&mut viewport, &laid, &theme, 0.0, &mut GlyphCache::new());
-        eprintln!("1 MB paragraph: {} glyphs painted in {:?}", stats.glyphs_painted, t.elapsed());
+        let first = paint(&mut viewport, &laid, &theme, 0.0, &mut cache);
+        let first_time = t.elapsed();
+        let t = std::time::Instant::now();
+        let stats = paint(&mut viewport, &laid, &theme, 0.0, &mut cache);
+        let warm = t.elapsed();
+        eprintln!(
+            "1 MB paragraph: {} glyphs, {first_time:?} first, {warm:?} warm ({} warm glyphs)",
+            first.glyphs_painted, stats.glyphs_painted
+        );
+        // The 60 fps budget, asserted where it is meaningful (release).
+        let budget_ms = if cfg!(debug_assertions) { 50.0 } else { 16.7 };
+        assert!(
+            warm.as_secs_f32() * 1000.0 < budget_ms,
+            "dense viewport took {warm:?}, over the {budget_ms} ms budget"
+        );
         // ~200k glyphs exist; the viewport may only touch a few thousand.
         assert!(stats.glyphs_painted < 5_000, "{stats:?}");
         // And a viewport in the middle of the paragraph paints its own slice.
@@ -1299,6 +1405,65 @@ mod tests {
         let mid = laid.height / 2.0;
         let stats = paint(&mut middle, &laid, &theme, mid, &mut GlyphCache::new());
         assert!(stats.glyphs_painted > 0 && stats.glyphs_painted < 5_000, "{stats:?}");
+    }
+
+    #[test]
+    fn painting_places_items_at_the_expected_pixels() {
+        // Independent oracle: expected colours at known coordinates, not
+        // another paint of the same code (which a consistent bug could fool).
+        let theme = Theme::light();
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let rect = |y: f32, color: [u8; 4]| {
+            Placed::Rect(PlacedRect { x: 0.0, y, w: 100.0, h: 20.0, color, radius: 0.0 })
+        };
+        let mut laid = LaidOut::default();
+        laid.items.push(rect(0.0, red));
+        laid.items.push(rect(100.0, green));
+        laid.items.push(rect(400.0, blue));
+        let mut cache = GlyphCache::new();
+        let mut pixmap = Pixmap::new(120, 500).unwrap();
+        paint(&mut pixmap, &laid, &theme, 0.0, &mut cache);
+        let pixel = |pixmap: &Pixmap, x: usize, y: usize| {
+            let d = pixmap.data();
+            let i = (y * pixmap.width() as usize + x) * 4;
+            [d[i], d[i + 1], d[i + 2]]
+        };
+        assert_eq!(pixel(&pixmap, 5, 10), [255, 0, 0]);
+        assert_eq!(pixel(&pixmap, 5, 110), [0, 255, 0]);
+        assert_eq!(pixel(&pixmap, 5, 410), [0, 0, 255]);
+        assert_eq!(pixel(&pixmap, 5, 300), theme.bg);
+        // Scrolling also moves the correct item to the correct row.
+        let mut pixmap = Pixmap::new(120, 500).unwrap();
+        paint(&mut pixmap, &laid, &theme, 100.0, &mut cache);
+        assert_eq!(pixel(&pixmap, 5, 10), [0, 255, 0]);
+        assert_eq!(pixel(&pixmap, 5, 310), [0, 0, 255]);
+        assert_eq!(pixel(&pixmap, 5, 0), [0, 255, 0]);
+        assert_eq!(pixel(&pixmap, 5, 25), theme.bg);
+    }
+
+    #[test]
+    fn glyph_mask_cache_is_bounded_and_reused() {
+        let document = Document::parse(&"word ".repeat(2_000));
+        let theme = Theme::light();
+        let laid = Engine::new().layout(&document, 600.0, &theme);
+        let mut cache = GlyphCache::new();
+        let mut pixmap = Pixmap::new(600, 400).unwrap();
+        paint(&mut pixmap, &laid, &theme, 0.0, &mut cache);
+        let after_first = cache.masks_len();
+        assert!(after_first > 0);
+        paint(&mut pixmap, &laid, &theme, 0.0, &mut cache);
+        assert_eq!(cache.masks_len(), after_first, "second paint added masks");
+        // Phases are bounded: a different viewport reuses most masks.
+        let mut other = Pixmap::new(600, 400).unwrap();
+        paint(&mut other, &laid, &theme, 120.0, &mut cache);
+        assert!(
+            cache.masks_len() < after_first * 3 + 64,
+            "mask cache grew unbounded: {} -> {}",
+            after_first,
+            cache.masks_len()
+        );
     }
 
     #[test]
