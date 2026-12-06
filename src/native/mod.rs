@@ -1067,17 +1067,38 @@ fn common_prefix_utf16(a: &str, b: &str) -> usize {
 }
 
 fn common_suffix_utf16(a: &str, b: &str) -> usize {
-    // Per char: a shared char has the same UTF-16 units. (A window cut inside
-    // a surrogate pair can only differ from the JS at that cut, where the JS
-    // would compare a lone surrogate that never equals real text.)
+    // Unit by unit from the end: two different astral chars can still share
+    // their low surrogate, and the WebView counts that half-match.
     let mut n = 0;
     let mut a = a.chars().rev();
     let mut b = b.chars().rev();
     loop {
-        match (a.next(), b.next()) {
-            (Some(x), Some(y)) if x == y => n += x.len_utf16(),
-            _ => return n,
+        let (Some(x), Some(y)) = (a.next(), b.next()) else { return n };
+        let mut xu = [0u16; 2];
+        let mut yu = [0u16; 2];
+        let xn = x.encode_utf16(&mut xu).len();
+        let yn = y.encode_utf16(&mut yu).len();
+        let mut k = 1;
+        while k <= xn.min(yn) {
+            if xu[xn - k] != yu[yn - k] {
+                return n;
+            }
+            n += 1;
+            k += 1;
         }
+        if xn != yn {
+            return n;
+        }
+    }
+}
+
+/// ECMAScript's `trim()` set: White_Space without NEL, plus the separators
+/// and BOM that JS strips but Rust's `is_whitespace` does not.
+fn js_space(c: char) -> bool {
+    match c {
+        '\u{85}' => false,
+        '\u{feff}' | '\u{1c}'..='\u{1f}' => true,
+        _ => c.is_whitespace(),
     }
 }
 
@@ -1116,7 +1137,7 @@ fn byte_after(text: &str, at: usize, units: usize) -> usize {
 /// Everything is compared in the store's own units - UTF-16 code units - so
 /// multibyte and astral text resolve to the same occurrence the WebView picks.
 pub fn resolve_anchor(text: &str, a: &AnnotationAnchor) -> Option<std::ops::Range<usize>> {
-    if a.exact.trim().is_empty() {
+    if a.exact.trim_matches(js_space).is_empty() {
         return None;
     }
     let exact = a.exact.as_str();
@@ -2379,8 +2400,9 @@ pub fn paint_highlights(
                     continue;
                 }
                 stats.items_visited += 1;
-                let overlaps =
-                    |r: &std::ops::Range<usize>| idx.range.start < r.end && r.start < idx.range.end;
+                let overlaps = |r: &std::ops::Range<usize>| {
+                    !r.is_empty() && idx.range.start < r.end && r.start < idx.range.end
+                };
                 // Sorted matches: binary search, like the text path, so the
                 // cost never grows with the match count.
                 let k = matches.partition_point(|m| m.end <= idx.range.start);
@@ -5569,6 +5591,16 @@ mod tests {
         let text = "😀😀😀😀target xx target";
         let a = anchor("target", "😀😀😀😀", "", 99, 105);
         assert_eq!(resolve_anchor(text, &a), Some(16..22));
+        // The suffix counts units too: two different astral chars share a
+        // low surrogate, and the WebView counts that half-match.
+        let text = "abcd🈀target1234567ZZZZZZZZtargetyyyyyyy";
+        let a = anchor("target", "abcd😀", "1234567", 0, 6);
+        assert_eq!(resolve_anchor(text, &a), Some(8..14));
+        // `trim()` is ECMAScript's: NEL is kept (a valid anchor), BOM is not.
+        let a = anchor("\u{85}", "", "", 0, 1);
+        assert_eq!(resolve_anchor("\u{85}abc", &a), Some(0..2));
+        let a = anchor("\u{feff}", "", "", 0, 1);
+        assert_eq!(resolve_anchor("\u{feff}abc", &a), None);
     }
 
     #[test]
@@ -5585,6 +5617,8 @@ mod tests {
         assert_eq!(view.annotations()[0].range, start..start + 14);
         // An edit before the passage moves it; the anchor follows on paint.
         view.set_document("a much longer introduction line\n\nthe marked passage here\n", String::new());
+        // The accessor never returns ranges into the old text.
+        assert!(view.annotations().is_empty(), "stale ranges after set_document");
         let mut pixmap = Pixmap::new(1100, 750).unwrap();
         view.paint(&mut pixmap);
         let text = view.laid.as_ref().unwrap().text.clone();
@@ -5616,6 +5650,104 @@ mod tests {
         let mut selected = Pixmap::new(1100, 750).unwrap();
         view.paint(&mut selected);
         assert_eq!(ann_mask, changed(&plain, &selected), "annotation mask is not its range");
+    }
+
+    #[test]
+    fn annotation_layers_and_bounds() {
+        let theme = Theme::light();
+        let document = Document::parse("hello world\n");
+        let laid = Engine::new().layout(&document, 800.0, 1.0, None, &theme);
+        let world = laid.text.find("world").unwrap();
+        let range = world..world + "world".len();
+        let ann = |r: std::ops::Range<usize>| PaintedAnnotation { range: r, color: [255, 0, 0, 255] };
+        let mut plain = Pixmap::new(400, 120).unwrap();
+        paint(&mut plain, &laid, &theme, 0.0, &mut GlyphCache::new());
+        // An empty range paints nothing.
+        let mut empty = Pixmap::new(400, 120).unwrap();
+        paint_highlights(
+            &mut empty,
+            &laid,
+            &theme,
+            0.0,
+            &mut GlyphCache::new(),
+            None,
+            &[],
+            None,
+            &[ann(world..world)],
+        );
+        assert_eq!(plain.data(), empty.data(), "empty annotation painted");
+        // The selection paints on top of an annotation (and a match).
+        let mask = |p: &Pixmap| {
+            p.data()
+                .chunks_exact(4)
+                .zip(plain.data().chunks_exact(4))
+                .map(|(x, y)| x != y)
+                .collect::<Vec<_>>()
+        };
+        let mut all = Pixmap::new(400, 120).unwrap();
+        paint_highlights(
+            &mut all,
+            &laid,
+            &theme,
+            0.0,
+            &mut GlyphCache::new(),
+            Some(&range),
+            std::slice::from_ref(&range),
+            Some(&range),
+            &[ann(range.clone())],
+        );
+        let mut sel = Pixmap::new(400, 120).unwrap();
+        paint_highlights(
+            &mut sel,
+            &laid,
+            &theme,
+            0.0,
+            &mut GlyphCache::new(),
+            Some(&range),
+            &[],
+            None,
+            &[],
+        );
+        assert!(mask(&all).iter().any(|&x| x), "nothing painted");
+        assert_eq!(mask(&all), mask(&sel), "annotation shows above the selection");
+        // Index-only boxes (image alt text) highlight annotations too.
+        let mut laid = LaidOut::default();
+        laid.items.push(Placed::IndexOnly(PlacedIndex {
+            range: 0..5,
+            x: 10.0,
+            y: 10.0,
+            w: 20.0,
+            h: 10.0,
+        }));
+        let mut boxed = Pixmap::new(100, 100).unwrap();
+        paint_highlights(
+            &mut boxed,
+            &laid,
+            &theme,
+            0.0,
+            &mut GlyphCache::new(),
+            None,
+            &[],
+            None,
+            &[ann(0..5)],
+        );
+        let px = boxed.pixel(15, 12).unwrap();
+        assert_ne!([px.red(), px.green(), px.blue()], theme.bg, "index-only annotation not painted");
+        // ...but an empty range there paints nothing either.
+        let mut boxed = Pixmap::new(100, 100).unwrap();
+        paint_highlights(
+            &mut boxed,
+            &laid,
+            &theme,
+            0.0,
+            &mut GlyphCache::new(),
+            None,
+            &[],
+            None,
+            &[ann(5..5)],
+        );
+        let px = boxed.pixel(15, 12).unwrap();
+        assert_eq!([px.red(), px.green(), px.blue()], theme.bg, "empty index-only annotation painted");
     }
 
     #[test]
