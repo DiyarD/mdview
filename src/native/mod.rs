@@ -1044,56 +1044,112 @@ pub struct PaintedAnnotation {
     pub color: [u8; 4],
 }
 
-fn common_prefix_chars(a: &str, b: &str) -> usize {
-    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+/// The annotation store keeps JS string positions: UTF-16 code units, not
+/// bytes (db.rs documents `start`/`end` as JS offsets). The byte offset of
+/// the char boundary at or before unit `units`, and whether it is exactly
+/// that boundary (a mid-char offset cannot name a range).
+fn utf16_to_byte(text: &str, units: usize) -> (usize, bool) {
+    let mut u = 0;
+    for (i, c) in text.char_indices() {
+        if u >= units {
+            return (i, u == units);
+        }
+        u += c.len_utf16();
+    }
+    (text.len(), u == units)
 }
 
-fn common_suffix_chars(a: &str, b: &str) -> usize {
-    a.chars()
-        .rev()
-        .zip(b.chars().rev())
+fn common_prefix_utf16(a: &str, b: &str) -> usize {
+    a.encode_utf16()
+        .zip(b.encode_utf16())
         .take_while(|(x, y)| x == y)
         .count()
+}
+
+fn common_suffix_utf16(a: &str, b: &str) -> usize {
+    // Per char: a shared char has the same UTF-16 units. (A window cut inside
+    // a surrogate pair can only differ from the JS at that cut, where the JS
+    // would compare a lone surrogate that never equals real text.)
+    let mut n = 0;
+    let mut a = a.chars().rev();
+    let mut b = b.chars().rev();
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) if x == y => n += x.len_utf16(),
+            _ => return n,
+        }
+    }
+}
+
+/// Byte index of the char boundary at or before `units` UTF-16 units before
+/// `at`. A window cut mid-char (the JS would keep a lone surrogate, which can
+/// never equal real text) widens to the whole char.
+fn byte_before(text: &str, at: usize, units: usize) -> usize {
+    let mut u = 0;
+    let mut i = at;
+    while i > 0 && u < units {
+        let c = text[..i].chars().next_back().unwrap();
+        u += c.len_utf16();
+        i -= c.len_utf8();
+    }
+    i
+}
+
+/// Byte index after at most `units` UTF-16 units from `at`.
+fn byte_after(text: &str, at: usize, units: usize) -> usize {
+    let mut u = 0;
+    let mut i = at;
+    while i < text.len() && u < units {
+        let c = text[i..].chars().next().unwrap();
+        u += c.len_utf16();
+        i += c.len_utf8();
+    }
+    i
 }
 
 /// Resolve a stored anchor against `text`, exactly as the WebView's
 /// `resolveAnchor` does: the stored offsets win when the quote is still
 /// there; a unique quote is found anywhere; a duplicated one is decided by
 /// its context (common prefix/suffix, a strictly better candidate with at
-/// least 8 context chars wins) and refused on a tie.
+/// least 8 context units wins) and refused on a tie.
+///
+/// Everything is compared in the store's own units - UTF-16 code units - so
+/// multibyte and astral text resolve to the same occurrence the WebView picks.
 pub fn resolve_anchor(text: &str, a: &AnnotationAnchor) -> Option<std::ops::Range<usize>> {
     if a.exact.trim().is_empty() {
         return None;
     }
     let exact = a.exact.as_str();
-    if a.start < a.end && a.end <= text.len() && text.get(a.start..a.end) == Some(exact) {
-        return Some(a.start..a.end);
+    let (start, start_ok) = utf16_to_byte(text, a.start);
+    let (end, end_ok) = utf16_to_byte(text, a.end);
+    if a.start < a.end && start_ok && end_ok && text.get(start..end) == Some(exact) {
+        return Some(start..end);
     }
-    let candidates: Vec<usize> = text.match_indices(exact).map(|(i, _)| i).collect();
+    // Overlapping occurrences, like the WebView's `indexOf(exact, i + 1)`
+    // loop: `match_indices` would yield disjoint ones and change the
+    // unique/duplicate decision.
+    let mut candidates = Vec::new();
+    let mut from = 0;
+    while let Some(i) = text[from..].find(exact) {
+        let at = from + i;
+        candidates.push(at);
+        from = at + text[at..].chars().next().map_or(1, |c| c.len_utf8());
+    }
     match candidates.len() {
         0 => None,
         1 => Some(candidates[0]..candidates[0] + exact.len()),
         _ => {
             // Context can only disambiguate a duplicated quote; a tie refuses.
-            let pre_len = a.prefix.chars().count();
-            let suf_len = a.suffix.chars().count();
+            let pre_len = a.prefix.encode_utf16().count();
+            let suf_len = a.suffix.encode_utf16().count();
             let mut best: Option<(usize, usize, usize, usize)> = None;
             let (mut best_score, mut second) = (0usize, 0usize);
             for &c in &candidates {
-                let pre_start = text[..c]
-                    .char_indices()
-                    .rev()
-                    .take(pre_len)
-                    .last()
-                    .map_or(0, |(i, _)| i);
+                let pre_start = byte_before(text, c, pre_len);
                 let after = c + exact.len();
-                let suf_end = text[after..]
-                    .char_indices()
-                    .take(suf_len)
-                    .last()
-                    .map_or(after, |(i, ch)| after + i + ch.len_utf8());
-                let p = common_suffix_chars(&text[pre_start..c], &a.prefix);
-                let s = common_prefix_chars(&text[after..suf_end], &a.suffix);
+                let suf_end = byte_after(text, after, suf_len);
+                let p = common_suffix_utf16(&text[pre_start..c], &a.prefix);
+                let s = common_prefix_utf16(&text[after..suf_end], &a.suffix);
                 let score = p * 2 + s * 2;
                 if best.is_none() || score > best_score {
                     second = best_score;
@@ -2337,8 +2393,15 @@ pub fn paint_highlights(
                     .or_else(|| {
                         matches
                             .get(k)
-                            .filter(|m| m.start < idx.range.end)
+                            .filter(|m| !m.is_empty() && m.start < idx.range.end)
                             .map(|_| theme.find_match_color())
+                    })
+                    // Annotations are the weakest layer, as in the text path.
+                    .or_else(|| {
+                        annotations
+                            .iter()
+                            .find(|a| overlaps(&a.range))
+                            .map(|a| a.color)
                     });
                 if let Some(color) = color {
                     let mut paint = Paint::default();
@@ -2400,7 +2463,7 @@ fn paint_matches(
                 // Sorted, disjoint ranges: a binary search per cluster keeps
                 // the walk independent of how many ranges there are.
                 let k = ranges.partition_point(|r| r.end <= start);
-                let hit = end > start && ranges.get(k).is_some_and(|r| r.start < end);
+                let hit = end > start && ranges.get(k).is_some_and(|r| !r.is_empty() && r.start < end);
                 if hit {
                     if let Some((s, e)) = merge_span(&mut span, x0, x1, start..end) {
                         fill_span(out, &paint, text.x + s, text.x + e, top, height);
@@ -3274,6 +3337,10 @@ impl NativeView {
             find.current = 0;
             find.gen = 0;
         }
+        // The resolved annotation ranges point into the old text too; the
+        // anchors re-resolve on the next paint.
+        self.annotations.clear();
+        self.annotation_gen = 0;
     }
 
     /// Replace the annotations: each anchor resolves against the current text
@@ -5490,6 +5557,18 @@ mod tests {
         // No occurrence, empty quote: nothing.
         assert_eq!(resolve_anchor(text, &anchor("absent", "", "", 0, 6)), None);
         assert_eq!(resolve_anchor(text, &anchor("  ", "", "", 0, 2)), None);
+        // Offsets are UTF-16 units, like the store's JS positions: unit 2
+        // in "éee" is the second e (byte 3), not byte 2.
+        let a = anchor("e", "", "", 2, 3);
+        assert_eq!(resolve_anchor("éee", &a), Some(3..4));
+        // Overlapping occurrences count separately, like indexOf(i + 1).
+        let a = anchor("aa", "", "", 9, 11);
+        assert_eq!(resolve_anchor("aaa", &a), None);
+        // Context is scored in UTF-16 units: 4 emoji are 8 units, so the
+        // context gate passes where a char count (4) would refuse.
+        let text = "😀😀😀😀target xx target";
+        let a = anchor("target", "😀😀😀😀", "", 99, 105);
+        assert_eq!(resolve_anchor(text, &a), Some(16..22));
     }
 
     #[test]
@@ -5519,7 +5598,24 @@ mod tests {
         view.set_annotations(&[(anchor("marked passage", "", "", moved, moved + 14), [255, 200, 0, 120])]);
         let mut painted = Pixmap::new(1100, 750).unwrap();
         view.paint(&mut painted);
-        assert_ne!(plain.data(), painted.data(), "annotation not painted");
+        let changed = |a: &Pixmap, b: &Pixmap| -> Vec<usize> {
+            a.data()
+                .chunks_exact(4)
+                .zip(b.data().chunks_exact(4))
+                .enumerate()
+                .filter(|(_, (x, y))| x != y)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let ann_mask = changed(&plain, &painted);
+        assert!(!ann_mask.is_empty(), "annotation not painted");
+        // The same range selected paints the same cells: the annotation is
+        // confined to its own range, not just painted somewhere.
+        view.set_annotations(&[]);
+        view.selection = Some(Selection { anchor: moved, focus: moved + 14 });
+        let mut selected = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut selected);
+        assert_eq!(ann_mask, changed(&plain, &selected), "annotation mask is not its range");
     }
 
     #[test]
