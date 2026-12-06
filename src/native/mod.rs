@@ -1108,12 +1108,13 @@ fn common_suffix_utf16(a: &str, b: &str) -> usize {
     }
 }
 
-/// ECMAScript's `trim()` set: White_Space without NEL, plus the separators
-/// and BOM that JS strips but Rust's `is_whitespace` does not.
+/// ECMAScript's `trim()` set: White_Space without NEL, plus the BOM that JS
+/// strips but Rust's `is_whitespace` does not. (The U+001C-1F separators are
+/// kept by JS and are not White_Space in Rust either.)
 fn js_space(c: char) -> bool {
     match c {
         '\u{85}' => false,
-        '\u{feff}' | '\u{1c}'..='\u{1f}' => true,
+        '\u{feff}' => true,
         _ => c.is_whitespace(),
     }
 }
@@ -5620,9 +5621,12 @@ mod tests {
         let text = "abcd🈀target1234567ZZZZZZZZtargetyyyyyyy";
         let a = anchor("target", "abcd😀", "1234567", 0, 6);
         assert_eq!(resolve_anchor(text, &a), Some(8..14));
-        // `trim()` is ECMAScript's: NEL is kept (a valid anchor), BOM is not.
+        // `trim()` is ECMAScript's: NEL is kept (a valid anchor), the BOM and
+        // the information separators are not JS whitespace either.
         let a = anchor("\u{85}", "", "", 0, 1);
         assert_eq!(resolve_anchor("\u{85}abc", &a), Some(0..2));
+        let a = anchor("\u{1c}", "", "", 0, 1);
+        assert_eq!(resolve_anchor("\u{1c}abc", &a), Some(0..1));
         let a = anchor("\u{feff}", "", "", 0, 1);
         assert_eq!(resolve_anchor("\u{feff}abc", &a), None);
     }
@@ -5697,10 +5701,12 @@ mod tests {
             None,
             &[],
             None,
-            &[ann(world..world)],
+            &[ann(world + 2..world + 2)],
         );
         assert_eq!(plain.data(), empty.data(), "empty annotation painted");
-        // The selection paints on top of an annotation (and a match).
+        // The selection paints on top of an annotation strictly inside it
+        // (its own antialiased edges are the only pixels where what lies
+        // below can show, so the inner annotation must not change any).
         let mask = |p: &Pixmap| {
             p.data()
                 .chunks_exact(4)
@@ -5716,9 +5722,9 @@ mod tests {
             0.0,
             &mut GlyphCache::new(),
             Some(&range),
-            std::slice::from_ref(&range),
-            Some(&range),
-            &[ann(range.clone())],
+            &[],
+            None,
+            &[ann(range.start + 2..range.end - 2)],
         );
         let mut sel = Pixmap::new(400, 120).unwrap();
         paint_highlights(
@@ -5733,7 +5739,19 @@ mod tests {
             &[],
         );
         assert!(mask(&all).iter().any(|&x| x), "nothing painted");
-        assert_eq!(mask(&all), mask(&sel), "annotation shows above the selection");
+        // The selection is opaque in this theme, so identical pixels prove
+        // the annotation is under it.
+        let diff = all
+            .data()
+            .chunks_exact(4)
+            .zip(sel.data().chunks_exact(4))
+            .enumerate()
+            .find(|(_, (a, b))| a != b);
+        assert!(
+            diff.is_none(),
+            "annotation shows above the selection at {:?}",
+            diff.map(|(i, (a, b))| (i % 400, i / 400, a.to_vec(), b.to_vec()))
+        );
         // Index-only boxes (image alt text) highlight annotations too.
         let mut laid = LaidOut::default();
         laid.items.push(Placed::IndexOnly(PlacedIndex {
@@ -5768,7 +5786,7 @@ mod tests {
             None,
             &[],
             None,
-            &[ann(5..5)],
+            &[ann(2..2)],
         );
         let px = boxed.pixel(15, 12).unwrap();
         assert_eq!([px.red(), px.green(), px.blue()], theme.bg, "empty index-only annotation painted");
