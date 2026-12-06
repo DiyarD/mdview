@@ -134,6 +134,30 @@ pub struct PlacedImage {
 pub struct LaidOut {
     pub items: Vec<Placed>,
     pub height: f32,
+    /// One entry per top-level block, in document order, as laid out.
+    pub blocks: Vec<BlockBox>,
+}
+
+/// Vertical extent of one top-level block, mirroring the HTML renderer's
+/// `<div class="md-block" data-blk="N">` wrappers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockBox {
+    pub index: usize,
+    pub y0: f32,
+    pub y1: f32,
+}
+
+/// Painted vertical extent of one display-list item.
+fn item_extent(item: &Placed) -> (f32, f32) {
+    match item {
+        Placed::Text(t) => (t.y, t.y + t.layout.height()),
+        Placed::Rect(r) => (r.y, r.y + r.h),
+        Placed::Line(l) => (
+            l.y1.min(l.y2) - l.width / 2.0,
+            l.y1.max(l.y2) + l.width / 2.0,
+        ),
+        Placed::Image(i) => (i.y, i.y + i.h),
+    }
 }
 
 /* ============================== font engine ============================== */
@@ -145,9 +169,11 @@ pub struct Engine {
     scale: f32,
 }
 
-const SERIF: &str = "Georgia";
-const SANS: &str = "Segoe UI";
-const MONO: &str = "Consolas";
+// The app's own CSS stacks, verbatim: parley parses a CSS family list, so the
+// native renderer picks the same faces Chromium does on each platform.
+const SERIF: &str = "\"Iowan Old Style\",\"Palatino Linotype\",Palatino,Georgia,Cambria,\"Times New Roman\",serif";
+const SANS: &str = "-apple-system,BlinkMacSystemFont,\"Segoe UI\",Helvetica,Arial,sans-serif";
+const MONO: &str = "ui-monospace,SFMono-Regular,SF Mono,Menlo,Consolas,monospace";
 
 fn color(c: [u8; 3]) -> Brush {
     Brush { color: [c[0], c[1], c[2], 255] }
@@ -193,8 +219,20 @@ impl Engine {
             scale,
             base,
         };
-        for block in &document.blocks {
+        for (index, block) in document.blocks.iter().enumerate() {
+            let start = cursor.y;
+            let first_item = cursor.out.items.len();
             cursor.block(block, 0);
+            // Painted extent, not the cursor advance: trailing margins are not
+            // part of the block's box, which is what a browser reports too.
+            let (mut top, mut bottom) = (f32::MAX, f32::MIN);
+            for item in &cursor.out.items[first_item..] {
+                let (a, b) = item_extent(item);
+                top = top.min(a);
+                bottom = bottom.max(b);
+            }
+            let (y0, y1) = if bottom > top { (top, bottom) } else { (start, cursor.y) };
+            cursor.out.blocks.push(BlockBox { index, y0, y1 });
         }
         cursor.out.height = cursor.y;
         cursor.out
@@ -414,8 +452,8 @@ struct Cursor<'a> {
     base: Option<&'a str>,
 }
 
-const BODY: f32 = 16.0;
-const LINE: f32 = 1.6;
+const BODY: f32 = 16.5;
+const LINE: f32 = 1.68;
 /// Containers recurse while laying out; past this depth the rest of the
 /// subtree is rendered as flattened text at the current indent, so a 2 KB
 /// paste of 10k nested quotes cannot overflow the stack.
@@ -469,25 +507,30 @@ impl<'a> Cursor<'a> {
         }
         match block {
             Block::Heading(heading) => {
-                self.y += 14.0 * s;
+                let size = heading_size(heading.level);
+                if !self.out.items.is_empty() {
+                    // `>*:first-child { margin-top: 0 }` in the app stylesheet.
+                    self.y += 1.6 * size * s;
+                }
                 self.heading(heading, left, width, depth);
-                self.y += 6.0 * s;
+                self.y += 0.7 * size * s;
             }
             Block::Paragraph(inlines) | Block::Inline(inlines) => self.paragraph(inlines),
             Block::CodeBlock(code) => {
-                let pad = 12.0 * s;
+                let pad = 18.0 * s;
+                let pad_x = 20.0 * s;
                 let text = code.chunks.concat();
                 let mut layouts = Vec::new();
                 let mut total = 0.0f32;
                 for line in text.lines() {
                     let layout = self.engine.text_layout(
                         line,
-                        width - pad * 2.0,
-                        13.0,
+                        width - pad_x * 2.0,
+                        13.86,
                         MONO,
                         color(theme.fg),
                         &[],
-                        1.4,
+                        1.55,
                     );
                     total += layout.height();
                     layouts.push(layout);
@@ -497,10 +540,10 @@ impl<'a> Cursor<'a> {
                 let mut inner_y = self.y + pad;
                 for layout in layouts {
                     let lh = layout.height();
-                    self.push(Placed::Text(PlacedText { x: left + pad, y: inner_y, layout }));
+                    self.push(Placed::Text(PlacedText { x: left + pad_x, y: inner_y, layout }));
                     inner_y += lh;
                 }
-                self.y += h + 12.0 * s;
+                self.y += h + 1.4 * BODY * s;
             }
             Block::BlockQuote { kind, children } => {
                 let bar = 3.0 * s;
@@ -677,14 +720,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn heading(&mut self, heading: &Heading, left: f32, width: f32, _depth: usize) {
-        let size = match heading.level {
-            pulldown_cmark::HeadingLevel::H1 => 32.0,
-            pulldown_cmark::HeadingLevel::H2 => 25.0,
-            pulldown_cmark::HeadingLevel::H3 => 21.0,
-            pulldown_cmark::HeadingLevel::H4 => 18.0,
-            pulldown_cmark::HeadingLevel::H5 => 16.0,
-            pulldown_cmark::HeadingLevel::H6 => 14.0,
-        };
+        let size = heading_size(heading.level);
         let flat = FlatInline::from_inlines(&heading.inlines, accent(*self.theme));
         let brush = if matches!(heading.level, pulldown_cmark::HeadingLevel::H6) {
             color(self.theme.quote)
@@ -693,8 +729,25 @@ impl<'a> Cursor<'a> {
         };
         let mut styles = flat.styles.clone();
         styles.push(StyleRun::new(0..flat.text.len(), InlineStyle::Strong));
-        let h = self.text(&flat.text, left, width, size, SERIF, brush, &styles, 1.25);
+        let h = self.text(&flat.text, left, width, size, SERIF, brush, &styles, 1.22);
         self.y += h;
+        // h1/h2 carry a hairline rule in the app's stylesheet.
+        let pad = match heading.level {
+            pulldown_cmark::HeadingLevel::H1 => 0.35,
+            pulldown_cmark::HeadingLevel::H2 => 0.3,
+            _ => return,
+        };
+        let s = self.scale;
+        self.y += pad * size * s;
+        let theme = *self.theme;
+        self.line(
+            left,
+            self.y,
+            left + width,
+            self.y,
+            s.max(1.0),
+            [theme.border[0], theme.border[1], theme.border[2], 255],
+        );
     }
 
     fn placeholder(&mut self, label: &str, left: f32, width: f32, height: f32) -> f32 {
@@ -835,6 +888,17 @@ fn load_image(dest: &str, base: Option<&str>) -> Option<Pixmap> {
     let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
     let (w, h) = image.dimensions();
     Pixmap::from_vec(image.into_raw(), tiny_skia::IntSize::from_wh(w, h)?)
+}
+
+fn heading_size(level: pulldown_cmark::HeadingLevel) -> f32 {
+    match level {
+        pulldown_cmark::HeadingLevel::H1 => 33.0,
+        pulldown_cmark::HeadingLevel::H2 => 24.75,
+        pulldown_cmark::HeadingLevel::H3 => 20.13,
+        pulldown_cmark::HeadingLevel::H4 => 16.5,
+        pulldown_cmark::HeadingLevel::H5 => 14.52,
+        pulldown_cmark::HeadingLevel::H6 => 14.03,
+    }
 }
 
 fn first_line(text: &str) -> String {    let line = text.lines().next().unwrap_or("").trim();
@@ -1433,6 +1497,53 @@ mod tests {
 
     fn laid(width: f32) -> LaidOut {
         Engine::new().layout(&fixture_document(), width, 1.0, None, &Theme::light())
+    }
+
+    #[test]
+    #[ignore = "geometry fixture for tools/compare-native-geometry.js"]
+    fn geometry_fixture() {
+        let md = std::env::var("MDVIEW_FIXTURE_MD").expect("MDVIEW_FIXTURE_MD");
+        let out = std::env::var("MDVIEW_FIXTURE_OUT").expect("MDVIEW_FIXTURE_OUT");
+        let width: f32 = std::env::var("MDVIEW_FIXTURE_WIDTH")
+            .ok()
+            .and_then(|w| w.parse().ok())
+            .unwrap_or(1100.0);
+        let text = std::fs::read_to_string(&md).unwrap();
+        let document = Document::parse(&text);
+        let base = std::path::Path::new(&md)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned());
+        let laid = Engine::new().layout(&document, width, 1.0, base.as_deref(), &Theme::light());
+        let mut json = format!("{{\"width\":{width},\"height\":{},\"blocks\":[", laid.height);
+        for (i, b) in laid.blocks.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!(
+                "{{\"index\":{},\"y0\":{:.2},\"y1\":{:.2}}}",
+                b.index, b.y0, b.y1
+            ));
+        }
+        json.push_str("]}");
+        std::fs::write(out, json).unwrap();
+    }
+
+    #[test]
+    fn block_geometry_is_ordered_and_complete() {
+        let laid = laid(800.0);
+        assert_eq!(laid.blocks.len(), fixture_document().blocks.len());
+        for (i, b) in laid.blocks.iter().enumerate() {
+            assert_eq!(b.index, i);
+            assert!(b.y1 >= b.y0, "{b:?}");
+            if i > 0 {
+                assert!(b.y0 >= laid.blocks[i - 1].y0, "out of order at {i}");
+            }
+            assert!(b.y1 <= laid.height + 1.0, "{b:?} outside {}", laid.height);
+        }
+        assert!(
+            laid.blocks.iter().any(|b| b.y1 > b.y0),
+            "all blocks are empty"
+        );
     }
 
     #[test]

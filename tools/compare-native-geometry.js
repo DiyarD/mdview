@@ -1,0 +1,206 @@
+// Compare the native renderer's per-block geometry with Chromium's.
+//
+//   node tools/compare-native-geometry.js [doc.md]
+//
+// Both sides render the SAME document:
+//   1. Rust `fixture_render` produces the shipping HTML body;
+//   2. headless Chrome lays that page out with the real app stylesheet;
+//   3. Rust `geometry_fixture` lays the same document out natively at the
+//      same content width;
+//   4. per-block vertical extents are compared and the deltas summarized.
+//
+// The two engines are not expected to agree pixel for pixel (different
+// margin handling and line-height rounding), so the tool reports the
+// distribution and fails only on structural divergence (block count, a block
+// at the wrong place, or a median height error over the documented bound).
+
+const { execFileSync } = require("child_process");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+
+const {
+  ROOT, VIEW_W, buildPage, startServer, spawnChrome, newPage, waitForRender,
+  settle, cdp,
+} = require("./page-harness");
+
+const CDP_PORT = 9335;
+// Documented tolerance: the median per-block height error must stay under
+// 25 % and no block may be off by more than 3x, which catches dropped,
+// duplicated or misordered blocks while allowing engine differences.
+const MEDIAN_BOUND = 0.25;
+const WORST_FACTOR = 3.0;
+
+async function main() {
+  const mdPath = path.resolve(
+    process.argv[2] || path.join(ROOT, "docs", "demo", "field-notes.md")
+  );
+  const mdDir = path.dirname(mdPath);
+  const mdText = fs.readFileSync(mdPath, "utf8");
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "mdview-geometry-"));
+  const bodyFile = path.join(work, "body.html");
+  const nativeFile = path.join(work, "native.json");
+
+  // 1. Shipping HTML from the real Rust renderer.
+  execFileSync(
+    "cargo",
+    ["test", "--bin", "mdview", "fixture_render", "--", "--ignored", "--nocapture"],
+    {
+      cwd: ROOT,
+      stdio: "inherit",
+      env: { ...process.env, MDVIEW_FIXTURE_MD: mdPath, MDVIEW_FIXTURE_OUT: bodyFile },
+    }
+  );
+  const bodyHtml = fs.readFileSync(bodyFile, "utf8");
+
+  // 2. The app page, with the render IPC answered by the fixture HTML.
+  const shim =
+    "window.__MDVIEW_FIXTURE_HTML__ = " + JSON.stringify(bodyHtml) + ";\n" +
+    "window.ipc = { postMessage: function (raw) {\n" +
+    "  var m = JSON.parse(raw);\n" +
+    "  var reply = function (ok, data) { setTimeout(function () { window.__mdview_ipc_result(m.id, ok, data); }, 0); };\n" +
+    "  if (m.cmd === 'render') reply(true, window.__MDVIEW_FIXTURE_HTML__);\n" +
+    "  else if (m.cmd === 'save_prefs') reply(true, true);\n" +
+    "  else reply(true, true);\n" +
+    "} };\n";
+  const page = buildPage(fs.readFileSync(path.join(ROOT, "frontend", "index.html"), "utf8"), {
+    initial: { name: path.basename(mdPath), text: mdText, base: mdDir, source: mdPath },
+    prefs: { theme: "light", fontScale: 1.0, readWidth: 860, tocPos: "center" },
+    bootScript: shim,
+  });
+  fs.writeFileSync(path.join(work, "index.html"), page);
+
+  const server = startServer({ work, rootForLocal: mdDir });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  const { chrome, wsUrl } = await spawnChrome({
+    userDir: path.join(ROOT, "target", "chrome-geometry-profile"),
+    cdpPort: CDP_PORT,
+  });
+  if (!wsUrl) {
+    chrome.kill();
+    server.close();
+    throw new Error("could not reach Chrome DevTools");
+  }
+  const ws = new WebSocket(wsUrl);
+  await new Promise((r, j) => {
+    ws.addEventListener("open", r);
+    ws.addEventListener("error", j);
+  });
+
+  const tab = await newPage(ws, "http://127.0.0.1:" + port + "/index.html");
+  if (!(await waitForRender(tab.send, 25000))) {
+    throw new Error("page never rendered");
+  }
+  await settle(tab.send, 1500);
+
+  const { result } = await tab.send("Runtime.evaluate", {
+    returnByValue: true,
+    expression: `(() => {
+      const body = document.querySelector('.markdown-body');
+      const top = body.getBoundingClientRect().top;
+      const cs = getComputedStyle(body);
+      const contentWidth = body.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+      const union = (el) => {
+        const kids = [...el.children].map((c) => c.getBoundingClientRect());
+        if (!kids.length) return el.getBoundingClientRect();
+        const left = Math.min(...kids.map((k) => k.left));
+        const right = Math.max(...kids.map((k) => k.right));
+        const t = Math.min(...kids.map((k) => k.top));
+        const b = Math.max(...kids.map((k) => k.bottom));
+        return { left, right, top: t, bottom: b };
+      };
+      const blocks = [...document.querySelectorAll('.md-block')].map((el, i) => {
+        const r = union(el);
+        const placeholder = !!el.querySelector('.mermaid, .math, img');
+        return {
+          index: i,
+          y0: r.top - top,
+          y1: r.bottom - top,
+          placeholder,
+          text: (el.textContent || '').trim().slice(0, 40),
+        };
+      });
+      return { width: contentWidth, height: body.scrollHeight, blocks };
+    })()`,
+  });
+  const web = result.value;
+
+  // 3. Native geometry at the same content width.
+  execFileSync(
+    "cargo",
+    ["test", "--features", "native", "--bin", "mdview", "geometry_fixture", "--", "--ignored", "--nocapture"],
+    {
+      cwd: ROOT,
+      stdio: "inherit",
+      env: {
+        ...process.env,
+        MDVIEW_FIXTURE_MD: mdPath,
+        MDVIEW_FIXTURE_OUT: nativeFile,
+        MDVIEW_FIXTURE_WIDTH: String(Math.round(web.width)),
+      },
+    }
+  );
+  const native = JSON.parse(fs.readFileSync(nativeFile, "utf8"));
+
+  ws.close();
+  chrome.kill();
+  server.close();
+
+  // 4. Compare.
+  console.log(
+    `content width ${web.width}px, web height ${web.height}px, native height ${native.height.toFixed(0)}px`
+  );
+  if (web.blocks.length !== native.blocks.length) {
+    throw new Error(
+      `block count differs: web ${web.blocks.length}, native ${native.blocks.length}`
+    );
+  }
+  const errors = [];
+  let excluded = 0;
+  for (let i = 0; i < web.blocks.length; i++) {
+    const w = web.blocks[i];
+    const n = native.blocks[i];
+    // Diagrams, math and images are placeholders in the native renderer
+    // until phases 5-7, so their sizes are not expected to match.
+    if (w.placeholder) {
+      excluded++;
+      continue;
+    }
+    const wh = Math.max(1, w.y1 - w.y0);
+    const nh = Math.max(1, n.y1 - n.y0);
+    errors.push({
+      index: i,
+      start: n.y0 - w.y0,
+      rel: (nh - wh) / wh,
+      label: w.text,
+      web: wh,
+      native: nh,
+    });
+  }
+  const byAbs = [...errors].sort((a, b) => Math.abs(b.rel) - Math.abs(a.rel));
+  console.log(`excluded ${excluded} placeholder blocks (math/diagram/image)`);
+  console.log("worst blocks (index, start delta px, height error %):");
+  for (const e of byAbs.slice(0, 8)) {
+    console.log(
+      `  #${String(e.index).padStart(3)}  ${e.start >= 0 ? "+" : ""}${e.start.toFixed(1)}px  ${(e.rel * 100).toFixed(0)}%  web ${e.web.toFixed(0)} native ${e.native.toFixed(0)}  ${JSON.stringify(e.label)}`
+    );
+  }
+  const rels = errors.map((e) => Math.abs(e.rel)).sort((a, b) => a - b);
+  const median = rels[Math.floor(rels.length / 2)];
+  const worst = rels[rels.length - 1];
+  console.log(
+    `median height error ${(median * 100).toFixed(1)}%, worst ${(worst * 100).toFixed(0)}%`
+  );
+  if (median > MEDIAN_BOUND || worst > WORST_FACTOR - 1) {
+    throw new Error(
+      `geometry diverged: median ${(median * 100).toFixed(1)}% > ${MEDIAN_BOUND * 100}% or worst ${(worst * 100).toFixed(0)}%`
+    );
+  }
+  console.log("PASS  native geometry tracks Chromium within tolerance");
+}
+
+main().catch((e) => {
+  console.error("FAIL  " + e.message);
+  process.exit(1);
+});

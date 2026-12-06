@@ -587,27 +587,33 @@ the old writer and span scanner remain only under `#[cfg(test)]` as parity oracl
   Chromium output, 60 fps scroll on a 1 MB document, and measured idle private RAM and frame-time on
   the corpus recorded against the §8.0 budget.
 
-**Status (2026-12-06) — first native slice, behind `--native`.** `src/native/mod.rs` (cargo feature
-`native`, off by default) opens a plain tao window, lays the document model out with `parley`
-(Georgia/Segoe UI/Consolas families, per-run bold/italic/code/link styling), rasterizes glyph outlines
-from `skrifa` and presents a CPU pixmap with `softbuffer`. Headings, paragraphs, tight/loose lists,
-quotes, code blocks, rules, tables and footnotes render; math/diagrams draw a labelled placeholder
-(Phase 7), and images render as their alt text until the media slice. Scrolling (wheel, arrows,
-PageUp/Down, Home/End), resize relayout, file drop and Esc-to-exit work.
+**Status (2026-12-06) — native reading renderer, behind `--native`.** `src/native/mod.rs` (cargo
+feature `native`, off by default) opens a plain tao window, lays the document model out with `parley`
+using the app's own CSS font stacks, rasterizes glyph outlines from `skrifa` and presents a CPU pixmap
+with `softbuffer`. Headings (with the h1/h2 hairline rule), paragraphs, tight/loose lists, quotes, code
+blocks, rules, tables and footnotes render; math/diagrams draw a labelled placeholder (Phase 7).
+Local PNG/JPEG/GIF/WebP images resolve through the same `resolve_media_ref` the WebView path uses,
+decode in-process and are placed aspect-preserved and clamped to the column; missing or remote images
+fall back to alt text. High-DPI works: parley receives the display scale, fixed spacings scale, and
+`ScaleFactorChanged` relayouts. Scrolling (wheel, arrows, PageUp/Down, Home/End), resize relayout, file
+drop and Esc-to-exit work.
 
-Painting is viewport-culled by block and by line, and rasterized glyph coverage masks are cached by
-(font, size, quarter-pixel phase), so a frame costs the viewport, not the document: a dense 1 MB
-paragraph viewport (2,208 glyphs) paints in **1.4 ms warm in release**, and a 1 MB document's sparse
-viewport in ~6 ms; the 60 fps budget is 16.7 ms. Nesting deeper than 24 levels is flattened to text so
-a 2 KB paste of 10k nested quotes cannot overflow the stack. Tests cover layout ordering,
-width-responsive wrapping, real ink on the pixmap, scroll clamping, deep nesting on a 1 MiB stack,
-the 64 px culling margin, mutation-checked culling (no-margin, cull-by-top, culling-disabled and
-skip-every-third all fail the suite), an independent pixel-placement oracle, dense-viewport cost, and
-mask-cache boundedness. Measured in release: the running native window sits at **22–31 MB working
-set / ~8–10 MB private**, varying with the sampling point. Exe sizes: **8,221,184 B default**,
-**9,914,880 B** with the `native` feature. Remaining before the Phase 4 exit is met: images, high-DPI
-scaling (fonts are logical while the viewport is physical), geometry comparison against Chromium, and
-a recorded frame-time/RAM budget table on the corpus.
+Painting is viewport-culled by block and by line; rasterized glyph coverage masks are cached by
+(font, size, quarter-pixel phase) and alpha-blitted, so a dense 1 MB-paragraph viewport (2,208 glyphs)
+paints in **~1.4 ms warm in release** (60 fps budget 16.7 ms). Nesting deeper than 24 levels is
+flattened to text, so a 2 KB paste of 10k nested quotes cannot overflow the stack. Tests: 17 native
+covering layout ordering, width-responsive wrapping, real ink, scroll clamping, deep nesting on a
+1 MiB stack, mutation-checked culling with an independent pixel oracle, dense-viewport budget, mask
+cache boundedness, image placement/scaling/alt fallback/painting, and the 2x-DPI height ratio.
+
+`tools/compare-native-geometry.js` renders the same document in headless Chrome and natively and
+compares per-block extents: on `docs/demo/field-notes.md` the median height error is **0 %**, total
+height is within **3 %** (5503 vs 5666 px), block starts stay within ~70 px, and only placeholder
+blocks (math/diagram/image) are excluded. Budget, release: native window **22–31 MB working set /
+~8–10 MB private** (WebView2 baseline in §8.0 is 306–334 MB); exe **8,221,184 B default** and
+**10,372,096 B** with the `native` feature. Remaining before the Phase 4 exit is met: quote italics and
+table padding to close the last geometry deltas, inline (mid-sentence) images via parley inline
+boxes, and selection (Phase 5).
 
 ### Phase 5 — Selection, copy, find, annotations (weeks)
 - One selection model over the text index; find bar with highlight-all and per-tab search; annotation
