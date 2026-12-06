@@ -243,41 +243,72 @@ fn clamp_range(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usi
     start..end.max(start)
 }
 
-/// The word around `offset` in `text`, by UAX #29 word boundaries - the
-/// standard the WebView's own selection follows. Whitespace has no word, so a
-/// click in it takes the next word (or the previous one at the end). CJK text
-/// segments per ideograph (no dictionary), which is UAX #29's default.
-pub fn word_at(text: &str, offset: usize) -> (usize, usize) {
+/// UAX #29 segment starts of `text` (sorted byte offsets), the table word
+/// lookups binary search. 4 bytes a segment, not per char.
+fn segment_starts(text: &str) -> Vec<u32> {
     use unicode_segmentation::UnicodeSegmentation;
-    let offset = offset.min(text.len());
-    let segs: Vec<(usize, usize)> = text
-        .split_word_bound_indices()
-        .map(|(i, s)| (i, i + s.len()))
-        .collect();
-    if segs.is_empty() {
+    text.split_word_bound_indices()
+        .map(|(i, _)| i as u32)
+        .collect()
+}
+
+/// The word around `offset` in `text`, by UAX #29 word boundaries - the
+/// standard the WebView's own selection follows. Like Chromium's double
+/// click, a word absorbs the spaces after it and a click in whitespace takes
+/// the whitespace run. CJK text segments per ideograph (no dictionary), which
+/// is UAX #29's default.
+#[cfg(test)]
+pub fn word_at(text: &str, offset: usize) -> (usize, usize) {
+    word_at_in(&segment_starts(text), text, offset)
+}
+
+/// `word_at` over a precomputed table of segment starts, so repeated calls
+/// during a drag cost a binary search instead of a full re-segmentation of the
+/// document.
+pub fn word_at_in(starts: &[u32], text: &str, offset: usize) -> (usize, usize) {
+    if starts.is_empty() {
         return (0, 0);
     }
-    // The segment containing offset; at a boundary, the one starting there.
-    let mut idx = segs
-        .iter()
-        .position(|&(s, e)| offset >= s && offset < e)
-        .unwrap_or(segs.len() - 1);
-    let is_word = |i: usize| !text[segs[i].0..segs[i].1].trim().is_empty();
-    if !is_word(idx) {
-        if let Some(j) = (idx + 1..segs.len()).find(|&j| is_word(j)) {
-            idx = j;
-        } else if let Some(j) = (0..idx).rev().find(|&j| is_word(j)) {
-            idx = j;
+    let offset = offset.min(text.len());
+    let i = match starts.binary_search(&(offset as u32)) {
+        Ok(i) => i,
+        Err(i) => i.saturating_sub(1),
+    };
+    let start = starts[i] as usize;
+    let mut end = starts.get(i + 1).map_or(text.len(), |&s| s as usize);
+    let segment = &text[start..end];
+    if !segment.chars().all(char::is_whitespace) {
+        // Chromium's double click keeps the spaces that follow a word.
+        while end < text.len() {
+            let c = text[end..].chars().next().unwrap();
+            if c.is_whitespace() && c != '\n' && c != '\r' {
+                end += c.len_utf8();
+            } else {
+                break;
+            }
         }
     }
-    segs[idx]
+    (start, end)
+}
+
+/// End of `start..end` without trailing whitespace.
+fn trimmed_end(text: &str, start: usize, end: usize) -> usize {
+    start + text[start..end].trim_end().len()
 }
 
 /// The whole-word range between the word under `anchor` and the word under
-/// `focus`: the selection a drag makes after a double click.
-pub fn word_range_near(text: &str, anchor: usize, focus: usize) -> std::ops::Range<usize> {
-    let (anchor_start, anchor_end) = word_at(text, anchor);
-    let (focus_start, focus_end) = word_at(text, focus);
+/// `focus`: the selection a drag makes after a double click. The anchor word's
+/// trailing spaces only join when the drag doesn't leave it (measured against
+/// Chromium: dragging from "alpha" into its space selects "alpha ").
+pub fn word_range_near_in(
+    starts: &[u32],
+    text: &str,
+    anchor: usize,
+    focus: usize,
+) -> std::ops::Range<usize> {
+    let (anchor_start, anchor_end) = word_at_in(starts, text, anchor);
+    let anchor_end = trimmed_end(text, anchor_start, anchor_end);
+    let (focus_start, focus_end) = word_at_in(starts, text, focus);
     if focus >= anchor_end {
         anchor_start..focus_end
     } else if focus <= anchor_start {
@@ -287,31 +318,59 @@ pub fn word_range_near(text: &str, anchor: usize, focus: usize) -> std::ops::Ran
     }
 }
 
-/// Whether a press at (x, y) completes a double click: within the Windows
-/// default interval and a few pixels of the previous press.
+#[cfg(test)]
+pub fn word_range_near(text: &str, anchor: usize, focus: usize) -> std::ops::Range<usize> {
+    word_range_near_in(&segment_starts(text), text, anchor, focus)
+}
+
+/// Platform double-click interval and per-side slop in physical pixels, from
+/// the same system settings the WebView follows (Windows defaults are 500 ms
+/// and a 4x4 px rectangle).
+fn double_click_limits(scale: f32) -> (std::time::Duration, f64) {
+    let scale = scale.max(1.0) as f64;
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
+        };
+        let ms = unsafe { GetDoubleClickTime() };
+        let slop = unsafe { GetSystemMetrics(SM_CXDOUBLECLK).max(GetSystemMetrics(SM_CYDOUBLECLK)) };
+        return (std::time::Duration::from_millis(ms as u64), slop as f64 * scale);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        (std::time::Duration::from_millis(500), 4.0 * scale)
+    }
+}
+
+/// Whether a press at (x, y) completes a double click.
 fn is_double_click(
     prev: Option<(std::time::Instant, f64, f64)>,
     now: std::time::Instant,
     x: f64,
     y: f64,
-    scale: f32,
+    limits: (std::time::Duration, f64),
 ) -> bool {
     let Some((then, px, py)) = prev else {
         return false;
     };
-    let slop = 4.0 * scale.max(1.0) as f64;
-    now.duration_since(then) < std::time::Duration::from_millis(500)
+    let (interval, slop) = limits;
+    // A clock that jumps backwards is a miss, not a panic.
+    now.checked_duration_since(then).is_some_and(|d| d < interval)
         && (x - px).abs() <= slop
         && (y - py).abs() <= slop
 }
 
 /// Vertical extent of one top-level block, mirroring the HTML renderer's
 /// `<div class="md-block" data-blk="N">` wrappers.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BlockBox {
     pub index: usize,
     pub y0: f32,
     pub y1: f32,
+    /// Byte range of this block's content in `LaidOut.text`.
+    pub text: std::ops::Range<usize>,
 }
 
 /// Painted vertical extent of one display-list item.
@@ -435,7 +494,9 @@ impl Engine {
         };
         for (index, block) in document.blocks.iter().enumerate() {
             let first_item = cursor.out.items.len();
+            let text_start = cursor.out.text.len();
             let start = cursor.block(block, 0);
+            let text_end = cursor.out.text.len();
             // Painted extent, not the cursor advance: trailing margins are not
             // part of the block's box, which is what a browser reports too.
             let (mut top, mut bottom) = (f32::MAX, f32::MIN);
@@ -445,7 +506,7 @@ impl Engine {
                 bottom = bottom.max(b);
             }
             let (y0, y1) = if bottom > top { (top, bottom) } else { (start, cursor.y) };
-            cursor.out.blocks.push(BlockBox { index, y0, y1 });
+            cursor.out.blocks.push(BlockBox { index, y0, y1, text: text_start..text_end });
         }
         // The trailing margin is dropped: last-child has margin-bottom 0.
         cursor.out.height = cursor.y;
@@ -2485,9 +2546,13 @@ pub struct NativeView {
     /// Find bar state; `None` when closed.
     pub find: Option<Find>,
     laid: Option<LaidOut>,
-    /// Bumped whenever `laid` is rebuilt; find matches remember the
-    /// generation they were computed for.
+    /// Bumped whenever `laid` is rebuilt; find matches and the word segment
+    /// table remember the generation they were computed for.
     laid_gen: u64,
+    /// UAX #29 segment starts for `laid.text`, built on the first word
+    /// operation and dropped when the layout changes: a drag re-segments
+    /// nothing, it binary searches (4 bytes a segment, not per char).
+    words: Option<(u64, Vec<u32>)>,
     cache: GlyphCache,
 }
 
@@ -2999,6 +3064,7 @@ impl NativeView {
             find: None,
             laid: None,
             laid_gen: 0,
+            words: None,
             cache: GlyphCache::new(),
         }
     }
@@ -3185,22 +3251,75 @@ impl NativeView {
         }
     }
 
+    /// Build the segment table if the layout changed; a drag then only
+    /// binary searches it.
+    fn ensure_words(&mut self) {
+        self.layout();
+        let gen = self.laid_gen;
+        if self.words.as_ref().is_some_and(|(g, _)| *g == gen) {
+            return;
+        }
+        let starts = self
+            .laid
+            .as_ref()
+            .map(|l| segment_starts(&l.text))
+            .unwrap_or_default();
+        self.words = Some((gen, starts));
+    }
+
+    /// The word around `offset`, from the cached segment table of the
+    /// current layout.
+    fn word_at_cached(&mut self, offset: usize) -> (usize, usize) {
+        self.ensure_words();
+        let starts = &self.words.as_ref().unwrap().1;
+        let text = &self.laid.as_ref().unwrap().text;
+        word_at_in(starts, text, offset)
+    }
+
     /// Double click: select the word around `offset`.
     pub fn select_word_at(&mut self, offset: usize) {
-        self.layout();
-        let Some(laid) = &self.laid else { return };
-        let (start, end) = word_at(&laid.text, offset);
+        let (start, end) = self.word_at_cached(offset);
         self.selection = Some(Selection { anchor: start, focus: end });
     }
 
     /// Drag after a double click: extend the selection by whole words from
     /// the double-clicked word (`anchor`, its start) to the word under
-    /// `focus`.
+    /// `focus`. The selection keeps its direction, so a following
+    /// Shift+click extends from the end the drag went toward.
     pub fn extend_selection_by_word(&mut self, anchor: usize, focus: usize) {
+        // The cached table, so a drag is a binary search, not a re-segment.
+        self.ensure_words();
+        let starts = &self.words.as_ref().unwrap().1;
+        let text = &self.laid.as_ref().unwrap().text;
+        let range = word_range_near_in(starts, text, anchor, focus);
+        // Keep the drag direction: Shift+click afterwards extends from the
+        // end the drag went toward.
+        self.selection = Some(if focus >= anchor {
+            Selection { anchor: range.start, focus: range.end }
+        } else {
+            Selection { anchor: range.end, focus: range.start }
+        });
+    }
+
+    /// Triple click: select the whole block containing `offset` (a
+    /// paragraph, list item, quote line...), without its trailing line
+    /// breaks - the WebView selects the paragraph.
+    pub fn select_block_at(&mut self, offset: usize) {
         self.layout();
         let Some(laid) = &self.laid else { return };
-        let range = word_range_near(&laid.text, anchor, focus);
-        self.selection = Some(Selection { anchor: range.start, focus: range.end });
+        let end = laid.text.len();
+        let Some(block) = laid
+            .blocks
+            .iter()
+            .find(|b| b.text.contains(&offset))
+            // At the very end no block contains the offset: the last one wins.
+            .or_else(|| laid.blocks.iter().rev().find(|b| b.text.start <= offset))
+        else {
+            return;
+        };
+        let start = block.text.start;
+        let stop = start + laid.text[start..block.text.end.min(end)].trim_end_matches('\n').len();
+        self.selection = Some(Selection { anchor: start, focus: stop });
     }
 
     pub fn selection_range(&self) -> Option<std::ops::Range<usize>> {
@@ -3418,6 +3537,8 @@ impl NativeView {
         self.content_height = laid.height + pad_bottom;
         self.laid = Some(laid);
         self.laid_gen += 1;
+        // The segment table belongs to the old text.
+        self.words = None;
     }
 
     pub fn paint(&mut self, pixmap: &mut Pixmap) {
@@ -3627,6 +3748,7 @@ pub fn run(
     // Last press, for double-click detection; and the word a double click
     // started from, while dragging by words.
     let mut last_click: Option<(std::time::Instant, f64, f64)> = None;
+    let mut click_count = 1u32;
     let mut word_anchor: Option<usize> = None;
     let mut modifiers = tao::keyboard::ModifiersState::empty();
 
@@ -3666,26 +3788,40 @@ pub fn run(
                         match state {
                             ElementState::Pressed => {
                                 let now = std::time::Instant::now();
-                                let double = is_double_click(
+                                let repeat = is_double_click(
                                     last_click,
                                     now,
                                     cursor.0,
                                     cursor.1,
-                                    view.scale,
+                                    double_click_limits(view.scale),
                                 );
+                                // 1, 2 (word), 3 (block), then back to 1.
+                                click_count = if repeat { click_count % 3 + 1 } else { 1 };
                                 last_click = Some((now, cursor.0, cursor.1));
                                 if let Some(pos) = view.position_at_cursor(cursor.0, cursor.1) {
-                                    if double {
-                                        view.select_word_at(pos);
-                                        word_anchor = view.selection.map(|s| s.range().start);
-                                    } else {
-                                        let anchor = if modifiers.shift_key() {
-                                            view.selection.map_or(pos, |sel| sel.anchor)
-                                        } else {
-                                            pos
-                                        };
-                                        view.set_selection(anchor, pos);
-                                        word_anchor = None;
+                                    match click_count {
+                                        3 => {
+                                            view.select_block_at(pos);
+                                            word_anchor = None;
+                                        }
+                                        2 if modifiers.shift_key() => {
+                                            let anchor = view.selection.map_or(pos, |sel| sel.anchor);
+                                            view.extend_selection_by_word(anchor, pos);
+                                            word_anchor = Some(anchor);
+                                        }
+                                        2 => {
+                                            view.select_word_at(pos);
+                                            word_anchor = view.selection.map(|s| s.range().start);
+                                        }
+                                        _ => {
+                                            let anchor = if modifiers.shift_key() {
+                                                view.selection.map_or(pos, |sel| sel.anchor)
+                                            } else {
+                                                pos
+                                            };
+                                            view.set_selection(anchor, pos);
+                                            word_anchor = None;
+                                        }
                                     }
                                 } else {
                                     view.clear_selection();
@@ -5253,18 +5389,26 @@ mod tests {
     #[test]
     fn word_at_follows_uax29_boundaries() {
         let text = "hello, world";
+        // A word keeps the spaces after it, like Chromium's double click.
         assert_eq!(word_at(text, 0), (0, 5));
         assert_eq!(word_at(text, 2), (0, 5));
-        // At the comma and inside it: the punctuation segment.
-        assert_eq!(word_at(text, 5), (5, 6));
-        // In the space: the next word.
-        assert_eq!(word_at(text, 6), (7, 12));
+        assert_eq!(word_at(text, 7), (7, 12));
         assert_eq!(word_at(text, 12), (7, 12));
+        // In the space: the whitespace run itself.
+        assert_eq!(word_at(text, 6), (6, 7));
+        // Punctuation is its own segment, also keeping the following space.
+        assert_eq!(word_at(text, 5), (5, 7));
         // Past the end clamps.
         assert_eq!(word_at(text, 99), (7, 12));
-        // Multibyte text never splits a char.
+        // The pure table agrees with the cached form.
+        use unicode_segmentation::UnicodeSegmentation;
+        let starts: Vec<u32> = text.split_word_bound_indices().map(|(i, _)| i as u32).collect();
+        for offset in 0..=text.len() {
+            assert_eq!(word_at_in(&starts, text, offset), word_at(text, offset), "offset {offset}");
+        }
+        // Multibyte text never splits a char; the word keeps its space.
         let text = "café au lait";
-        assert_eq!(word_at(text, 1), (0, 5));
+        assert_eq!(word_at(text, 1), (0, 6));
         for offset in 0..=text.len() {
             let (s, e) = word_at(text, offset);
             assert!(text.is_char_boundary(s) && text.is_char_boundary(e) && s < e);
@@ -5295,38 +5439,50 @@ mod tests {
         let mut view = NativeView::new("alpha beta gamma\n", String::new(), (250, 247, 241, 255));
         view.resize(1100, 750);
         view.select_word_at(7);
-        assert_eq!(view.selection_text().unwrap(), "beta");
-        // Dragging by words from there keeps whole words.
+        // Including the space after it, as Chromium does.
+        assert_eq!(view.selection_text().unwrap(), "beta ");
+        // Dragging by words from there keeps whole words, and the selection
+        // keeps the drag's direction for a following Shift+click.
         view.extend_selection_by_word(6, 14);
         assert_eq!(view.selection_text().unwrap(), "beta gamma");
+        let sel = view.selection.unwrap();
+        assert_eq!((sel.anchor, sel.focus), (6, 16));
+        view.extend_selection_by_word(6, 2);
+        assert_eq!(view.selection_text().unwrap(), "alpha beta");
+        let sel = view.selection.unwrap();
+        assert_eq!((sel.anchor, sel.focus), (10, 0), "the anchor is the dragged-to end");
+    }
+
+    #[test]
+    fn select_block_at_selects_the_paragraph() {
+        let md = "first paragraph\n\nsecond paragraph\n\n- a list item\n";
+        let mut view = NativeView::new(md, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.select_block_at(3);
+        assert_eq!(view.selection_text().unwrap(), "first paragraph");
+        view.select_block_at(md.find("second").unwrap() + 2);
+        assert_eq!(view.selection_text().unwrap(), "second paragraph");
+        // A list item is its own block.
+        view.select_block_at(md.find("list").unwrap());
+        assert_eq!(view.selection_text().unwrap(), "a list item");
     }
 
     #[test]
     fn double_click_needs_the_same_spot_quickly() {
         let now = std::time::Instant::now();
         let near = Some((now, 100.0, 100.0));
-        assert!(is_double_click(
-            near,
-            now + std::time::Duration::from_millis(300),
-            102.0,
-            101.0,
-            1.0
-        ));
-        assert!(!is_double_click(
-            near,
-            now + std::time::Duration::from_millis(600),
-            100.0,
-            100.0,
-            1.0
-        ));
-        assert!(!is_double_click(
-            near,
-            now + std::time::Duration::from_millis(100),
-            120.0,
-            100.0,
-            1.0
-        ));
-        assert!(!is_double_click(None, now, 100.0, 100.0, 1.0));
+        let limits = (std::time::Duration::from_millis(500), 4.0);
+        assert!(is_double_click(near, now + std::time::Duration::from_millis(300), 102.0, 101.0, limits));
+        assert!(is_double_click(near, now + std::time::Duration::from_millis(300), 104.0, 96.0, limits));
+        assert!(!is_double_click(near, now + std::time::Duration::from_millis(600), 100.0, 100.0, limits));
+        assert!(!is_double_click(near, now + std::time::Duration::from_millis(100), 120.0, 100.0, limits));
+        assert!(!is_double_click(None, now, 100.0, 100.0, limits));
+        // A clock that jumps backwards is a miss, not a panic.
+        assert!(!is_double_click(near, now - std::time::Duration::from_millis(10), 100.0, 100.0, limits));
+        // The platform limits come from the system settings (scaled by DPI).
+        let (interval, slop) = double_click_limits(2.0);
+        assert!(interval >= std::time::Duration::from_millis(200));
+        assert!(slop >= 2.0);
     }
 
     #[test]
