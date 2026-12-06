@@ -785,16 +785,17 @@ const SCROLL_STEP: f32 = 48.0;
 /// paste of 10k nested quotes cannot overflow the stack.
 const MAX_NEST: usize = 24;
 
-/// `text-transform: uppercase`, applied only where every char keeps its byte
-/// length: the display string then has exactly the index's offsets, so cluster
-/// ranges still map 1:1 onto the document text and copying yields the original
-/// casing. Chars whose uppercase expands (ß -> SS) keep their original form.
+/// `text-transform: uppercase`, applied only where every char keeps its UTF-8
+/// byte length: the display string then has exactly the index's offsets, so
+/// cluster ranges still map 1:1 onto the document text and copying yields the
+/// original casing. Chars whose uppercase is multi-char (ß -> SS) or a
+/// different byte length (ı -> I, 2 bytes to 1) keep their original form.
 fn uppercase_exact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         let mut up = c.to_uppercase();
         let first = up.next().unwrap();
-        if up.next().is_none() {
+        if up.next().is_none() && first.len_utf8() == c.len_utf8() {
             out.push(first);
         } else {
             out.push(c);
@@ -4624,6 +4625,25 @@ mod tests {
     }
 
     #[test]
+    fn find_all_is_case_insensitive_and_slices_the_original() {
+        let text = "Hello hello HELLO";
+        let hits = find_all(text, "hello");
+        assert_eq!(hits.len(), 3);
+        for r in &hits {
+            assert_eq!(text[r.clone()].to_lowercase(), "hello");
+        }
+        // Non-overlapping, left to right.
+        assert_eq!(find_all("aaaa", "aa"), vec![0..2, 2..4]);
+        // An empty or absent needle finds nothing.
+        assert!(find_all("abc", "").is_empty());
+        assert!(find_all("abc", "abcd").is_empty());
+        // Every range is non-empty and on char boundaries.
+        let text = "one ONE One one";
+        for r in find_all(text, "one") {
+            assert!(r.start < r.end);
+            assert!(text.is_char_boundary(r.start) && text.is_char_boundary(r.end));
+        }
+    }
 
     #[test]
     fn find_all_matches_whole_chars_only() {
@@ -5696,42 +5716,101 @@ mod tests {
 
     #[test]
     fn uppercase_exact_keeps_offsets() {
-        for text in ["Benchmark", "Grüße", "İstanbul", "e\u{fb03}cient", "日本語", "a b\tc"] {
-            let up = uppercase_exact(text);
-            assert_eq!(up.len(), text.len(), "{text:?} -> {up:?} changed byte length");
-            assert!(up.chars().count() == text.chars().count(), "{text:?} -> {up:?}");
+        // Every code point, not a hand-picked sample: cluster ranges are added
+        // to index offsets, so each char must keep its exact byte length.
+        let all: String = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
+        let up = uppercase_exact(&all);
+        assert_eq!(up.len(), all.len());
+        assert_eq!(up.chars().count(), all.chars().count());
+        for (a, b) in all.chars().zip(up.chars()) {
+            assert_eq!(a.len_utf8(), b.len_utf8(), "{a:?} -> {b:?}");
         }
         assert_eq!(uppercase_exact("Benchmark"), "BENCHMARK");
-        // ß uppercases to SS (2 chars): kept as ß so offsets stay exact.
+        // ß uppercases to SS (2 chars) and 'ı' to a shorter 'I': kept as-is.
         assert_eq!(uppercase_exact("Straße"), "STRAßE");
+        assert_eq!(uppercase_exact("ıx"), "ıX");
     }
 
     #[test]
     fn table_headers_are_styled_but_index_the_original_text() {
-        let document = Document::parse("| Grüße | b |\n|---|---|\n| 1 | 2 |\n");
+        let document = Document::parse("| mmm | b |\n|---|---|\n| 1 | 2 |\n");
         let theme = Theme::light();
         let laid = Engine::new().layout(&document, 788.0, 1.0, None, &theme);
         // Copy keeps the source casing (the CSS transform is visual only).
-        assert!(laid.text.contains("Grüße"), "{:?}", laid.text);
-        assert!(!laid.text.contains("GRÜSSE"), "{:?}", laid.text);
-        // The header is painted with the styled display text: one line, and
-        // its ink is the uppercase width (letter-spaced), not the plain one.
+        assert!(laid.text.contains("mmm"), "{:?}", laid.text);
+        assert!(!laid.text.contains("MMM"), "{:?}", laid.text);
+        // The header cell paints the styled display text...
+        let at = laid.text.find("mmm").unwrap();
         let header = laid
             .items
             .iter()
             .find_map(|i| match i {
-                Placed::Text(t) if t.range.start == laid.text.find("Grüße").unwrap() => Some(t),
+                Placed::Text(t) if t.range.start == at => Some(t),
                 _ => None,
             })
             .expect("header cell is laid out");
-        let plain =
-            Engine::new().text_layout("Grüße", 1.0e6, 16.5 * 0.86 * 0.8, SANS, color(theme.fg), &[], 1.68);
-        assert_eq!(header.layout.lines().count(), 1);
+        let flat = FlatInline {
+            text: "mmm".into(),
+            styles: Vec::new(),
+            pending_space: false,
+        };
+        let (display, styles) = cell_display(&flat, true);
+        assert_eq!(display, "MMM");
+        let expected = Engine::new().text_layout(
+            &display,
+            1.0e6,
+            16.5 * 0.86 * 0.8,
+            SANS,
+            color(theme.quote),
+            &styles,
+            1.68,
+        );
         assert!(
-            header.layout.width() > plain.width(),
-            "header {} not wider than plain {} (uppercase + letter-spacing missing)",
+            (header.layout.width() - expected.width()).abs() < 0.1,
+            "header {} is not the styled display {}",
             header.layout.width(),
-            plain.width()
+            expected.width()
+        );
+        // ...which is measurably wider than the unstyled original: the
+        // weight and letter-spacing are applied too.
+        let plain = Engine::new().text_layout(
+            "mmm",
+            1.0e6,
+            16.5 * 0.86 * 0.8,
+            SANS,
+            color(theme.fg),
+            &[],
+            1.68,
+        );
+        assert!(header.layout.width() > plain.width() + 1.0);
+    }
+
+    #[test]
+    fn an_exactly_fitting_cell_does_not_wrap() {
+        // The column width is max-content + padding, rounded in f32; for a
+        // cell whose max-content exactly fills it, subtracting the padding
+        // back can land a few ulps short (measured: 54.021103 available for
+        // 54.021107 of text). Such a cell must stay on one line.
+        let document = Document::parse("| Idle CPU |\n|---|\n| 0.0 % |\n");
+        let theme = Theme::light();
+        let laid = Engine::new().layout(&document, 788.0, 1.0, None, &theme);
+        let header = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Text(t) if t.range.start == 0 => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        let mc = Engine::new()
+            .text_layout("IDLE CPU", 1.0e6, 16.5 * 0.86 * 0.8, SANS, color(theme.quote), &[
+                StyleRun { range: 0..8, style: InlineStyle::TableHeader, color: None },
+            ], 1.68)
+            .width();
+        assert_eq!(
+            header.layout.lines().count(),
+            1,
+            "header wrapped at its own max-content {mc}"
         );
     }
 

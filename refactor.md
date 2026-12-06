@@ -622,7 +622,7 @@ emergency-breaks and parley uses the legitimate `/` opportunity). Budget, releas
 **8,222,720 B default** and **10,388,992 B** with the `native` feature. The Phase 4 exit criteria
 are met: the corpus renders without WebView2, per-block geometry is within the documented
 tolerance, a 1 MB document scrolls inside the 60 fps frame budget, and frame-time/RAM are recorded
-here. Remaining polish (not exit-blocking): h5/h6 letter-spacing, mid-sentence inline images via
+here. Remaining polish (not exit-blocking): h5/h6 letter-spacing (parley LetterSpacing is now wired for table headers), header uppercase is applied only where UTF-8 offsets are preserved (multi-char expansions such as ß -> SS keep their form), mid-sentence inline images via
 parley inline boxes, and CSS margin collapsing between blocks (the main remaining source of start
 drift).
 
@@ -680,7 +680,7 @@ document index: it shows the last 512 chars taken from the end (O(1) in the quer
 by the line's own offset and paragraph direction so RTL and mixed queries paint with the caret at
 the logical end and the last logical run kept visible, glyphs clipped to the query area. Find
 matches are recomputed when the layout generation changes (document or resize). Tests:
-**174 native** (19 find tests: folding incl. σ/ς,
+**175 native** (20 find tests: folding incl. σ/ς,
 ß and a ligature, a 2000-case randomized comparison against a brute-force definition, the cap, wrap
 navigation, seeding, reveal inside a multi-line paragraph, highlight pixels at a nonzero run offset,
 bar clipping, RTL/LTR/mixed anchoring (bbox, overflow edges, wide opposing runs) and the anchor and
