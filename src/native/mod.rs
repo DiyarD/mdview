@@ -2069,13 +2069,21 @@ fn find_bar_anchor(
         }
     } else {
         let run = last_run.1 - last_run.0;
+        // The run continues away from the caret: LTR runs extend left of
+        // it, RTL runs right of it. With the caret at the run's right edge
+        // the run is LTR, at its left edge RTL.
+        let by_run_dir = if (caret - last_run.1).abs() <= (caret - last_run.0).abs() {
+            area.1 - caret
+        } else {
+            area.0 - caret
+        };
         if rtl {
             // Caret at the left edge; keep the run's start visible if it fits.
             let by_caret = area.0 - caret;
             if run <= room {
                 (area.0 - last_run.0).max(by_caret)
             } else {
-                by_caret
+                by_run_dir
             }
         } else {
             // Caret at the right edge; keep the run's end visible if it fits.
@@ -2083,7 +2091,7 @@ fn find_bar_anchor(
             if run <= room {
                 (area.1 - last_run.1).min(by_caret)
             } else {
-                by_caret
+                by_run_dir
             }
         }
     };
@@ -4964,34 +4972,39 @@ mod tests {
         assert_eq!(find_bar_anchor(0.0, 900.0, 40.0, (0.0, 40.0), area, true), (100.0, 140.0));
         // Base LTR whose last logical run is RTL: mirrored.
         assert_eq!(find_bar_anchor(0.0, 900.0, 640.0, (640.0, 700.0), area, false), (-300.0, 340.0));
-        // A last run wider than the area cannot fully fit: the caret wins.
-        assert_eq!(find_bar_anchor(0.0, 900.0, 500.0, (0.0, 500.0), area, true), (-400.0, 100.0));
+        // A last run wider than the area cannot fully fit: the caret stays
+        // at the edge the run extends away from (left of an LTR run).
+        assert_eq!(find_bar_anchor(0.0, 900.0, 500.0, (0.0, 500.0), area, true), (-100.0, 400.0));
+        // Mirrored: an RTL run wider than the area, caret at its left edge.
+        assert_eq!(find_bar_anchor(0.0, 900.0, 400.0, (400.0, 900.0), area, false), (-300.0, 100.0));
     }
 
     #[test]
     fn the_caret_sits_at_the_logical_end() {
         let mut engine = Engine::new();
         // Independent oracle at cluster granularity: the trailing edge of
-        // the cluster holding the last logical char, in its run's direction.
-        fn expected(layout: &Layout<Brush>) -> f32 {
+        // the cluster holding the last logical char, in its run's direction,
+        // plus the painted span of that run.
+        fn expected(layout: &Layout<Brush>) -> (f32, (f32, f32)) {
             let line = layout.lines().next().unwrap();
             let mut pen = line.metrics().offset + line.metrics().inline_min_coord;
-            let mut best = (0usize, 0.0f32, 0.0f32, false);
+            let mut best = (0usize, f32::MAX, f32::MIN, false);
             for run in line.runs() {
+                let mut lo = f32::MAX;
+                let mut hi = f32::MIN;
                 for cluster in run.visual_clusters() {
                     let (x0, x1) = (pen, pen + cluster.advance());
                     pen += cluster.advance();
-                    let r = cluster.text_range();
-                    if r.end >= best.0 {
-                        best = (r.end, x0, x1, run.is_rtl());
-                    }
+                    lo = lo.min(x0);
+                    hi = hi.max(x1);
+                }
+                let r = run.text_range();
+                if r.end >= best.0 {
+                    best = (r.end, lo, hi, run.is_rtl());
                 }
             }
-            if best.3 {
-                best.1
-            } else {
-                best.2
-            }
+            let (_, lo, hi, rtl) = best;
+            (if rtl { lo } else { hi }, (lo, hi))
         }
         for text in [
             "abc", "مرحبا", "مرحبا abc", "abc مرحبا", "123 مرحبا", "مرحبا 123", "אבג abc",
@@ -5000,9 +5013,12 @@ mod tests {
             let layout = engine.text_layout(text, 1.0e6, 14.0, SANS, color([0, 0, 0]), &[], 1.4);
             let line = layout.lines().next().unwrap();
             let (caret, span) = line_caret(&line);
-            let want = expected(&layout);
+            let (want, want_span) = expected(&layout);
             assert!((caret - want).abs() < 0.1, "{text:?}: caret {caret} != {want}");
-            assert!(span.1 >= span.0);
+            assert!(
+                (span.0 - want_span.0).abs() < 0.1 && (span.1 - want_span.1).abs() < 0.1,
+                "{text:?}: span {span:?} != {want_span:?}"
+            );
         }
     }
 
@@ -5047,6 +5063,46 @@ mod tests {
         assert_eq!(stats.items_visited, 1, "off-screen index boxes were visited");
         let px = pixmap.pixel(15, 12).unwrap();
         assert_ne!([px.red(), px.green(), px.blue()], theme.bg, "visible box not highlighted");
+    }
+
+    #[test]
+    fn index_only_search_cost_does_not_grow_with_the_match_count() {
+        // The same paint work with the matching ranges at the start vs the
+        // end of a 10k list: a binary search costs the same either way, a
+        // linear scan does not. Comparing the two paints self-calibrates
+        // against machine speed.
+        let theme = Theme::light();
+        let matches: Vec<_> = (0..10_000).map(|k| k * 100..k * 100 + 5).collect();
+        let paint_at = |first: usize| {
+            let mut laid = LaidOut::default();
+            for i in 0..1000 {
+                laid.items.push(Placed::IndexOnly(PlacedIndex {
+                    range: first + i * 10..first + i * 10 + 5,
+                    x: 10.0,
+                    y: (i % 100) as f32 * 10.0,
+                    w: 20.0,
+                    h: 8.0,
+                }));
+            }
+            let mut pixmap = Pixmap::new(100, 1000).unwrap();
+            let t = std::time::Instant::now();
+            paint_highlights(
+                &mut pixmap,
+                &laid,
+                &theme,
+                0.0,
+                &mut GlyphCache::new(),
+                None,
+                &matches,
+                None,
+            );
+            t.elapsed()
+        };
+        let (early, late) = (paint_at(0), paint_at(900_000));
+        assert!(
+            late < early * 5 + std::time::Duration::from_millis(2),
+            "match position changed the cost {early:?} -> {late:?}: not a binary search"
+        );
     }
 
     #[test]
@@ -5146,6 +5202,28 @@ mod tests {
         // (the query area ends at ~1006 with a counter shown).
         let near = ink_columns(&overflow, 978, 1006);
         assert!(near >= 10, "last run hidden at the right edge ({near} columns)");
+        // A last logical run WIDER than the query area, opposing the base
+        // direction: it must still show, at the edge it extends away from.
+        let mut typed = long_ltr;
+        let mut retype = |view: &mut NativeView, typed: &mut String, next: String| {
+            for _ in 0..typed.chars().count() {
+                view.find_backspace();
+            }
+            for ch in next.chars() {
+                view.find_type(ch);
+            }
+            *typed = next;
+        };
+        retype(&mut view, &mut typed, "مرحبا".to_string() + &" ".repeat(20) + &"a".repeat(60));
+        let mut overflow = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut overflow);
+        let near = ink_columns(&overflow, 975, 1000);
+        assert!(near >= 10, "wide LTR run hidden at the right edge ({near} columns)");
+        retype(&mut view, &mut typed, "abc".to_string() + &" ".repeat(20) + &"م".repeat(60));
+        let mut overflow = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut overflow);
+        let near = ink_columns(&overflow, 750, 780);
+        assert!(near >= 10, "wide RTL run hidden at the left edge ({near} columns)");
     }
 
     #[test]

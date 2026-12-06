@@ -679,12 +679,13 @@ document index: it shows the last 512 chars taken from the end (O(1) in the quer
 by the line's own offset and paragraph direction so RTL and mixed queries paint with the caret at
 the logical end and the last logical run kept visible, glyphs clipped to the query area. Find
 matches are recomputed when the layout generation changes (document or resize). Tests:
-**171 native** (23 find tests: folding incl. σ/ς,
+**172 native** (19 find tests: folding incl. σ/ς,
 ß and a ligature, a 2000-case randomized comparison against a brute-force definition, the cap, wrap
 navigation, seeding, reveal inside a multi-line paragraph, highlight pixels at a nonzero run offset,
-bar clipping, RTL/LTR/mixed anchoring (bbox, overflow edges) and the anchor and caret math against
-independent oracles, index-box culling, image-alt highlight and reveal, document change, key
-handling), **110 default**; UI **156/156**.
+bar clipping, RTL/LTR/mixed anchoring (bbox, overflow edges, wide opposing runs) and the anchor and
+caret/run-span math against independent oracles, index-box culling and position-independent search
+cost, image-alt highlight and reveal, document change, key handling), **110 default**; UI
+**156/156**.
 
 Unicode corpus (`tools/unicode-parity.md`): Arabic, Hebrew, Sorani Kurdish, Persian, mixed bidi,
 Japanese, Chinese, Korean, Thai, Devanagari, Tamil, Khmer, combining marks, ZWJ emoji/flags/skin
