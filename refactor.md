@@ -626,21 +626,35 @@ main remaining source of start drift).
 
 **Status (2026-12-06) — selection and copy in the native renderer (slice 1).** `LaidOut` now carries
 one text index for selection, copy, find and annotations: every placed text run appends its source
-text (newline-separated) and records its byte range, code-block lines and table cells included. A
-selection is an anchor/focus byte pair over that index; `NativeView::position_at` hit-tests
-page-space points through parley clusters (nearest run by vertical then horizontal distance,
+text and records its byte range, code-block lines and table cells included. A selection is an
+anchor/focus byte pair over that index; `NativeView::position_at` hit-tests page-space points through
+parley clusters (nearest run by vertical then horizontal distance using the painted line extent,
 grapheme snapping, RTL-aware sides), and `selection_text` returns the exact index slice,
 char-boundary clamped. Selection highlights paint behind the glyphs per line, merging contiguous
 clusters, in the stylesheet's `::selection` colours for both themes. Mouse drag selects,
 Shift-click extends, Ctrl/Cmd+A selects all, Ctrl/Cmd+C copies to the system clipboard (Win32
 `CF_UNICODETEXT` with correct ownership on failure; `pbcopy`/`wl-copy`/`xclip`/`xsel` elsewhere),
-and Escape clears the selection before exiting. Tests: **126 native** (7 new: index ownership and
-reading order, hit-test round trip through parley's cluster math, nearest-run snapping, exact
-index slice with reversed drags, select-all, highlight painted behind ink, clipboard round trip),
-**101 default**. Still open for the Phase 5 exit: the find bar with highlight-all, annotations and
-re-anchoring, double-click word selection, drag auto-scroll, and copy parity for list markers,
-table-cell separators and block gaps (measured against Chromium, not guessed), then the parity
-test suite.
+and Escape clears the selection before exiting. Tests: **129 native** (10 new: index ownership and
+reading order against an independent separator oracle, hit-test round trip through parley's
+cluster math, nearest-run snapping, RTL caret walk, 2x-DPI physical hit testing, empty-cell hit,
+exact index slice with reversed drags, select-all, highlight painted behind ink, clipboard round
+trip), **101 default**; UI **156/156**; geometry **PASS**.
+
+Copy parity is exact against Chromium, not approximated: `tools/compare-copy-parity.js` copies the
+whole rendered document in headless Chrome with a real Ctrl+C and compares the clipboard text to
+the native index. On `docs/demo/field-notes.md` both are **6735 chars / 114 lines, identical**.
+Getting there pinned the actual serialization rules rather than guessing: a block boundary copies
+as one newline and a paragraph boundary as a blank line; list markers and the checkbox glyph are
+never copied (a checkbox contributes the following space); table cells join with tabs and empty
+cells contribute nothing; footnote references and definitions carry the same numbers; a hard break
+is a newline while a soft break is a space; HTML whitespace collapses (`white-space: normal`);
+images copy their alt text (indexed as a paint-free `IndexOnly` entry that highlights the image
+when selected); and the trailing separator is trimmed. Math and Mermaid are stripped from the
+input by the parity tool because they are Phase 7 placeholders in the native renderer - the
+exclusion happens on the shared input, so any real difference still fails.
+
+Still open for the Phase 5 exit: the find bar with highlight-all, annotations and re-anchoring,
+double-click word selection, drag auto-scroll, and keyboard caret movement.
 
 ### Phase 6 — Native printing (weeks)
 - Pagination + `krilla` PDF. Keep the existing print CSS rules as the *spec*, not as input.

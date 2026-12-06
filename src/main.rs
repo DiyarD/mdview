@@ -2633,10 +2633,15 @@ mod tests {
             return;
         };
         let md = std::fs::read_to_string(&md_path).expect("fixture markdown must be readable");
-        let base = std::path::Path::new(&md_path)
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        // Media resolve against the original document's folder even when the
+        // fixture text was written elsewhere (tools/compare-copy-parity.js
+        // strips Phase 7 math/diagrams into a temp copy).
+        let base = std::env::var("MDVIEW_FIXTURE_BASE").ok().unwrap_or_else(|| {
+            std::path::Path::new(&md_path)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
         let html = render_markdown_to_html(&md, Some(&base));
         std::fs::write(&out, &html).expect("fixture output must be writable");
         eprintln!("fixture: {} -> {} ({} bytes)", md_path, out, html.len());

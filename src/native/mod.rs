@@ -108,6 +108,9 @@ pub struct PlacedText {
     pub layout: Layout<Brush>,
     /// Byte range of this run's source text in `LaidOut.text`.
     pub range: std::ops::Range<usize>,
+    /// Painted inline extent (left, right) relative to `x`, computed once at
+    /// layout time: hit testing must not re-walk every line per event.
+    pub extent: (f32, f32),
 }
 
 pub struct PlacedRect {
@@ -133,6 +136,18 @@ pub enum Placed {
     Rect(PlacedRect),
     Line(PlacedLine),
     Image(PlacedImage),
+    /// Text that is part of the copy index but paints no glyphs of its own:
+    /// an image's alt text, exactly like `<img alt>` in a browser. It is
+    /// hit-testable and its box is highlighted when selected.
+    IndexOnly(PlacedIndex),
+}
+
+pub struct PlacedIndex {
+    pub range: std::ops::Range<usize>,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 pub struct PlacedImage {
@@ -205,6 +220,8 @@ fn item_extent(item: &Placed) -> (f32, f32) {
             l.y1.max(l.y2) + l.width / 2.0,
         ),
         Placed::Image(i) => (i.y, i.y + i.h),
+        // Index-only items paint nothing; they must not stretch a block box.
+        Placed::IndexOnly(_) => (f32::MAX, f32::MIN),
     }
 }
 
@@ -287,6 +304,7 @@ impl Engine {
             scale,
             base,
             quote: 0,
+            footnotes: footnote_numbers(document),
         };
         for (index, block) in document.blocks.iter().enumerate() {
             let start = cursor.y;
@@ -304,6 +322,11 @@ impl Engine {
             cursor.out.blocks.push(BlockBox { index, y0, y1 });
         }
         cursor.out.height = cursor.y;
+        // Separators trail the last block too; a selection to the document
+        // end must not carry them (measured: Chromium copies no trailing
+        // newline). No run range covers them, so trimming is safe.
+        let trimmed = cursor.out.text.trim_end_matches('\n').len();
+        cursor.out.text.truncate(trimmed);
         cursor.out
     }
 
@@ -414,18 +437,53 @@ impl StyleRun {
 pub struct FlatInline {
     pub text: String,
     pub styles: Vec<StyleRun>,
+    /// A space was just emitted; further collapsible spaces are dropped.
+    pending_space: bool,
 }
 
 impl FlatInline {
+    /// Append text with CSS `white-space: normal` collapsing (the app never
+    /// sets `pre` on inline content): runs of spaces/tabs become one space,
+    /// and spaces adjacent to a newline disappear. Chromium's plain-text
+    /// copy applies the same rule, so this is also the copy parity rule.
     fn push(&mut self, text: &str, style: Option<InlineStyle>) {
         let start = self.text.len();
-        self.text.push_str(text);
+        for ch in text.chars() {
+            match ch {
+                '\n' => {
+                    if self.pending_space {
+                        self.text.pop();
+                        self.pending_space = false;
+                    }
+                    self.text.push('\n');
+                }
+                ' ' | '\t' => {
+                    let after_newline = self.text.ends_with('\n');
+                    if !self.pending_space && !after_newline {
+                        self.text.push(' ');
+                        self.pending_space = true;
+                    }
+                }
+                c => {
+                    self.text.push(c);
+                    self.pending_space = false;
+                }
+            }
+        }
         if let Some(style) = style {
-            self.styles.push(StyleRun::new(start..self.text.len(), style));
+            if start < self.text.len() {
+                self.styles.push(StyleRun::new(start..self.text.len(), style));
+            }
         }
     }
 
-    fn push_all(&mut self, inlines: &[Inline], inherited: Option<InlineStyle>, accent: [u8; 4]) {
+    fn push_all(
+        &mut self,
+        inlines: &[Inline],
+        inherited: Option<InlineStyle>,
+        accent: [u8; 4],
+        footnotes: &std::collections::HashMap<String, usize>,
+    ) {
         // Iterative for the same reason as the model: inline nesting has no
         // depth limit and this runs on untrusted documents.
         enum Job<'a> {
@@ -453,16 +511,30 @@ impl FlatInline {
                         stack.push(Job::Owned(format!("$${t}$$"), None))
                     }
                     Inline::InlineHtml(html) | Inline::Html(html) => {
-                        stack.push(Job::Owned(crate::sanitize::raw_text(html), None))
+                        // An allowed <br> is a line break in copied text and
+                        // on screen; every other tag contributes its text.
+                        let trimmed = html.trim();
+                        let lower = trimmed.to_ascii_lowercase();
+                        if lower.starts_with("<br") && lower.ends_with('>') {
+                            stack.push(Job::Text("\n", None));
+                        } else {
+                            stack.push(Job::Owned(crate::sanitize::raw_text(html), None));
+                        }
                     }
-                    Inline::SoftBreak | Inline::HardBreak => stack.push(Job::Text(" ", None)),
+                    // A soft break is the source newline inside a paragraph:
+                    // it renders as a space. A hard break (<br>) is a real
+                    // line break in both rendering and copied text.
+                    Inline::SoftBreak => stack.push(Job::Text(" ", None)),
+                    Inline::HardBreak => stack.push(Job::Text("\n", None)),
                     Inline::Rule => {}
                     Inline::FootnoteReference(name) => {
-                        stack.push(Job::Owned(format!("[{name}]"), None))
+                        let number = footnotes.get(name).copied().unwrap_or(1);
+                        stack.push(Job::Owned(number.to_string(), None))
                     }
-                    Inline::TaskListMarker(done) => {
-                        stack.push(Job::Text(if *done { "[x] " } else { "[ ] " }, None))
-                    }
+                    // The checkbox is a painted input element in the HTML
+                    // renderer; its text contribution is the space that
+                    // follows it (measured from Chromium's copy).
+                    Inline::TaskListMarker(_) => stack.push(Job::Text(" ", None)),
                     Inline::Emphasis(c) => {
                         stack.push(Job::Inlines(c, Some(InlineStyle::Emphasis)))
                     }
@@ -481,8 +553,8 @@ impl FlatInline {
                         stack.push(Job::Inlines(&link.content, inherited));
                     }
                     Inline::Image(image) => {
+                        // Chromium copies an image as its alt text.
                         stack.push(Job::Inlines(&image.alt, None));
-                        stack.push(Job::Text("\u{fffc}", None));
                     }
                 },
                 Job::Text(t, style) => self.push(t, style),
@@ -498,11 +570,72 @@ impl FlatInline {
 }
 
 impl FlatInline {
-    pub fn from_inlines(inlines: &[Inline], accent: [u8; 4]) -> Self {
+    pub fn from_inlines(
+        inlines: &[Inline],
+        accent: [u8; 4],
+        footnotes: &std::collections::HashMap<String, usize>,
+    ) -> Self {
         let mut flat = Self::default();
-        flat.push_all(inlines, None, accent);
+        flat.push_all(inlines, None, accent, footnotes);
         flat
     }
+}
+
+/// Footnote name -> number, numbered on first use in document order, exactly
+/// like the HTML renderer (`sup` labels and references share the numbers).
+fn footnote_numbers(document: &Document) -> std::collections::HashMap<String, usize> {
+    // Iterative for the same reason as the document model: nesting has no
+    // depth limit and this runs on untrusted documents.
+    enum Job<'a> {
+        Block(&'a Block),
+        Inline(&'a Inline),
+    }
+    let mut map = std::collections::HashMap::new();
+    let mut stack: Vec<Job> = document.blocks.iter().rev().map(Job::Block).collect();
+    let number = |map: &mut std::collections::HashMap<String, usize>, name: &str| {
+        let next = map.len() + 1;
+        map.entry(name.to_string()).or_insert(next);
+    };
+    while let Some(job) = stack.pop() {
+        match job {
+            Job::Block(block) => match block {
+                Block::FootnoteDefinition { name, children } => {
+                    number(&mut map, name);
+                    stack.extend(children.iter().rev().map(Job::Block));
+                }
+                Block::Heading(h) => stack.extend(h.inlines.iter().rev().map(Job::Inline)),
+                Block::Paragraph(c) | Block::Inline(c) => {
+                    stack.extend(c.iter().rev().map(Job::Inline))
+                }
+                Block::BlockQuote { children, .. } => {
+                    stack.extend(children.iter().rev().map(Job::Block))
+                }
+                Block::List { items, .. } => stack.extend(items.iter().rev().map(Job::Block)),
+                Block::ListItem(children) => stack.extend(children.iter().rev().map(Job::Block)),
+                Block::Table(table) => {
+                    // Rows in reverse, so the first cell pops first.
+                    let cells: Vec<&Vec<Inline>> =
+                        table.head.iter().chain(table.rows.iter().flatten()).collect();
+                    for cell in cells.into_iter().rev() {
+                        stack.extend(cell.iter().rev().map(Job::Inline));
+                    }
+                }
+                _ => {}
+            },
+            Job::Inline(inline) => match inline {
+                Inline::FootnoteReference(name) => number(&mut map, name),
+                Inline::Emphasis(c)
+                | Inline::Strong(c)
+                | Inline::Strikethrough(c)
+                | Inline::Subscript(c)
+                | Inline::Superscript(c) => stack.extend(c.iter().rev().map(Job::Inline)),
+                Inline::Link(link) => stack.extend(link.content.iter().rev().map(Job::Inline)),
+                Inline::Image(image) => stack.extend(image.alt.iter().rev().map(Job::Inline)),
+                _ => {}
+            },
+        }
+    }
+    map
 }
 
 /* ================================ layout ================================= */
@@ -521,6 +654,18 @@ struct Cursor<'a> {
     base: Option<&'a str>,
     /// Blockquote nesting, for the inherited quote typography.
     quote: usize,
+    /// Footnote name -> number, numbered on first use exactly like the HTML
+    /// renderer so the copied text carries the same numbers.
+    footnotes: std::collections::HashMap<String, usize>,
+}
+
+/// What a paragraph segment is: a text run, an image (own row) or a painted
+/// checkbox.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Text,
+    Image,
+    Checkbox,
 }
 
 const BODY: f32 = 16.5;
@@ -546,6 +691,40 @@ impl<'a> Cursor<'a> {
         styles: &[StyleRun],
         line_height: f32,
     ) -> f32 {
+        self.text_block(text, x, width, size, family, brush, styles, line_height, false)
+    }
+
+    /// A paragraph-level run: its separator is a blank line, as Chromium
+    /// copies block boundaries. `last` is true for a run followed by another
+    /// block (headings, paragraphs).
+    #[allow(clippy::too_many_arguments)]
+    fn text_para(
+        &mut self,
+        text: &str,
+        x: f32,
+        width: f32,
+        size: f32,
+        family: &str,
+        brush: Brush,
+        styles: &[StyleRun],
+        line_height: f32,
+    ) -> f32 {
+        self.text_block(text, x, width, size, family, brush, styles, line_height, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_block(
+        &mut self,
+        text: &str,
+        x: f32,
+        width: f32,
+        size: f32,
+        family: &str,
+        brush: Brush,
+        styles: &[StyleRun],
+        line_height: f32,
+        para: bool,
+    ) -> f32 {
         if text.trim().is_empty() {
             return 0.0;
         }
@@ -553,21 +732,47 @@ impl<'a> Cursor<'a> {
             self.engine
                 .text_layout(text, width, size, family, brush, styles, line_height);
         let height = layout.height();
-        self.text_item(x, self.y, layout, text);
+        if para {
+            self.text_item_para(x, self.y, layout, text);
+        } else {
+            self.text_item(x, self.y, layout, text);
+        }
         height
     }
 
-    /// Push a text run and register its source text in the layout index.
-    fn text_item(&mut self, x: f32, y: f32, layout: Layout<Brush>, source: &str) {
+    /// Push a text run and register its source text in the layout index,
+    /// followed by `suffix` (the copy separator).
+    fn text_item_with(&mut self, x: f32, y: f32, layout: Layout<Brush>, source: &str, suffix: &str) {
         let start = self.out.text.len();
         self.out.text.push_str(source);
-        self.out.text.push('\n');
+        self.out.text.push_str(suffix);
+        let extent = layout_inline_extent(&layout);
         self.push(Placed::Text(PlacedText {
             x,
             y,
             layout,
             range: start..start + source.len(),
+            extent,
         }));
+    }
+
+    /// A plain block run: the next block starts on a new line.
+    fn text_item(&mut self, x: f32, y: f32, layout: Layout<Brush>, source: &str) {
+        self.text_item_with(x, y, layout, source, "\n");
+    }
+
+    /// A paragraph run: Chromium copies a paragraph break as a blank line.
+    fn text_item_para(&mut self, x: f32, y: f32, layout: Layout<Brush>, source: &str) {
+        self.text_item_with(x, y, layout, source, "\n\n");
+    }
+
+    /// Paint a text run that is not part of the copy index (list markers):
+    /// hit-testable, but never selected or copied -- exactly like a browser
+    /// bullet.
+    fn text_marker(&mut self, x: f32, y: f32, layout: Layout<Brush>) {
+        let at = self.out.text.len();
+        let extent = layout_inline_extent(&layout);
+        self.push(Placed::Text(PlacedText { x, y, layout, range: at..at, extent }));
     }
 
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4], radius: f32) {
@@ -599,7 +804,9 @@ impl<'a> Cursor<'a> {
                 self.heading(heading, left, width, depth);
                 self.y += 0.7 * size * s;
             }
-            Block::Paragraph(inlines) | Block::Inline(inlines) => self.paragraph(inlines),
+            // A <p> is a paragraph (blank line); tight-list content is not.
+            Block::Paragraph(inlines) => self.paragraph(inlines, true),
+            Block::Inline(inlines) => self.paragraph(inlines, false),
             Block::CodeBlock(code) => {
                 let pad = 18.0 * s;
                 let pad_x = 20.0 * s;
@@ -659,9 +866,8 @@ impl<'a> Cursor<'a> {
                         // 3-digit ordered list never wraps its own number.
                         let marker_w = marker.chars().count() as f32 * 9.0 * s;
                         let marker_y = self.y;
-                        self.text(
+                        let marker_layout = self.engine.text_layout(
                             &marker,
-                            left,
                             marker_w,
                             BODY,
                             SERIF,
@@ -669,6 +875,8 @@ impl<'a> Cursor<'a> {
                             &[],
                             LINE,
                         );
+                        // A browser bullet is not selectable and never copied.
+                        self.text_marker(left, marker_y, marker_layout);
                         self.indent += marker_w;
                         for child in children {
                             self.block(child, depth + 1);
@@ -691,8 +899,9 @@ impl<'a> Cursor<'a> {
                 self.y += 12.0 * s;
             }
             Block::FootnoteDefinition { name, children } => {
+                let number = self.footnotes.get(name).copied().unwrap_or(1);
                 let h = self.text(
-                    &format!("[{name}]"),
+                    &number.to_string(),
                     left,
                     width,
                     13.0,
@@ -736,28 +945,86 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    /// A paragraph or tight-list content: text runs with any image placed in
-    /// the flow (an image gets its own row; inline images inside a sentence
-    /// are rare and would need parley inline boxes).
-    fn paragraph(&mut self, inlines: &[Inline]) {
+    /// A paragraph or tight-list content: text runs with any image or task
+    /// checkbox placed in the flow. The copy separator is attached to the
+    /// paragraph's LAST run only, so a paragraph split around an image still
+    /// copies as one line plus one break.
+    fn paragraph(&mut self, inlines: &[Inline], para: bool) {
         let s = self.scale;
-        let mut start = 0;
+        // Segment starts: an image owns its row, a checkbox is a painted
+        // decoration and the following run starts at the marker itself (its
+        // text contribution is the space).
+        let mut segments: Vec<(usize, Kind)> = vec![(0, Kind::Text)];
         for (i, inline) in inlines.iter().enumerate() {
-            if let Inline::Image(image) = inline {
-                if start < i {
-                    self.text_run(&inlines[start..i]);
+            match inline {
+                Inline::Image(_) => {
+                    segments.push((i, Kind::Image));
+                    segments.push((i + 1, Kind::Text));
                 }
-                self.image(image, s);
-                start = i + 1;
+                Inline::TaskListMarker(_) => {
+                    segments.push((i, Kind::Checkbox));
+                }
+                _ => {}
             }
         }
-        if start < inlines.len() {
-            self.text_run(&inlines[start..]);
+        segments.retain(|(i, _)| *i < inlines.len());
+        for (k, (start, kind)) in segments.iter().enumerate() {
+            let end = segments.get(k + 1).map_or(inlines.len(), |(i, _)| *i);
+            let last = k + 1 == segments.len();
+            match kind {
+                Kind::Image => {
+                    let Inline::Image(image) = &inlines[*start] else { continue };
+                    let suffix = if last { if para { "\n\n" } else { "\n" } } else { "" };
+                    self.image(image, s, suffix);
+                }
+                Kind::Checkbox => {
+                    let done = matches!(inlines[*start], Inline::TaskListMarker(true));
+                    // The checkbox is a painted decoration; the text after it
+                    // starts at the shifted indent, which must not leak into
+                    // later blocks.
+                    let saved = self.indent;
+                    self.checkbox(done);
+                    // The marker stays in the run: its text contribution is
+                    // the space after the checkbox.
+                    self.text_run(&inlines[*start..end], para && last);
+                    self.indent = saved;
+                }
+                Kind::Text => {
+                    if start < &end {
+                        self.text_run(&inlines[*start..end], para && last);
+                    }
+                }
+            }
         }
     }
 
-    fn text_run(&mut self, inlines: &[Inline]) {
-        let flat = FlatInline::from_inlines(inlines, accent(*self.theme));
+    /// A checkbox input: a rounded box, filled with the accent and ticked
+    /// when done. Advances the indent past the box, like the input's width.
+    fn checkbox(&mut self, done: bool) {
+        let s = self.scale;
+        let theme = *self.theme;
+        let size = 13.0 * s;
+        let y = self.y + (BODY * LINE * s - size) / 2.0;
+        let border = [theme.quote_bar[0], theme.quote_bar[1], theme.quote_bar[2], 255];
+        self.rect(self.indent, y, size, size, border, 3.0 * s);
+        if done {
+            let fill = [theme.accent[0], theme.accent[1], theme.accent[2], 255];
+            self.rect(self.indent + s, y + s, size - 2.0 * s, size - 2.0 * s, fill, 2.0 * s);
+            // The tick: two strokes inside the box.
+            let (x0, x1, x2) = (
+                self.indent + 3.0 * s,
+                self.indent + 5.5 * s,
+                self.indent + 10.0 * s,
+            );
+            let (y1, y2) = (y + size / 2.0, y + size - 4.0 * s);
+            self.line(x0, y1, x1, y2, 1.6 * s, [255, 255, 255, 255]);
+            self.line(x1, y2, x2, y + 4.0 * s, 1.6 * s, [255, 255, 255, 255]);
+        }
+        self.indent += size + 6.0 * s;
+    }
+
+    fn text_run(&mut self, inlines: &[Inline], para: bool) {
+        let flat = FlatInline::from_inlines(inlines, accent(*self.theme), &self.footnotes);
         let mut styles = flat.styles;
         let (size, line) = if self.quote > 0 {
             // `.markdown-body blockquote{ font-style:italic; font-size:1.05em;
@@ -767,29 +1034,43 @@ impl<'a> Cursor<'a> {
         } else {
             (BODY, LINE)
         };
-        let h = self.text(
-            &flat.text,
-            self.indent,
-            self.width - self.indent,
-            size,
-            SERIF,
-            color(self.theme.fg),
-            &styles,
-            line,
-        );
+        let h = if para {
+            self.text_para(
+                &flat.text,
+                self.indent,
+                self.width - self.indent,
+                size,
+                SERIF,
+                color(self.theme.fg),
+                &styles,
+                line,
+            )
+        } else {
+            self.text(
+                &flat.text,
+                self.indent,
+                self.width - self.indent,
+                size,
+                SERIF,
+                color(self.theme.fg),
+                &styles,
+                line,
+            )
+        };
         // `p { margin: 0 0 1.05em }`
         self.y += h + 1.05 * BODY * self.scale;
     }
 
     /// Place one image, scaled to the column. Undecodable or remote images
-    /// fall back to their alt text rather than vanishing.
-    fn image(&mut self, image: &ImageInline, s: f32) {
+    /// fall back to their alt text rather than vanishing; a placed image
+    /// still indexes its alt text (as Chromium copies `<img alt>`), with
+    /// `alt_suffix` as the copy separator.
+    fn image(&mut self, image: &ImageInline, s: f32, alt_suffix: &str) {
+        let alt = FlatInline::from_inlines(&image.alt, accent(*self.theme), &self.footnotes);
         let Some(pixmap) = load_image(&image.dest, self.base) else {
-            let alt = FlatInline::from_inlines(&image.alt, accent(*self.theme));
             if !alt.text.trim().is_empty() {
-                let h = self.text(
+                let layout = self.engine.text_layout(
                     &alt.text,
-                    self.indent,
                     self.width - self.indent,
                     13.0,
                     SANS,
@@ -797,6 +1078,8 @@ impl<'a> Cursor<'a> {
                     &alt.styles,
                     1.4,
                 );
+                let h = layout.height();
+                self.text_item_with(self.indent, self.y, layout, &alt.text, alt_suffix);
                 self.y += h + 6.0 * s;
             }
             return;
@@ -816,12 +1099,24 @@ impl<'a> Cursor<'a> {
             h,
             pixmap,
         }));
+        if !alt.text.is_empty() {
+            let start = self.out.text.len();
+            self.out.text.push_str(&alt.text);
+            self.out.text.push_str(alt_suffix);
+            self.push(Placed::IndexOnly(PlacedIndex {
+                range: start..start + alt.text.len(),
+                x: self.indent,
+                y: self.y,
+                w,
+                h,
+            }));
+        }
         self.y += h + 1.05 * BODY * s;
     }
 
     fn heading(&mut self, heading: &Heading, left: f32, width: f32, _depth: usize) {
         let size = heading_size(heading.level);
-        let flat = FlatInline::from_inlines(&heading.inlines, accent(*self.theme));
+        let flat = FlatInline::from_inlines(&heading.inlines, accent(*self.theme), &self.footnotes);
         let brush = if matches!(heading.level, pulldown_cmark::HeadingLevel::H6) {
             color(self.theme.quote)
         } else {
@@ -889,7 +1184,7 @@ impl<'a> Cursor<'a> {
         let mut natural = vec![0.0f32; columns];
         for row in std::iter::once(&table.head).chain(table.rows.iter()) {
             for (i, cell) in row.iter().enumerate() {
-                let flat = FlatInline::from_inlines(cell, accent(theme));
+                let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
                 let layout = self.engine.text_layout(
                     &flat.text,
                     1.0e6,
@@ -950,7 +1245,7 @@ impl<'a> Cursor<'a> {
         let mut h: f32 = 26.0 * s;
         for (i, cell) in cells.iter().enumerate() {
             let col_w = widths.get(i).copied().unwrap_or(widths[0]);
-            let flat = FlatInline::from_inlines(cell, accent(theme));
+            let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
             let layout = self.engine.text_layout(
                 &flat.text,
                 col_w - pad * 2.0,
@@ -979,9 +1274,22 @@ impl<'a> Cursor<'a> {
         let top = self.y;
         let mut row_h: f32 = 26.0 * s;
         let mut x = left;
+        // Chromium copies a row's non-empty cells joined by tabs, and the row
+        // itself ends with one newline.
+        let non_empty: Vec<usize> = cells
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| {
+                !FlatInline::from_inlines(cell, accent(theme), &self.footnotes)
+                    .text
+                    .is_empty()
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let last = non_empty.last().copied();
         for (i, cell) in cells.iter().enumerate() {
             let col_w = widths.get(i).copied().unwrap_or(widths[0]);
-            let flat = FlatInline::from_inlines(cell, accent(theme));
+            let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
             let layout = self.engine.text_layout(
                 &flat.text,
                 col_w - pad * 2.0,
@@ -995,7 +1303,17 @@ impl<'a> Cursor<'a> {
             let h = layout.height();
             row_h = row_h.max(h + 18.0 * s);
             let y = top + 9.0 * s;
-            self.text_item(x + pad, y, layout, &flat.text);
+            if non_empty.contains(&i) {
+                if non_empty.first().copied() != Some(i) {
+                    // The tab between cells is a separator, not owned text.
+                    self.out.text.push('\t');
+                }
+                let suffix = if Some(i) == last { "\n" } else { "" };
+                self.text_item_with(x + pad, y, layout, &flat.text, suffix);
+            } else {
+                // An empty cell is still hit-testable, but copies nothing.
+                self.text_item_with(x + pad, y, layout, "", "");
+            }
             x += col_w;
         }
         self.line(
@@ -1334,6 +1652,22 @@ pub fn paint_with_selection(
                     None,
                 );
             }
+            // Index-only entries paint nothing on their own; a selection
+            // over them is painted by `paint_selection_block`.
+            Placed::IndexOnly(idx) => {
+                if let Some(sel) = selection {
+                    if idx.range.start < sel.end && idx.range.end > sel.start && idx.range.end > idx.range.start {
+                        let color = theme.selection_color();
+                        let mut paint = Paint::default();
+                        paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
+                        if let Some(rect) =
+                            tiny_skia::Rect::from_xywh(idx.x, idx.y - scroll, idx.w.max(0.0), idx.h.max(0.0))
+                        {
+                            out.fill_rect(rect, &paint, Transform::identity(), None);
+                        }
+                    }
+                }
+            }
         }
     }
     stats
@@ -1582,35 +1916,60 @@ impl NativeView {
     pub fn position_at(&mut self, x: f32, y: f32) -> Option<usize> {
         self.layout();
         let laid = self.laid.as_ref()?;
-        let mut best: Option<(f32, f32, &PlacedText)> = None;
+        let mut best: Option<(f32, f32)> = None;
+        let mut winner: Option<&Placed> = None;
         for item in &laid.items {
-            let Placed::Text(t) = item else { continue };
-            let (left, right) = layout_inline_extent(&t.layout);
-            let (left, right) = (t.x + left, t.x + right);
-            let bottom = t.y + t.layout.height();
-            let v = if y < t.y { t.y - y } else if y > bottom { y - bottom } else { 0.0 };
+            let (left, top, right, bottom) = match item {
+                Placed::Text(t) => (
+                    t.x + t.extent.0,
+                    t.y,
+                    t.x + t.extent.1,
+                    t.y + t.layout.height(),
+                ),
+                Placed::IndexOnly(i) => (i.x, i.y, i.x + i.w, i.y + i.h),
+                _ => continue,
+            };
+            let v = if y < top { top - y } else if y > bottom { y - bottom } else { 0.0 };
             let h = if x < left { left - x } else if x > right { x - right } else { 0.0 };
-            if best.map_or(true, |(bv, bh, _)| (v, h) < (bv, bh)) {
-                best = Some((v, h, t));
+            if best.map_or(true, |b| (v, h) < b) {
+                best = Some((v, h));
+                winner = Some(item);
             }
         }
-        let (_, _, t) = best?;
-        // No upper clamp: `Cluster::from_point` already snaps past the line
-        // end, and `Layout::width()` excludes the line's alignment offset, so
-        // clamping to it breaks right-aligned (e.g. RTL) lines.
-        let lx = (x - t.x).max(0.0);
-        let ly = (y - t.y).clamp(0.0, (t.layout.height() - 0.01).max(0.0));
-        let Some((cluster, side)) = Cluster::from_point(&t.layout, lx, ly) else {
-            // An empty run (e.g. an empty table cell): the caret belongs at
-            // its boundary rather than nowhere.
-            return Some(t.range.start);
-        };
-        let range = cluster.text_range();
-        // For RTL runs the visual side is the logical end, as in parley's
-        // own cursor mapping.
-        let leading = matches!(side, ClusterSide::Left) != cluster.is_rtl();
-        let offset = if leading { range.start } else { range.end };
-        Some(t.range.start + offset)
+        match winner? {
+            Placed::Text(t) => {
+                // No upper clamp: `Cluster::from_point` already snaps past
+                // the line end, and `Layout::width()` excludes the line's
+                // alignment offset, so clamping to it breaks right-aligned
+                // (e.g. RTL) lines.
+                let lx = (x - t.x).max(0.0);
+                let ly = (y - t.y).clamp(0.0, (t.layout.height() - 0.01).max(0.0));
+                let Some((cluster, side)) = Cluster::from_point(&t.layout, lx, ly) else {
+                    // An empty run (e.g. an empty table cell): the caret
+                    // belongs at its boundary rather than nowhere.
+                    return Some(t.range.start);
+                };
+                let range = cluster.text_range();
+                // For RTL runs the visual side is the logical end, as in
+                // parley's own cursor mapping.
+                let leading = matches!(side, ClusterSide::Left) != cluster.is_rtl();
+                let offset = if leading { range.start } else { range.end };
+                Some(t.range.start + offset)
+            }
+            // An image's alt text: map x across the image proportionally,
+            // snapped to a char boundary of the indexed alt text.
+            Placed::IndexOnly(idx) => {
+                let frac = if idx.w > 0.0 { ((x - idx.x) / idx.w).clamp(0.0, 1.0) } else { 0.0 };
+                let alt = &laid.text[idx.range.clone()];
+                let mut offset = ((alt.len() as f32) * frac) as usize;
+                offset = offset.min(alt.len());
+                while offset > 0 && !alt.is_char_boundary(offset) {
+                    offset -= 1;
+                }
+                Some(idx.range.start + offset)
+            }
+            _ => None,
+        }
     }
 
     /// Hit-test a physical cursor position, as the window reports it. The
@@ -1673,6 +2032,7 @@ impl NativeView {
                 Placed::Text(t) => t.x += margin,
                 Placed::Rect(r) => r.x += margin,
                 Placed::Image(i) => i.x += margin,
+                Placed::IndexOnly(i) => i.x += margin,
                 Placed::Line(l) => {
                     l.x1 += margin;
                     l.x2 += margin;
@@ -1957,6 +2317,36 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "copy fixture for tools/compare-copy-parity.js"]
+    fn copy_fixture() {
+        let (Ok(md), Ok(out)) = (
+            std::env::var("MDVIEW_FIXTURE_MD"),
+            std::env::var("MDVIEW_FIXTURE_OUT"),
+        ) else {
+            return;
+        };
+        let text = std::fs::read_to_string(&md).unwrap();
+        let document = Document::parse(&text);
+        let base = std::env::var("MDVIEW_FIXTURE_BASE").ok().or_else(|| {
+            std::path::Path::new(&md)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+        });
+        if let Some(base) = &base {
+            crate::grant_open_root(base);
+        }
+        // The app's reading column; copy text must not depend on width.
+        let laid = Engine::new().layout(&document, 788.0, 1.0, base.as_deref(), &Theme::light());
+        // Exactly what Ctrl+A / Ctrl+C yields: the index minus the separator
+        // after the last run.
+        let mut text = laid.text.clone();
+        if text.ends_with('\n') {
+            text.pop();
+        }
+        std::fs::write(out, &text).unwrap();
+    }
+
+    #[test]
     fn block_geometry_is_ordered_and_complete() {
         let laid = laid(800.0);
         assert_eq!(laid.blocks.len(), fixture_document().blocks.len());
@@ -2107,6 +2497,7 @@ mod tests {
                 Placed::Text(t) => (t.x, t.y),
                 Placed::Rect(r) => (r.x, r.y),
                 Placed::Image(i) => (i.x, i.y),
+                Placed::IndexOnly(i) => (i.x, i.y),
                 Placed::Line(l) => (l.x1, l.y1),
             };
             assert!(x >= 0.0 && y >= -1.0 && y <= laid.height + 1.0, "item outside: {x},{y}");
@@ -2562,23 +2953,49 @@ mod tests {
     #[test]
     fn every_text_run_owns_exactly_its_slice_of_the_index() {
         // The index is the single source of truth for selection, copy, find
-        // and annotations: every placed run must own a disjoint slice, in
-        // reading order, separated by newlines.
-        let laid = laid(800.0);
-        let mut rebuilt = String::new();
-        let mut last = 0;
-        for item in &laid.items {
-            if let Placed::Text(t) = item {
-                assert!(t.range.start >= last, "runs overlap: {:?} after {last}", t.range);
-                assert!(t.range.end <= laid.text.len());
-                // The range must match the layout's own text exactly.
-                assert_eq!(t.range.len(), t.layout.text_len(), "range {:?}", t.range);
-                rebuilt.push_str(&laid.text[t.range.clone()]);
-                rebuilt.push('\n');
-                last = t.range.end;
+        // and annotations: every indexed run owns a disjoint slice, in
+        // reading order, and everything between slices is only a separator
+        // (newline for a block break, tab between table cells). Paint-only
+        // runs (list markers, empty table cells) own nothing and must never
+        // copy.
+        let check = |laid: &LaidOut| {
+            let mut last = 0;
+            let mut runs = 0;
+            for item in &laid.items {
+                let range = match item {
+                    Placed::Text(t) => {
+                        if t.range.is_empty() {
+                            // Paint-only: an empty range can never be selected
+                            // or copied, and it must not disturb the order.
+                            assert!(
+                                t.range.start >= last,
+                                "paint-only run out of order: {:?} vs {last}",
+                                t.range
+                            );
+                            continue;
+                        }
+                        assert_eq!(t.range.len(), t.layout.text_len(), "range {:?}", t.range);
+                        t.range.clone()
+                    }
+                    Placed::IndexOnly(i) => i.range.clone(),
+                    _ => continue,
+                };
+                runs += 1;
+                assert!(range.start >= last, "runs overlap: {:?} after {last}", range);
+                assert!(!range.is_empty(), "indexed run owns nothing");
+                assert!(range.end <= laid.text.len());
+                let gap = &laid.text[last..range.start];
+                assert!(
+                    gap.chars().all(|c| c == '\n' || c == '\t'),
+                    "non-separator text between runs: {gap:?}"
+                );
+                last = range.end;
             }
-        }
-        assert_eq!(rebuilt, laid.text);
+            assert!(runs > 0, "nothing indexed");
+            assert!(laid.text[last..].trim().is_empty(), "unowned text at the end");
+        };
+        let laid = laid(800.0);
+        check(&laid);
         // Every block kind in the fixture is text somewhere in the index.
         for token in [
             "Title",
@@ -2599,12 +3016,9 @@ mod tests {
         // layout's own byte length (no run may split a grapheme).
         let document = Document::parse("# Héllo 世界 🚀\n\n- 漢字 **粗体**\n");
         let laid = Engine::new().layout(&document, 800.0, 1.0, None, &Theme::light());
-        for item in &laid.items {
-            if let Placed::Text(t) = item {
-                assert!(laid.text.is_char_boundary(t.range.start), "{:?}", t.range);
-                assert!(laid.text.is_char_boundary(t.range.end), "{:?}", t.range);
-                assert_eq!(t.range.len(), t.layout.text_len(), "{:?}", t.range);
-            }
+        check(&laid);
+        for token in ["Héllo 世界 🚀", "漢字", "粗体"] {
+            assert_eq!(laid.text.matches(token).count(), 1, "{token:?} not indexed once");
         }
     }
 
