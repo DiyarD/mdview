@@ -25,11 +25,16 @@ const {
 } = require("./page-harness");
 
 const CDP_PORT = 9335;
-// Documented tolerance: the median per-block height error must stay under
-// 25 % and no block may be off by more than 3x, which catches dropped,
-// duplicated or misordered blocks while allowing engine differences.
-const MEDIAN_BOUND = 0.25;
-const WORST_FACTOR = 3.0;
+// Documented tolerances. The engines differ in margin collapsing and line
+// rounding, but a block at the wrong place, doubled or dropped must fail:
+// starts may drift cumulatively by at most 4% of the document (never less than
+// 100px), median height error stays tiny, no block is off by half, and the
+// totals agree.
+const MAX_START_DRIFT_REL = 0.04;
+const MAX_START_DRIFT_MIN = 100;
+const MEDIAN_BOUND = 0.05;
+const WORST_BOUND = 0.5;
+const TOTAL_HEIGHT_BOUND = 0.05;
 
 async function main() {
   const mdPath = path.resolve(
@@ -112,7 +117,7 @@ async function main() {
       };
       const blocks = [...document.querySelectorAll('.md-block')].map((el, i) => {
         const r = union(el);
-        const placeholder = !!el.querySelector('.mermaid, .math, img');
+        const placeholder = !!el.querySelector('.mermaid, .math');
         return {
           index: i,
           y0: r.top - top,
@@ -189,12 +194,24 @@ async function main() {
   const rels = errors.map((e) => Math.abs(e.rel)).sort((a, b) => a - b);
   const median = rels[Math.floor(rels.length / 2)];
   const worst = rels[rels.length - 1];
+  const maxStart = errors.reduce((m, e) => Math.max(m, Math.abs(e.start)), 0);
+  const totalError = Math.abs(native.height - web.height) / Math.max(1, web.height);
   console.log(
-    `median height error ${(median * 100).toFixed(1)}%, worst ${(worst * 100).toFixed(0)}%`
+    `median height error ${(median * 100).toFixed(1)}%, worst ${(worst * 100).toFixed(0)}%, max start drift ${maxStart.toFixed(0)}px, total height error ${(totalError * 100).toFixed(1)}%`
   );
-  if (median > MEDIAN_BOUND || worst > WORST_FACTOR - 1) {
+  if (maxStart > Math.max(MAX_START_DRIFT_MIN, web.height * MAX_START_DRIFT_REL)) {
     throw new Error(
-      `geometry diverged: median ${(median * 100).toFixed(1)}% > ${MEDIAN_BOUND * 100}% or worst ${(worst * 100).toFixed(0)}%`
+      `a block is ${maxStart.toFixed(0)}px from where Chromium puts it (max ${Math.max(MAX_START_DRIFT_MIN, web.height * MAX_START_DRIFT_REL).toFixed(0)})`
+    );
+  }
+  if (median > MEDIAN_BOUND || worst > WORST_BOUND) {
+    throw new Error(
+      `geometry diverged: median ${(median * 100).toFixed(1)}% > ${MEDIAN_BOUND * 100}% or worst ${(worst * 100).toFixed(0)}% > ${WORST_BOUND * 100}%`
+    );
+  }
+  if (totalError > TOTAL_HEIGHT_BOUND) {
+    throw new Error(
+      `total height diverged: ${native.height.toFixed(0)} vs ${web.height} (${(totalError * 100).toFixed(1)}%)`
     );
   }
   console.log("PASS  native geometry tracks Chromium within tolerance");

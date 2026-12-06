@@ -608,12 +608,13 @@ cache boundedness, image placement/scaling/alt fallback/painting, and the 2x-DPI
 
 `tools/compare-native-geometry.js` renders the same document in headless Chrome and natively and
 compares per-block extents: on `docs/demo/field-notes.md` the median height error is **0 %**, total
-height is within **3 %** (5503 vs 5666 px), block starts stay within ~70 px, and only placeholder
-blocks (math/diagram/image) are excluded. Budget, release: native window **22–31 MB working set /
-~8–10 MB private** (WebView2 baseline in §8.0 is 306–334 MB); exe **8,221,184 B default** and
-**10,372,096 B** with the `native` feature. Remaining before the Phase 4 exit is met: quote italics and
-table padding to close the last geometry deltas, inline (mid-sentence) images via parley inline
-boxes, and selection (Phase 5).
+height is within **2.3 %** (5797 vs 5666 px), max start drift is **208 px** (3.7 % of the document),
+and only math/diagram placeholders are excluded (reported). The tool fails on a block displaced by
+more than 4 % of the document, a median height error over 5 %, any block off by 50 %, or a total
+height error over 5 %. Budget, release: native window **22–31 MB working set / ~8–10 MB private**
+(WebView2 baseline in §8.0 is 306–334 MB); exe **8,221,184 B default** and **10,388,992 B** with the
+`native` feature. Remaining before the Phase 4 exit is met: h5/h6 letter-spacing, inline
+(mid-sentence) images via parley inline boxes, and selection (Phase 5).
 
 ### Phase 5 — Selection, copy, find, annotations (weeks)
 - One selection model over the text index; find bar with highlight-all and per-tab search; annotation
