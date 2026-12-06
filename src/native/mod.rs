@@ -151,6 +151,9 @@ pub struct PlacedText {
     /// Painted inline extent (left, right) relative to `x`, computed once at
     /// layout time: hit testing must not re-walk every line per event.
     pub extent: (f32, f32),
+    /// Length of this run's own separator (the newlines it owns in the index
+    /// after its text), so a triple click takes exactly them.
+    pub suffix_len: usize,
 }
 
 pub struct PlacedRect {
@@ -275,9 +278,19 @@ pub fn word_at_in(starts: &[u32], text: &str, offset: usize) -> (usize, usize) {
         Err(i) => i.saturating_sub(1),
     };
     let start = starts[i] as usize;
+    let mut start = start;
     let mut end = starts.get(i + 1).map_or(text.len(), |&s| s as usize);
     let segment = &text[start..end];
-    if !segment.chars().all(char::is_whitespace) {
+    if !segment.is_empty() && segment.chars().all(|c| c == '\n') {
+        // A line break is one UAX #29 segment at a time, so a paragraph
+        // break is "\n\n": Chromium's word selection takes the whole run.
+        while start > 0 && text[..start].ends_with('\n') {
+            start -= 1;
+        }
+        while end < text.len() && text[end..].starts_with('\n') {
+            end += 1;
+        }
+    } else if !segment.chars().all(char::is_whitespace) {
         // Chromium's double click keeps the spaces that follow a word.
         while end < text.len() {
             let c = text[end..].chars().next().unwrap();
@@ -340,7 +353,7 @@ pub fn word_range_near(text: &str, anchor: usize, focus: usize) -> std::ops::Ran
 /// Platform double-click interval and per-side slop in physical pixels, from
 /// the same system settings the WebView follows (Windows defaults are 500 ms
 /// and a 4x4 px rectangle).
-fn double_click_limits(_scale: f32) -> (std::time::Duration, f64) {
+fn double_click_limits() -> (std::time::Duration, f64) {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
@@ -1104,6 +1117,7 @@ impl<'a> Cursor<'a> {
             layout,
             range: start..start + source.len(),
             extent,
+            suffix_len: suffix.len(),
         }));
     }
 
@@ -1123,7 +1137,7 @@ impl<'a> Cursor<'a> {
     fn text_marker(&mut self, x: f32, y: f32, layout: Layout<Brush>) {
         let at = self.out.text.len();
         let extent = layout_inline_extent(&layout);
-        self.push(Placed::Text(PlacedText { x, y, layout, range: at..at, extent }));
+        self.push(Placed::Text(PlacedText { x, y, layout, range: at..at, extent, suffix_len: 0 }));
     }
 
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4], radius: f32) {
@@ -1829,11 +1843,15 @@ impl<'a> Cursor<'a> {
                     // The tab between cells is a separator, not owned text.
                     self.out.text.push('\t');
                 }
-                let suffix = if Some(i) == last { "\n" } else { "" };
                 // The index keeps the original text: the header's uppercase is
                 // offset-preserving, so cluster ranges still map 1:1 and copy
                 // yields the source casing.
-                self.text_item_with(x + pad, y, layout, &flat.text, suffix);
+                self.text_item_with(x + pad, y, layout, &flat.text, "");
+                if Some(i) == last {
+                    // The row terminator belongs to the row, not the cell:
+                    // a triple click on a cell copies the cell text only.
+                    self.out.text.push('\n');
+                }
             } else {
                 // An empty cell is still hit-testable, but copies nothing.
                 self.text_item_with(x + pad, y, layout, "", "");
@@ -3312,35 +3330,32 @@ impl NativeView {
         });
     }
 
-    /// Triple click: select the text run under `offset` plus its trailing
-    /// line breaks. Chromium's triple click selects the paragraph, list item,
-    /// pre line, quote paragraph or table cell - one run each - and its copy
+    /// Triple click: select the text run under `offset` plus the separator it
+    /// owns. Chromium's triple click selects the paragraph, list item, pre
+    /// line, quote paragraph or table cell - one run each - and its copy
     /// carries those breaks.
     pub fn select_run_at(&mut self, offset: usize) {
         self.layout();
         let Some(laid) = &self.laid else { return };
-        let range = laid
-            .items
-            .iter()
-            .find_map(|item| match item {
-                Placed::Text(t) if t.range.contains(&offset) => Some(t.range.clone()),
-                Placed::IndexOnly(i) if i.range.contains(&offset) => Some(i.range.clone()),
+        let len = laid.text.len();
+        let offset = offset.min(len);
+        let runs = || {
+            laid.items.iter().filter_map(|item| match item {
+                Placed::Text(t) => Some((t.range.clone(), t.suffix_len)),
+                Placed::IndexOnly(i) => Some((i.range.clone(), 0)),
                 _ => None,
             })
-            // A click in a separator belongs to the run that follows it.
-            .or_else(|| {
-                laid.items.iter().find_map(|item| match item {
-                    Placed::Text(t) if t.range.start >= offset => Some(t.range.clone()),
-                    Placed::IndexOnly(i) if i.range.start >= offset => Some(i.range.clone()),
-                    _ => None,
-                })
-            });
-        let Some(range) = range else { return };
-        let mut end = range.end;
-        while laid.text[end..].starts_with('\n') {
-            end += 1;
-        }
-        self.selection = Some(Selection { anchor: range.start, focus: end });
+        };
+        // The run containing offset, else the one ending there (a click just
+        // past a line still selects it, as in Chromium), else the next one.
+        let picked = runs()
+            .find(|(r, _)| r.contains(&offset))
+            .or_else(|| runs().filter(|(r, _)| r.end <= offset).last())
+            .or_else(|| runs().find(|(r, _)| r.start >= offset));
+        let Some((range, suffix)) = picked else { return };
+        let start = range.start.min(len);
+        let end = (range.end + suffix).min(len).max(start);
+        self.selection = Some(Selection { anchor: start, focus: end });
     }
 
     pub fn selection_range(&self) -> Option<std::ops::Range<usize>> {
@@ -3701,6 +3716,7 @@ impl NativeView {
             layout: query,
             range: 0..0,
             extent: (0.0, 0.0),
+            suffix_len: 0,
         };
         paint_text(out, &placed, 0.0, &mut self.cache, Some((area0, area1)));
         if !find.query.is_empty() {
@@ -3721,6 +3737,7 @@ impl NativeView {
                 layout: counter_layout,
                 range: 0..0,
                 extent: (0.0, 0.0),
+                suffix_len: 0,
             };
             paint_text(out, &placed, 0.0, &mut self.cache, None);
         }
@@ -3815,7 +3832,7 @@ pub fn run(
                                     now,
                                     cursor.0,
                                     cursor.1,
-                                    double_click_limits(view.scale),
+                                    double_click_limits(),
                                 );
                                 // Chromium keeps counting (a 4th click is
                                 // still paragraph-level), so no wrap.
@@ -3863,7 +3880,7 @@ pub fn run(
                                 dragging = false;
                                 // A real drag ends the click sequence: the
                                 // next press is a new single click.
-                                let slop = double_click_limits(view.scale).1;
+                                let slop = double_click_limits().1;
                                 if (cursor.0 - press.0).abs() > slop || (cursor.1 - press.1).abs() > slop {
                                     last_click = None;
                                 }
@@ -5473,6 +5490,11 @@ mod tests {
         assert_eq!(&text[r], "beta ");
         let r = word_range_near(text, 5, 2);
         assert_eq!(&text[r], "alpha ");
+        // At a paragraph end the whole break is one word: "\n\n", not "\n".
+        let text = "one two\n\nthree";
+        let r = word_range_near(text, 0, 7);
+        assert_eq!(&text[r], "one two\n\n");
+        assert_eq!(word_at(text, 7), (7, 9));
     }
 
     #[test]
@@ -5518,6 +5540,21 @@ mod tests {
         // One table cell.
         view.select_run_at(at("beta cell"));
         assert_eq!(view.selection_text().unwrap(), "beta cell");
+        // A click just past a line's last glyph still selects that line, and
+        // one at the very end selects the last run.
+        let end_of_para = at("first paragraph") + "first paragraph".len();
+        view.select_run_at(end_of_para);
+        assert_eq!(view.selection_text().unwrap(), "first paragraph\n\n");
+        view.select_run_at(view.laid.as_ref().unwrap().text.len());
+        assert_eq!(view.selection_text().unwrap(), "beta cell");
+        // An empty trailing list item keeps a marker range past the
+        // truncated index: no panic, no stale selection.
+        let mut tail = NativeView::new("hello\n\n- \n", String::new(), (250, 247, 241, 255));
+        tail.resize(1100, 750);
+        tail.layout();
+        let len = tail.laid.as_ref().unwrap().text.len();
+        tail.select_run_at(len);
+        assert!(tail.selection_range().map_or(true, |r| r.end <= len));
     }
 
     #[test]
@@ -5533,7 +5570,7 @@ mod tests {
         // A clock that jumps backwards is a miss, not a panic.
         assert!(!is_double_click(near, now - std::time::Duration::from_millis(10), 100.0, 100.0, limits));
         // The platform limits come from the system settings (scaled by DPI).
-        let (interval, slop) = double_click_limits(2.0);
+        let (interval, slop) = double_click_limits();
         assert!(interval >= std::time::Duration::from_millis(200));
         assert!(slop >= 2.0);
     }
