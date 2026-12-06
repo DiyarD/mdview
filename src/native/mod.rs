@@ -983,6 +983,22 @@ const PAGE_PAD_TOP: f32 = 40.0;
 const PAGE_PAD_BOTTOM: f32 = 96.0;
 /// One wheel notch / arrow key: 48 logical px per line of scroll.
 const SCROLL_STEP: f32 = 48.0;
+
+/// Edge band (logical px) where a drag scrolls the view.
+const DRAG_EDGE: f64 = 24.0;
+
+/// Scroll for a selection drag at `y` in a window `height` tall: zero away
+/// from the edges, growing as the pointer passes the `edge` band. Positive
+/// scrolls the content down (the pointer is above the window).
+fn drag_scroll_delta(y: f64, height: f64, edge: f64) -> f32 {
+    if y < edge {
+        (edge - y) as f32
+    } else if y > height - edge {
+        -((y - (height - edge)) as f32)
+    } else {
+        0.0
+    }
+}
 /// Containers recurse while laying out; past this depth the rest of the
 /// subtree is rendered as flattened text at the current indent, so a 2 KB
 /// paste of 10k nested quotes cannot overflow the stack.
@@ -4034,6 +4050,14 @@ pub fn run(
                 WindowEvent::CursorMoved { position, .. } => {
                     cursor = (position.x, position.y);
                     if dragging {
+                        // Dragging past an edge keeps scrolling, so a
+                        // selection can run beyond one screenful.
+                        let edge = DRAG_EDGE * view.scale as f64;
+                        let dy = drag_scroll_delta(cursor.1, view.height as f64, edge);
+                        if dy != 0.0 {
+                            view.scroll_by(dy);
+                            window.request_redraw();
+                        }
                         // Cursor positions are physical pixels; the layout
                         // is physical too, so no DPI conversion.
                         if let Some(pos) = view.position_at_cursor(cursor.0, cursor.1) {
@@ -6003,6 +6027,20 @@ mod tests {
         let (interval, slop) = double_click_limits();
         assert!(interval >= std::time::Duration::from_millis(200));
         assert!(slop >= 2.0);
+    }
+
+    #[test]
+    fn drag_past_the_edge_scrolls() {
+        let (h, edge) = (750.0, 24.0);
+        // Away from the edges nothing scrolls, including exactly at them.
+        assert_eq!(drag_scroll_delta(375.0, h, edge), 0.0);
+        assert_eq!(drag_scroll_delta(edge, h, edge), 0.0);
+        assert_eq!(drag_scroll_delta(h - edge, h, edge), 0.0);
+        // Above the top band scrolls up, below the bottom band down, and
+        // deeper past the edge scrolls faster.
+        assert!(drag_scroll_delta(0.0, h, edge) > 0.0);
+        assert!(drag_scroll_delta(h - 1.0, h, edge) < 0.0);
+        assert!(drag_scroll_delta(h - 1.0, h, edge) < drag_scroll_delta(h - 30.0, h, edge));
     }
 
     #[test]
