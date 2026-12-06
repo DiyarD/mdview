@@ -505,7 +505,9 @@ impl<'a> Cursor<'a> {
                             None => "• ".to_string(),
                         };
                         number += 1;
-                        let marker_w = if start.is_some() { 30.0 } else { 16.0 };
+                        // Wide enough for the marker at this digit count, so a
+                        // 3-digit ordered list never wraps its own number.
+                        let marker_w = marker.chars().count() as f32 * 9.0;
                         let marker_y = self.y;
                         self.text(
                             &marker,
@@ -750,7 +752,7 @@ pub struct GlyphCache {
     /// Rasterized coverage masks, keyed by (font blob, face, size, x phase,
     /// y phase). Rendering a mask is ~10x the cost of blitting it, and a
     /// document repeats a few hundred glyph shapes millions of times.
-    masks: std::collections::HashMap<(usize, u32, u32, u8, u8), Option<GlyphMask>>,
+    masks: std::collections::HashMap<(usize, u32, u32, u32, u8, u8), Option<GlyphMask>>,
 }
 
 struct GlyphMask {
@@ -779,7 +781,14 @@ impl GlyphCache {
         qx: u8,
         qy: u8,
     ) -> Option<&GlyphMask> {
-        let key = (font.data.as_ref().as_ptr() as usize, font.index, size.to_bits(), qx, qy);
+        let key = (
+            font.data.as_ref().as_ptr() as usize,
+            font.index,
+            size.to_bits(),
+            id,
+            qx,
+            qy,
+        );
         self.masks.entry(key).or_insert_with(|| {
             let font_ref = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
             let outline = font_ref.outline_glyphs().get(skrifa::GlyphId::new(id))?;
@@ -1464,6 +1473,44 @@ mod tests {
             after_first,
             cache.masks_len()
         );
+    }
+
+    #[test]
+    fn mask_cache_distinguishes_glyphs() {
+        // The mask key must include the glyph id: keying only by
+        // (font, size, phase) made every glyph reuse the first mask, which
+        // garbles text while every self-comparing paint test stays green.
+        let document = Document::parse("IIW\n");
+        let theme = Theme::light();
+        let laid = Engine::new().layout(&document, 400.0, &theme);
+        let mut cache = GlyphCache::new();
+        let mut masks = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
+        for item in &laid.items {
+            let Placed::Text(t) = item else { continue };
+            for line in t.layout.lines() {
+                for item in line.items() {
+                    let PositionedLayoutItem::GlyphRun(run) = item else { continue };
+                    let font = run.run().font();
+                    let size = run.run().font_size();
+                    for glyph in run.positioned_glyphs() {
+                        if !ids.insert(glyph.id) {
+                            continue;
+                        }
+                        if let Some(mask) = cache.mask(font, size, glyph.id, 0, 0) {
+                            masks.push(mask.pixmap.data().to_vec());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(masks.len() >= 2, "expected I and W masks: {ids:?}");
+        for i in 0..masks.len() {
+            for j in 0..i {
+                assert_ne!(masks[i], masks[j], "two different glyphs share a mask");
+            }
+        }
+        assert_eq!(cache.masks_len(), ids.len(), "one entry per distinct glyph");
     }
 
     #[test]
