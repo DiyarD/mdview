@@ -5690,20 +5690,26 @@ mod tests {
         let ann = |r: std::ops::Range<usize>| PaintedAnnotation { range: r, color: [255, 0, 0, 255] };
         let mut plain = Pixmap::new(400, 120).unwrap();
         paint(&mut plain, &laid, &theme, 0.0, &mut GlyphCache::new());
-        // An empty range paints nothing.
+        // An empty range paints nothing - even inside one cluster, where the
+        // binary search cannot skip it: "e" + combining acute is one grapheme.
+        let combining = Document::parse("e\u{301}x\n");
+        let laid_c = Engine::new().layout(&combining, 800.0, 1.0, None, &theme);
+        let inside = laid_c.text.find('\u{301}').unwrap();
+        let mut plain_c = Pixmap::new(400, 120).unwrap();
+        paint(&mut plain_c, &laid_c, &theme, 0.0, &mut GlyphCache::new());
         let mut empty = Pixmap::new(400, 120).unwrap();
         paint_highlights(
             &mut empty,
-            &laid,
+            &laid_c,
             &theme,
             0.0,
             &mut GlyphCache::new(),
             None,
             &[],
             None,
-            &[ann(world + 2..world + 2)],
+            &[ann(inside..inside)],
         );
-        assert_eq!(plain.data(), empty.data(), "empty annotation painted");
+        assert_eq!(plain_c.data(), empty.data(), "empty annotation painted");
         // The selection paints on top of an annotation strictly inside it
         // (its own antialiased edges are the only pixels where what lies
         // below can show, so the inner annotation must not change any).
