@@ -611,19 +611,20 @@ cache boundedness, image placement/scaling/alt fallback/painting, and the 2x-DPI
 
 `tools/compare-native-geometry.js` renders the same document in headless Chrome and natively and
 compares per-block extents: on `docs/demo/field-notes.md` the median height error is **0 %**, total
-height is within **2.3 %** (5797 vs 5666 px), max start drift is **23 px** (0.4 % of the document,
-after compensating the excluded math/diagram placeholders' height delta out of later starts), and
-only math/diagram placeholders are excluded (reported). The tool fails on a block displaced by
-more than 1 % of the document (min 48 px), a median height error over 5 %, any block off by 25 %,
-or a total height error over 5 %; analysed divergences must be pinned by index and bound (one: a
-one-line wrap difference on an unbreakable URL token, where Chromium emergency-breaks and parley
-uses the legitimate `/` opportunity). Budget, release: native window **22–31 MB working set /
-~8–10 MB private** (WebView2 baseline in §8.0 is 306–334 MB); exe **8,222,720 B default** and
-**10,388,992 B** with the `native` feature. The Phase 4 exit criteria are met: the corpus renders without WebView2, per-block
-geometry is within the documented tolerance, a 1 MB document scrolls inside the 60 fps frame budget,
-and frame-time/RAM are recorded here. Remaining polish (not exit-blocking): h5/h6 letter-spacing,
-mid-sentence inline images via parley inline boxes, and CSS margin collapsing between blocks (the
-main remaining source of start drift).
+height is within **2.0 %** (5797 vs 5666 px), max start drift is **7 px** (0.1 % of the document,
+after compensating the excluded math/diagram placeholders' height delta out of later starts), the
+worst block is **2 %**, and only math/diagram placeholders are excluded (reported). The tool fails
+on a block displaced by more than 1 % of the document (min 48 px), a median height error over 5 %,
+any block off by 25 %, or a total height error over 5 %; analysed divergences must be pinned by
+index and bound (one: a one-line wrap difference on an unbreakable URL token, where Chromium
+emergency-breaks and parley uses the legitimate `/` opportunity). Budget, release: native window
+**22–31 MB working set / ~8–10 MB private** (WebView2 baseline in §8.0 is 306–334 MB); exe
+**8,222,720 B default** and **10,388,992 B** with the `native` feature. The Phase 4 exit criteria
+are met: the corpus renders without WebView2, per-block geometry is within the documented
+tolerance, a 1 MB document scrolls inside the 60 fps frame budget, and frame-time/RAM are recorded
+here. Remaining polish (not exit-blocking): h5/h6 letter-spacing, mid-sentence inline images via
+parley inline boxes, and CSS margin collapsing between blocks (the main remaining source of start
+drift).
 
 ### Phase 5 — Selection, copy, find, annotations (weeks)
 - One selection model over the text index; find bar with highlight-all and per-tab search; annotation

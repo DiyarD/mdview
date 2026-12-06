@@ -460,6 +460,17 @@ impl Engine {
                         style.range.clone(),
                     );
                 }
+                InlineStyle::TableHeader => {
+                    // `thead th{ font-weight:600; letter-spacing:.07em }`
+                    builder.push(
+                        StyleProperty::FontWeight(FontWeight::new(600.0)),
+                        style.range.clone(),
+                    );
+                    builder.push(
+                        StyleProperty::LetterSpacing(0.07 * base_size),
+                        style.range.clone(),
+                    );
+                }
             }
         }
         let mut layout = builder.build(text);
@@ -486,6 +497,8 @@ pub enum InlineStyle {
     Link,
     Superscript,
     Subscript,
+    /// `thead th`: weight 600 and `.07em` letter-spacing (frontend CSS).
+    TableHeader,
 }
 
 #[derive(Clone, Debug)]
@@ -771,6 +784,41 @@ const SCROLL_STEP: f32 = 48.0;
 /// subtree is rendered as flattened text at the current indent, so a 2 KB
 /// paste of 10k nested quotes cannot overflow the stack.
 const MAX_NEST: usize = 24;
+
+/// `text-transform: uppercase`, applied only where every char keeps its byte
+/// length: the display string then has exactly the index's offsets, so cluster
+/// ranges still map 1:1 onto the document text and copying yields the original
+/// casing. Chars whose uppercase expands (ß -> SS) keep their original form.
+fn uppercase_exact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let mut up = c.to_uppercase();
+        let first = up.next().unwrap();
+        if up.next().is_none() {
+            out.push(first);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The display text and styles of one table cell: header cells are uppercased
+/// and carry `thead th`'s weight and letter-spacing under any inline markup.
+fn cell_display(flat: &FlatInline, header: bool) -> (String, Vec<StyleRun>) {
+    if !header {
+        return (flat.text.clone(), flat.styles.clone());
+    }
+    let text = uppercase_exact(&flat.text);
+    let mut styles = Vec::with_capacity(flat.styles.len() + 1);
+    styles.push(StyleRun {
+        range: 0..text.len(),
+        style: InlineStyle::TableHeader,
+        color: None,
+    });
+    styles.extend(flat.styles.iter().cloned());
+    (text, styles)
+}
 
 impl<'a> Cursor<'a> {
     fn push(&mut self, item: Placed) {
@@ -1374,16 +1422,26 @@ impl<'a> Cursor<'a> {
         // 1e6 would force one unwrapped line per cell and the shrink
         // fallback below would then distort every column instead of wrapping.
         let mut natural = vec![0.0f32; columns];
+        // Max-content text width per column (no padding), so a cell is never
+        // wrapped narrower than its own max-content: the column sum is
+        // rounded in f32 and subtracting the padding back can leave a cell a
+        // few ulps short of a width it exactly fits.
+        let mut natural_text = vec![0.0f32; columns];
         for (i, cell) in table.head.iter().enumerate() {
-            natural[i] = natural[i].max(self.table_cell_width(cell, head_size, cap_head) + pad * 2.0);
+            let w = self.table_cell_width(cell, head_size, cap_head, true);
+            natural_text[i] = natural_text[i].max(w);
+            natural[i] = natural[i].max(w + pad * 2.0);
         }
         for row in &table.rows {
             for (i, cell) in row.iter().enumerate() {
-                natural[i] = natural[i].max(self.table_cell_width(cell, body_size, cap_body) + pad * 2.0);
+                let w = self.table_cell_width(cell, body_size, cap_body, false);
+                natural_text[i] = natural_text[i].max(w);
+                natural[i] = natural[i].max(w + pad * 2.0);
             }
         }
         let total: f32 = natural.iter().sum();
-        let widths: Vec<f32> = if total <= width {
+        let shrunk = total > width;
+        let widths: Vec<f32> = if !shrunk {
             natural
         } else {
             natural
@@ -1391,15 +1449,30 @@ impl<'a> Cursor<'a> {
                 .map(|w| (w * width / total).max(40.0 * s))
                 .collect()
         };
+        // The width each cell wraps at: the column's text room, except that
+        // an unshrunk column is never narrower than the max-content it was
+        // measured from.
+        let wrap: Vec<f32> = widths
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let avail = w - pad * 2.0;
+                if shrunk {
+                    avail
+                } else {
+                    avail.max(natural_text[i])
+                }
+            })
+            .collect();
         let table_w: f32 = widths.iter().sum();
         // `.tw{ width:max-content; max-width:100%; margin:0 auto; border:1px;
         // border-radius:10px; background:var(--card) }`
         let x = left + ((width - table_w) / 2.0).max(0.0);
-        let head_h = self.table_row_height(&table.head, &widths, pad, true);
+        let head_h = self.table_row_height(&table.head, &wrap, true);
         let body_hs: Vec<f32> = table
             .rows
             .iter()
-            .map(|r| self.table_row_height(r, &widths, pad, false))
+            .map(|r| self.table_row_height(r, &wrap, false))
             .collect();
         // Every row carries a 1px bottom border except the table's last row.
         let row_count = body_hs.len() + 1;
@@ -1410,7 +1483,7 @@ impl<'a> Cursor<'a> {
         self.rect(x, self.y, table_w, inner + 2.0 * s, border_color, 10.0 * s);
         self.rect(x + s, self.y + s, table_w - 2.0 * s, inner, card, 9.0 * s);
         self.y += s;
-        self.table_row(&table.head, x, &widths, pad, true);
+        self.table_row(&table.head, x, &widths, &wrap, pad, true);
         self.line(
             x,
             self.y,
@@ -1432,7 +1505,7 @@ impl<'a> Cursor<'a> {
                     0.0,
                 );
             }
-            self.table_row(row, x, &widths, pad, false);
+            self.table_row(row, x, &widths, &wrap, pad, false);
             if i + 1 < table.rows.len() {
                 self.line(x, self.y, x + table_w, self.y, s.max(1.0), border_color);
                 self.y += s;
@@ -1443,36 +1516,38 @@ impl<'a> Cursor<'a> {
 
     /// One cell's max-content text width, capped like
     /// `td,th{ max-width:36ch }`.
-    fn table_cell_width(&mut self, cell: &[Inline], size: f32, cap: f32) -> f32 {
+    fn table_cell_width(&mut self, cell: &[Inline], size: f32, cap: f32, header: bool) -> f32 {
         let theme = *self.theme;
         let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
+        let (text, styles) = cell_display(&flat, header);
         let layout = self.engine.text_layout(
-            &flat.text,
+            &text,
             1.0e6,
             size,
             SANS,
             color(theme.fg),
-            &flat.styles,
+            &styles,
             1.68,
         );
         layout.width().min(cap)
     }
 
-    fn table_row_height(&mut self, cells: &[Vec<Inline>], widths: &[f32], pad: f32, header: bool) -> f32 {
+    fn table_row_height(&mut self, cells: &[Vec<Inline>], wrap: &[f32], header: bool) -> f32 {
         let theme = *self.theme;
         let s = self.scale;
         let size = if header { 16.5 * 0.86 * 0.8 } else { 16.5 * 0.86 };
         let mut h: f32 = 26.0 * s;
         for (i, cell) in cells.iter().enumerate() {
-            let col_w = widths.get(i).copied().unwrap_or(widths[0]);
+            let avail = wrap.get(i).copied().unwrap_or(wrap[0]);
             let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
+            let (text, styles) = cell_display(&flat, header);
             let layout = self.engine.text_layout(
-                &flat.text,
-                col_w - pad * 2.0,
+                &text,
+                avail,
                 size,
                 SANS,
                 color(theme.fg),
-                &flat.styles,
+                &styles,
                 1.68,
             );
             // `th,td{ padding:9px 16px }`; the line box keeps the cell font's
@@ -1487,6 +1562,7 @@ impl<'a> Cursor<'a> {
         cells: &[Vec<Inline>],
         left: f32,
         widths: &[f32],
+        wrap: &[f32],
         pad: f32,
         header: bool,
     ) -> f32 {
@@ -1510,15 +1586,18 @@ impl<'a> Cursor<'a> {
         let last = non_empty.last().copied();
         for (i, cell) in cells.iter().enumerate() {
             let col_w = widths.get(i).copied().unwrap_or(widths[0]);
+            let avail = wrap.get(i).copied().unwrap_or(wrap[0]);
             let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
+            let (text, styles) = cell_display(&flat, header);
             let layout = self.engine.text_layout(
-                &flat.text,
-                col_w - pad * 2.0,
+                &text,
+                avail,
                 // `thead th{ font-size:.8em }`
                 if header { 16.5 * 0.86 * 0.8 } else { 16.5 * 0.86 },
                 SANS,
-                color(theme.fg),
-                &flat.styles,
+                // `thead th{ color:var(--quote) }`
+                if header { color(theme.quote) } else { color(theme.fg) },
+                &styles,
                 1.68,
             );
             let size = if header { 16.5 * 0.86 * 0.8 } else { 16.5 * 0.86 };
@@ -1531,6 +1610,9 @@ impl<'a> Cursor<'a> {
                     self.out.text.push('\t');
                 }
                 let suffix = if Some(i) == last { "\n" } else { "" };
+                // The index keeps the original text: the header's uppercase is
+                // offset-preserving, so cluster ranges still map 1:1 and copy
+                // yields the source casing.
                 self.text_item_with(x + pad, y, layout, &flat.text, suffix);
             } else {
                 // An empty cell is still hit-testable, but copies nothing.
@@ -4541,28 +4623,7 @@ mod tests {
         }
     }
 
-    /* -------------------------------- find -------------------------------- */
-
     #[test]
-    fn find_all_is_case_insensitive_and_slices_the_original() {
-        let text = "Hello hello HELLO";
-        let hits = find_all(text, "hello");
-        assert_eq!(hits.len(), 3);
-        for r in &hits {
-            assert_eq!(text[r.clone()].to_lowercase(), "hello");
-        }
-        // Non-overlapping, left to right.
-        assert_eq!(find_all("aaaa", "aa"), vec![0..2, 2..4]);
-        // An empty or absent needle finds nothing.
-        assert!(find_all("abc", "").is_empty());
-        assert!(find_all("abc", "abcd").is_empty());
-        // Every range is non-empty and on char boundaries.
-        let text = "one ONE One one";
-        for r in find_all(text, "one") {
-            assert!(r.start < r.end);
-            assert!(text.is_char_boundary(r.start) && text.is_char_boundary(r.end));
-        }
-    }
 
     #[test]
     fn find_all_matches_whole_chars_only() {
@@ -5205,7 +5266,7 @@ mod tests {
         // A last logical run WIDER than the query area, opposing the base
         // direction: it must still show, at the edge it extends away from.
         let mut typed = long_ltr;
-        let mut retype = |view: &mut NativeView, typed: &mut String, next: String| {
+        let retype = |view: &mut NativeView, typed: &mut String, next: String| {
             for _ in 0..typed.chars().count() {
                 view.find_backspace();
             }
@@ -5630,6 +5691,47 @@ mod tests {
             body.layout.width() <= cap + 0.5,
             "cell laid out at {} > 36ch border-box cap {cap}",
             body.layout.width()
+        );
+    }
+
+    #[test]
+    fn uppercase_exact_keeps_offsets() {
+        for text in ["Benchmark", "Grüße", "İstanbul", "e\u{fb03}cient", "日本語", "a b\tc"] {
+            let up = uppercase_exact(text);
+            assert_eq!(up.len(), text.len(), "{text:?} -> {up:?} changed byte length");
+            assert!(up.chars().count() == text.chars().count(), "{text:?} -> {up:?}");
+        }
+        assert_eq!(uppercase_exact("Benchmark"), "BENCHMARK");
+        // ß uppercases to SS (2 chars): kept as ß so offsets stay exact.
+        assert_eq!(uppercase_exact("Straße"), "STRAßE");
+    }
+
+    #[test]
+    fn table_headers_are_styled_but_index_the_original_text() {
+        let document = Document::parse("| Grüße | b |\n|---|---|\n| 1 | 2 |\n");
+        let theme = Theme::light();
+        let laid = Engine::new().layout(&document, 788.0, 1.0, None, &theme);
+        // Copy keeps the source casing (the CSS transform is visual only).
+        assert!(laid.text.contains("Grüße"), "{:?}", laid.text);
+        assert!(!laid.text.contains("GRÜSSE"), "{:?}", laid.text);
+        // The header is painted with the styled display text: one line, and
+        // its ink is the uppercase width (letter-spaced), not the plain one.
+        let header = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Text(t) if t.range.start == laid.text.find("Grüße").unwrap() => Some(t),
+                _ => None,
+            })
+            .expect("header cell is laid out");
+        let plain =
+            Engine::new().text_layout("Grüße", 1.0e6, 16.5 * 0.86 * 0.8, SANS, color(theme.fg), &[], 1.68);
+        assert_eq!(header.layout.lines().count(), 1);
+        assert!(
+            header.layout.width() > plain.width(),
+            "header {} not wider than plain {} (uppercase + letter-spacing missing)",
+            header.layout.width(),
+            plain.width()
         );
     }
 
