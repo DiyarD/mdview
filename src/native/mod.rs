@@ -1902,19 +1902,31 @@ pub fn paint_highlights(
                     None,
                 );
             }
-            // Index-only entries paint nothing on their own; a selection
-            // over them is painted by `paint_selection_block`.
+            // Index-only entries paint nothing on their own; a selection or
+            // find match over them is painted as the whole box, the strongest
+            // layer winning: selection, then current match, then any match.
             Placed::IndexOnly(idx) => {
-                if let Some(sel) = selection {
-                    if idx.range.start < sel.end && idx.range.end > sel.start && idx.range.end > idx.range.start {
-                        let color = theme.selection_color();
-                        let mut paint = Paint::default();
-                        paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
-                        if let Some(rect) =
-                            tiny_skia::Rect::from_xywh(idx.x, idx.y - scroll, idx.w.max(0.0), idx.h.max(0.0))
-                        {
-                            out.fill_rect(rect, &paint, Transform::identity(), None);
-                        }
+                let overlaps =
+                    |r: &std::ops::Range<usize>| idx.range.start < r.end && r.start < idx.range.end;
+                let color = selection
+                    .filter(|r| overlaps(r))
+                    .map(|_| theme.selection_color())
+                    .or(current
+                        .filter(|r| overlaps(r))
+                        .map(|_| theme.find_current_color()))
+                    .or_else(|| {
+                        matches
+                            .iter()
+                            .any(overlaps)
+                            .then(|| theme.find_match_color())
+                    });
+                if let Some(color) = color {
+                    let mut paint = Paint::default();
+                    paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
+                    if let Some(rect) =
+                        tiny_skia::Rect::from_xywh(idx.x, idx.y - scroll, idx.w.max(0.0), idx.h.max(0.0))
+                    {
+                        out.fill_rect(rect, &paint, Transform::identity(), None);
                     }
                 }
             }
@@ -1926,7 +1938,8 @@ pub fn paint_highlights(
 /// Paint every part of one text run inside any of `ranges` behind its glyphs.
 /// Clusters are graphemes in visual order; adjacent highlighted clusters
 /// merge into one rectangle per line. One walk per line no matter how many
-/// ranges there are, so 10k find matches cost the same as one.
+/// ranges there are: the work is O(clusters · log ranges + lines), never
+/// O(ranges · clusters), so 10k find matches cost about the same as one.
 fn paint_matches(
     out: &mut Pixmap,
     text: &PlacedText,
@@ -2994,6 +3007,8 @@ impl NativeView {
             .iter()
             .find_map(|item| match item {
                 Placed::Text(t) if t.range.contains(&range.start) => Some(line_top(t, range.start)),
+                // A match in image alt text: reveal the image's box.
+                Placed::IndexOnly(i) if i.range.contains(&range.start) => Some(i.y),
                 _ => None,
             })
             .or_else(|| {
@@ -3162,32 +3177,53 @@ impl NativeView {
                 .text_layout(&counter, bar_w, 12.0, SANS, color(theme.quote), &[], 1.4)
                 .width()
         };
-        let query_w = (bar_w - pad * 3.0 - counter_w).max(40.0 * s);
+        let query_w = (bar_w - pad * 3.0 - counter_w).max(0.0);
         let brush = if find.query.is_empty() {
             color(theme.quote)
         } else {
             color(theme.fg)
         };
-        // The bar is one line: newlines show as spaces, and a long query shows
-        // its tail (where the caret is), like a scrolled input. Only the
-        // display is bounded - matching always uses the full query.
-        let display = if find.query.is_empty() {
+        // The bar is one line: newlines show as spaces and only the last
+        // MAX_BAR_QUERY_CHARS are considered, taken from the end backwards so
+        // the cost is O(1) in the query length (a query can be the whole
+        // document). Matching always uses the full query.
+        let mut tail: Vec<char> = find
+            .query
+            .chars()
+            .rev()
+            .take(MAX_BAR_QUERY_CHARS)
+            .collect();
+        tail.reverse();
+        let shown: String = if find.query.is_empty() {
             "Find…".to_string()
         } else {
-            find.query.replace('\n', " ")
+            tail.into_iter()
+                .map(|c| if c == '\n' { ' ' } else { c })
+                .collect()
         };
-        let skip = display.chars().count().saturating_sub(MAX_BAR_QUERY_CHARS);
-        let shown: String = display.chars().skip(skip).collect();
         let query = self
             .engine
             .text_layout(&shown, 1.0e6, 14.0, SANS, brush, &[], 1.4);
         let query_ink = query.width();
-        // Right-align an overflowing query so its end stays visible, and clip
-        // the glyphs to the query area.
-        let text_x = if query_ink <= query_w {
-            x0 + pad
+        // A Start-aligned line offset is zero for LTR but the full remaining
+        // width for RTL (the paragraph starts at the right edge), so anchor by
+        // the line's own offset instead of assuming x = 0.
+        let line = query.lines().next();
+        let offset = line.map_or(0.0, |l| l.metrics().offset);
+        let rtl = line.is_some_and(|l| l.runs().next().is_some_and(|r| r.is_rtl()));
+        let (area0, area1) = (x0 + pad, x0 + pad + query_w);
+        // Keep the logical end (the caret) visible: the right side for LTR,
+        // the left side for RTL, where the text runs right-to-left.
+        let (text_x, caret_x) = if rtl {
+            if query_ink <= query_w {
+                (area1 - query_ink - offset, area1 - query_ink)
+            } else {
+                (area0 - offset, area0)
+            }
+        } else if query_ink <= query_w {
+            (area0 - offset, area0 + query_ink)
         } else {
-            x0 + pad + query_w - query_ink
+            (area1 - query_ink - offset, area1)
         };
         let text_y = y0 + (bar_h - query.height()) / 2.0;
         let placed = PlacedText {
@@ -3197,16 +3233,9 @@ impl NativeView {
             range: 0..0,
             extent: (0.0, 0.0),
         };
-        paint_text(
-            out,
-            &placed,
-            0.0,
-            &mut self.cache,
-            Some((x0 + pad, x0 + pad + query_w)),
-        );
+        paint_text(out, &placed, 0.0, &mut self.cache, Some((area0, area1)));
         if !find.query.is_empty() {
-            // Caret after the query text, at the right edge when it overflows.
-            let caret_x = x0 + pad + query_ink.min(query_w);
+            // Caret at the logical end of the query.
             let mut caret = Paint::default();
             caret.set_color_rgba8(theme.fg[0], theme.fg[1], theme.fg[2], 255);
             if let Some(rect) = tiny_skia::Rect::from_xywh(caret_x + s, y0 + 9.0 * s, s, bar_h - 18.0 * s) {
@@ -4809,23 +4838,17 @@ mod tests {
             view.find_type(ch);
         }
         assert_eq!(view.find.as_ref().unwrap().matches.len(), 2);
-        view.set_document("gamma delta gamma\n", String::new());
-        // The stale ranges are gone immediately...
+        // The new document contains the query twice: the stale ranges are
+        // dropped, and the next paint must recompute them from the new text.
+        view.set_document("alpha one alpha two alpha\n", String::new());
         assert!(view.find.as_ref().unwrap().matches.is_empty());
-        // ...and the next paint recomputes them against the new text.
         let mut pixmap = Pixmap::new(1100, 750).unwrap();
         view.paint(&mut pixmap);
-        assert!(view.find.as_ref().unwrap().matches.is_empty());
-        for _ in 0.."alpha".len() {
-            view.find_backspace();
-        }
-        for ch in "gamma".chars() {
-            view.find_type(ch);
-        }
-        assert_eq!(view.find.as_ref().unwrap().matches.len(), 2);
+        let find = view.find.as_ref().unwrap();
+        assert_eq!(find.matches.len(), 3, "matches were not recomputed");
         let text = view.laid.as_ref().unwrap().text.clone();
-        for m in &view.find.as_ref().unwrap().matches {
-            assert_eq!(&text[m.clone()], "gamma");
+        for m in &find.matches {
+            assert_eq!(&text[m.clone()], "alpha");
         }
     }
 
@@ -4851,6 +4874,94 @@ mod tests {
         view.resize(900, 750);
         view.open_find();
         assert_eq!(view.find.as_ref().unwrap().query, text[start..start + 5]);
+    }
+
+    #[test]
+    fn rtl_queries_are_painted_in_the_find_bar() {
+        let mut view = NativeView::new(FIXTURE, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        view.open_find();
+        let ink = |p: &Pixmap| {
+            let mut n = 0;
+            for y in 12..46 {
+                for x in 748..1028 {
+                    let i = (y * 1100 + x) * 4;
+                    if p.data()[i] < 80 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        for ch in "abcde".chars() {
+            view.find_type(ch);
+        }
+        let mut latin = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut latin);
+        assert!(ink(&latin) > 24, "LTR query not painted ({})", ink(&latin));
+        for _ in 0..5 {
+            view.find_backspace();
+        }
+        for ch in "مرحبا".chars() {
+            view.find_type(ch);
+        }
+        let mut arabic = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut arabic);
+        // The caret alone is ~16 px; real glyph ink is much more.
+        assert!(ink(&arabic) > 24, "RTL query not painted ({})", ink(&arabic));
+    }
+
+    #[test]
+    fn find_highlights_matches_in_image_alt_text() {
+        let dir = std::env::temp_dir().join(format!("mdview-native-find-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut png = Pixmap::new(40, 20).unwrap();
+        png.fill(tiny_skia::Color::from_rgba8(200, 30, 30, 255));
+        png.save_png(dir.join("pic.png")).unwrap();
+        crate::grant_open_root(dir.to_str().unwrap());
+        let md = format!(
+            "{}![uniquealt](pic.png)\n",
+            "filler words that wrap across the window width. ".repeat(120) + "\n\n"
+        );
+        let mut view = NativeView::new(&md, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.base = Some(dir.to_str().unwrap().to_string());
+        view.layout();
+        let text = view.laid.as_ref().unwrap().text.clone();
+        let at = text.find("uniquealt").unwrap();
+        let range = at..at + "uniquealt".len();
+        // A match in alt text is a match over an index-only box: it paints as
+        // the whole box...
+        let mut plain = Pixmap::new(1100, 750).unwrap();
+        let mut found = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut plain);
+        view.open_find();
+        for ch in "uniquealt".chars() {
+            view.find_type(ch);
+        }
+        view.paint(&mut found);
+        let changed = plain
+            .data()
+            .chunks_exact(4)
+            .zip(found.data().chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed > 100, "image alt match not highlighted ({changed} px)");
+        // ...and reveals to the image, not to some later text run.
+        let idx_y = view
+            .laid
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Placed::IndexOnly(i) if i.range.contains(&range.start) => Some(i.y),
+                _ => None,
+            })
+            .unwrap();
+        let (top, bottom) = (view.scroll, view.scroll + view.height as f32);
+        assert!(idx_y >= top && idx_y <= bottom, "image at {idx_y} outside [{top}, {bottom}]");
     }
 
     #[test]
