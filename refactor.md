@@ -672,16 +672,17 @@ newlines included, so a multi-line selection can match itself), typing recompute
 reveals the current one, Backspace edits, Enter/Shift+Enter wrap next/previous, Escape closes it
 before the selection before the window. All matches paint in the accent at low alpha with the
 current one stronger, behind the glyphs and under the selection - one line walk per run with a
-binary search per cluster, so cost does not grow with the match count; index-only boxes (image alt
-text) highlight and reveal like text. The bar is an overlay card whose text is never part of the
+binary search per cluster, O(clusters · log matches) and independent of the match count; index-only
+boxes (image alt text) cull by viewport, binary-search their matches, highlight and reveal like
+text. The bar is an overlay card whose text is never part of the
 document index: it shows the last 512 chars taken from the end (O(1) in the query length), anchored
-by the line's own offset so RTL queries paint, with the caret at the logical end and glyphs clipped
-to the query area. Find matches are recomputed when the layout generation changes (document or
-resize). Tests: **168 native** (18 find tests: folding incl. σ/ς, ß and a ligature, a 2000-case
-randomized comparison against a brute-force definition, the cap, wrap navigation, seeding, reveal
-inside a multi-line paragraph, highlight pixels at a nonzero run offset, bar clipping and RTL
-query ink, image-alt highlight and reveal, document change, key handling), **110 default**; UI
-**156/156**.
+by the line's own offset and paragraph direction so RTL and mixed queries paint with the caret at
+the logical end, glyphs clipped to the query area. Find matches are recomputed when the layout
+generation changes (document or resize). Tests: **169 native** (21 find tests: folding incl. σ/ς,
+ß and a ligature, a 2000-case randomized comparison against a brute-force definition, the cap, wrap
+navigation, seeding, reveal inside a multi-line paragraph, highlight pixels at a nonzero run offset,
+bar clipping, RTL/LTR/mixed anchoring (bbox) and the anchor math, image-alt highlight and reveal,
+document change, key handling), **110 default**; UI **156/156**.
 
 Unicode corpus (`tools/unicode-parity.md`): Arabic, Hebrew, Sorani Kurdish, Persian, mixed bidi,
 Japanese, Chinese, Korean, Thai, Devanagari, Tamil, Khmer, combining marks, ZWJ emoji/flags/skin

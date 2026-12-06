@@ -1906,8 +1906,15 @@ pub fn paint_highlights(
             // find match over them is painted as the whole box, the strongest
             // layer winning: selection, then current match, then any match.
             Placed::IndexOnly(idx) => {
+                if idx.y + idx.h < top || idx.y > bottom {
+                    continue;
+                }
+                stats.items_visited += 1;
                 let overlaps =
                     |r: &std::ops::Range<usize>| idx.range.start < r.end && r.start < idx.range.end;
+                // Sorted matches: binary search, like the text path, so the
+                // cost never grows with the match count.
+                let k = matches.partition_point(|m| m.end <= idx.range.start);
                 let color = selection
                     .filter(|r| overlaps(r))
                     .map(|_| theme.selection_color())
@@ -1916,9 +1923,9 @@ pub fn paint_highlights(
                         .map(|_| theme.find_current_color()))
                     .or_else(|| {
                         matches
-                            .iter()
-                            .any(overlaps)
-                            .then(|| theme.find_match_color())
+                            .get(k)
+                            .filter(|m| m.start < idx.range.end)
+                            .map(|_| theme.find_match_color())
                     });
                 if let Some(color) = color {
                     let mut paint = Paint::default();
@@ -2036,6 +2043,33 @@ fn fill_span(out: &mut Pixmap, paint: &Paint, x0: f32, x1: f32, y: f32, h: f32) 
     if let Some(rect) = tiny_skia::Rect::from_xywh(x0, y, x1 - x0, h) {
         out.fill_rect(rect, paint, Transform::identity(), None);
     }
+}
+
+/// Where the find query line and its caret go inside the query area
+/// `[area.0, area.1]`: `offset` is the line's alignment offset, `width` its
+/// advance and `caret_layout` the layout x of the logical end. A short query
+/// hugs its natural side (left for LTR, right for RTL); an overflowing one is
+/// anchored by the caret so the logical end stays visible. Returns
+/// `(text_x, caret_x)`.
+fn find_bar_anchor(
+    offset: f32,
+    width: f32,
+    caret_layout: f32,
+    area: (f32, f32),
+    rtl: bool,
+) -> (f32, f32) {
+    let text_x = if width <= area.1 - area.0 {
+        if rtl {
+            area.1 - width - offset
+        } else {
+            area.0 - offset
+        }
+    } else if rtl {
+        area.0 - caret_layout
+    } else {
+        area.1 - caret_layout
+    };
+    (text_x, text_x + caret_layout)
 }
 
 /// Paint one text block, returning the glyphs actually drawn. Lines outside
@@ -3207,24 +3241,31 @@ impl NativeView {
         let query_ink = query.width();
         // A Start-aligned line offset is zero for LTR but the full remaining
         // width for RTL (the paragraph starts at the right edge), so anchor by
-        // the line's own offset instead of assuming x = 0.
+        // the line's own offset instead of assuming x = 0. The base direction
+        // is the paragraph's, not the first visual run's: a base-RTL query
+        // ending in Latin has an LTR run leftmost.
         let line = query.lines().next();
         let offset = line.map_or(0.0, |l| l.metrics().offset);
-        let rtl = line.is_some_and(|l| l.runs().next().is_some_and(|r| r.is_rtl()));
-        let (area0, area1) = (x0 + pad, x0 + pad + query_w);
-        // Keep the logical end (the caret) visible: the right side for LTR,
-        // the left side for RTL, where the text runs right-to-left.
-        let (text_x, caret_x) = if rtl {
-            if query_ink <= query_w {
-                (area1 - query_ink - offset, area1 - query_ink)
-            } else {
-                (area0 - offset, area0)
+        let rtl = query.is_rtl();
+        // The caret is the logical end: the trailing edge of the run holding
+        // the last logical char - the right edge of an LTR run, the left edge
+        // of an RTL one - in layout coordinates.
+        let caret_layout = line.map_or(0.0, |l| {
+            let mut pen = l.metrics().offset + l.metrics().inline_min_coord;
+            let mut last_end = 0;
+            let mut caret = pen;
+            for run in l.runs() {
+                let span = (pen, pen + run.advance());
+                if run.text_range().end >= last_end {
+                    last_end = run.text_range().end;
+                    caret = if run.is_rtl() { span.0 } else { span.1 };
+                }
+                pen = span.1;
             }
-        } else if query_ink <= query_w {
-            (area0 - offset, area0 + query_ink)
-        } else {
-            (area1 - query_ink - offset, area1)
-        };
+            caret
+        });
+        let (area0, area1) = (x0 + pad, x0 + pad + query_w);
+        let (text_x, caret_x) = find_bar_anchor(offset, query_ink, caret_layout, (area0, area1), rtl);
         let text_y = y0 + (bar_h - query.height()) / 2.0;
         let placed = PlacedText {
             x: text_x,
@@ -4877,29 +4918,49 @@ mod tests {
     }
 
     #[test]
+    fn find_bar_anchor_keeps_the_caret_visible() {
+        let area = (100.0, 400.0);
+        // Short LTR: left-aligned, caret after the text.
+        assert_eq!(find_bar_anchor(0.0, 80.0, 80.0, area, false), (100.0, 180.0));
+        // Short RTL: the line is right-aligned (offset 200 in a 280 wide
+        // layout) and the caret is the logical end, the text's left edge.
+        assert_eq!(find_bar_anchor(200.0, 80.0, 200.0, area, true), (120.0, 320.0));
+        // Overflowing LTR: the caret anchors at the right edge, the visible
+        // window is the tail.
+        assert_eq!(find_bar_anchor(0.0, 900.0, 640.0, area, false), (-240.0, 400.0));
+        // Overflowing RTL whose last logical run is LTR: the paragraph is RTL,
+        // so the caret anchors at the left edge even though the leftmost
+        // visual run reads LTR.
+        assert_eq!(find_bar_anchor(0.0, 900.0, 40.0, area, true), (60.0, 100.0));
+    }
+
+    #[test]
     fn rtl_queries_are_painted_in_the_find_bar() {
         let mut view = NativeView::new(FIXTURE, String::new(), (250, 247, 241, 255));
         view.resize(1100, 750);
         view.layout();
         view.open_find();
-        let ink = |p: &Pixmap| {
-            let mut n = 0;
+        // The horizontal ink extent inside the query area (x 748..1028).
+        let bbox = |p: &Pixmap| {
+            let (mut lo, mut hi) = (usize::MAX, 0);
             for y in 12..46 {
                 for x in 748..1028 {
                     let i = (y * 1100 + x) * 4;
                     if p.data()[i] < 80 {
-                        n += 1;
+                        lo = lo.min(x);
+                        hi = hi.max(x);
                     }
                 }
             }
-            n
+            (lo, hi)
         };
         for ch in "abcde".chars() {
             view.find_type(ch);
         }
         let mut latin = Pixmap::new(1100, 750).unwrap();
         view.paint(&mut latin);
-        assert!(ink(&latin) > 24, "LTR query not painted ({})", ink(&latin));
+        let (lo, hi) = bbox(&latin);
+        assert!(lo <= 752 && hi < 900, "LTR query not left-aligned: {lo}..{hi}");
         for _ in 0..5 {
             view.find_backspace();
         }
@@ -4908,8 +4969,23 @@ mod tests {
         }
         let mut arabic = Pixmap::new(1100, 750).unwrap();
         view.paint(&mut arabic);
-        // The caret alone is ~16 px; real glyph ink is much more.
-        assert!(ink(&arabic) > 24, "RTL query not painted ({})", ink(&arabic));
+        let (arabic_lo, hi) = bbox(&arabic);
+        assert!(hi >= 1000, "RTL query not right-aligned: {arabic_lo}..{hi}");
+        assert!(arabic_lo > 950, "RTL query too wide or misplaced: {arabic_lo}..{hi}");
+        // Base-RTL query ending in Latin: the leftmost visual run is LTR and
+        // must not flip the anchoring.
+        for _ in 0..5 {
+            view.find_backspace();
+        }
+        for ch in "مرحبا abc".chars() {
+            view.find_type(ch);
+        }
+        let mut mixed = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut mixed);
+        let (lo, hi) = bbox(&mixed);
+        assert!(hi >= 1000, "mixed RTL query not right-anchored: {lo}..{hi}");
+        // Wider than the Arabic-only query, extending further left.
+        assert!(lo + 10 < arabic_lo, "mixed RTL query too narrow: {lo} vs {arabic_lo}");
     }
 
     #[test]
@@ -4931,37 +5007,52 @@ mod tests {
         let text = view.laid.as_ref().unwrap().text.clone();
         let at = text.find("uniquealt").unwrap();
         let range = at..at + "uniquealt".len();
-        // A match in alt text is a match over an index-only box: it paints as
-        // the whole box...
-        let mut plain = Pixmap::new(1100, 750).unwrap();
-        let mut found = Pixmap::new(1100, 750).unwrap();
-        view.paint(&mut plain);
-        view.open_find();
-        for ch in "uniquealt".chars() {
-            view.find_type(ch);
-        }
-        view.paint(&mut found);
-        let changed = plain
-            .data()
-            .chunks_exact(4)
-            .zip(found.data().chunks_exact(4))
-            .filter(|(a, b)| a != b)
-            .count();
-        assert!(changed > 100, "image alt match not highlighted ({changed} px)");
-        // ...and reveals to the image, not to some later text run.
-        let idx_y = view
+        // The image's index-only box, before find moves the viewport.
+        let (bx, by, bw, bh) = view
             .laid
             .as_ref()
             .unwrap()
             .items
             .iter()
             .find_map(|item| match item {
-                Placed::IndexOnly(i) if i.range.contains(&range.start) => Some(i.y),
+                Placed::IndexOnly(i) if i.range.contains(&range.start) => Some((i.x, i.y, i.w, i.h)),
                 _ => None,
             })
             .unwrap();
-        let (top, bottom) = (view.scroll, view.scroll + view.height as f32);
-        assert!(idx_y >= top && idx_y <= bottom, "image at {idx_y} outside [{top}, {bottom}]");
+        view.open_find();
+        for ch in "uniquealt".chars() {
+            view.find_type(ch);
+        }
+        let scroll = view.scroll;
+        let mut found = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut found);
+        // The reference: the same viewport with find closed, so the only
+        // possible difference is the highlight itself.
+        view.close_find();
+        view.scroll = scroll;
+        let mut plain = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut plain);
+        // A match in alt text is a match over an index-only box: it paints as
+        // the whole box...
+        let (x0, x1) = (bx.max(0.0) as usize, ((bx + bw).min(1100.0)).max(0.0) as usize);
+        let (y0, y1) = (
+            (by - scroll).max(0.0) as usize,
+            ((by - scroll + bh).min(750.0)).max(0.0) as usize,
+        );
+        assert!(x1 > x0 && y1 > y0, "image box is empty: {bx},{by} {bw}x{bh}");
+        let mut changed = 0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * 1100 + x) * 4;
+                if plain.data()[i..i + 4] != found.data()[i..i + 4] {
+                    changed += 1;
+                }
+            }
+        }
+        assert!(changed > 100, "image alt match not highlighted ({changed} px)");
+        // ...and reveals to the image, not to some later text run.
+        let (top, bottom) = (scroll, scroll + view.height as f32);
+        assert!(by >= top && by <= bottom, "image at {by} outside [{top}, {bottom}]");
     }
 
     #[test]
