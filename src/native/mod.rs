@@ -431,9 +431,39 @@ impl Engine {
         line_height: f32,
         align: Alignment,
     ) -> Layout<Brush> {
+        self.text_layout_full(
+            text,
+            width,
+            base_size,
+            family,
+            brush,
+            styles,
+            line_height,
+            align,
+            parley::BaseDirection::Auto,
+        )
+    }
+
+    /// `text_layout_at` with an explicit paragraph base direction (table cells
+    /// inherit `direction: ltr` from the app's CSS, so their base is LTR even
+    /// for Arabic-only text).
+    #[allow(clippy::too_many_arguments)]
+    fn text_layout_full(
+        &mut self,
+        text: &str,
+        width: f32,
+        base_size: f32,
+        family: &str,
+        brush: Brush,
+        styles: &[StyleRun],
+        line_height: f32,
+        align: Alignment,
+        base: parley::BaseDirection,
+    ) -> Layout<Brush> {
         let mut builder = self
             .layout_cx
             .ranged_builder(&mut self.font_cx, text, self.scale, true);
+        builder.set_base_direction(base);
         builder.push_default(StyleProperty::FontFamily(FontFamily::Source(family.into())));
         builder.push_default(StyleProperty::FontSize(base_size));
         builder.push_default(StyleProperty::LineHeight(
@@ -848,11 +878,16 @@ fn cell_display(flat: &FlatInline, header: bool) -> (String, Vec<StyleRun>) {
 }
 
 /// A markdown table column's CSS `text-align` as a parley line alignment.
+///
+/// CSS is physical: `text-align: right` puts the line at the right edge even
+/// when the cell text is RTL. Parley's `Start`/`End` follow the paragraph
+/// direction, so they are wrong here - the app's cells are `direction: ltr`
+/// and the alignment is Left/Center/Right.
 fn table_alignment(a: Option<&pulldown_cmark::Alignment>) -> Alignment {
     match a {
         Some(pulldown_cmark::Alignment::Center) => Alignment::Center,
-        Some(pulldown_cmark::Alignment::Right) => Alignment::End,
-        _ => Alignment::Start,
+        Some(pulldown_cmark::Alignment::Right) => Alignment::Right,
+        _ => Alignment::Left,
     }
 }
 
@@ -1583,7 +1618,7 @@ impl<'a> Cursor<'a> {
             let avail = wrap.get(i).copied().unwrap_or(wrap[0]);
             let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
             let (text, styles) = cell_display(&flat, header);
-            let layout = self.engine.text_layout_at(
+            let layout = self.engine.text_layout_full(
                 &text,
                 avail,
                 size,
@@ -1592,6 +1627,9 @@ impl<'a> Cursor<'a> {
                 &styles,
                 1.68,
                 table_alignment(aligns.get(i)),
+                // The cell inherits `direction: ltr`, so an Arabic-only cell
+                // is an RTL run in an LTR paragraph, exactly as in the WebView.
+                parley::BaseDirection::Ltr,
             );
             // `th,td{ padding:9px 16px }`; the line box keeps the cell font's
             // strut even when the only inline is smaller (e.g. code).
@@ -1633,7 +1671,7 @@ impl<'a> Cursor<'a> {
             let avail = wrap.get(i).copied().unwrap_or(wrap[0]);
             let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
             let (text, styles) = cell_display(&flat, header);
-            let layout = self.engine.text_layout_at(
+            let layout = self.engine.text_layout_full(
                 &text,
                 avail,
                 // `thead th{ font-size:.8em }`
@@ -1644,6 +1682,9 @@ impl<'a> Cursor<'a> {
                 &styles,
                 1.68,
                 table_alignment(aligns.get(i)),
+                // The cell inherits `direction: ltr`, so an Arabic-only cell
+                // is an RTL run in an LTR paragraph, exactly as in the WebView.
+                parley::BaseDirection::Ltr,
             );
             let size = if header { 16.5 * 0.86 * 0.8 } else { 16.5 * 0.86 };
             let h = strut_height(&layout, size * 1.68);
@@ -5855,28 +5896,60 @@ mod tests {
     fn table_columns_honour_their_alignment() {
         // `:--`, `:-:` and `--:` reach the cells as text-align. Identical
         // columns make the available widths equal, so the offsets are
-        // comparable: left 0, centre half, right full.
-        let document = Document::parse("| mmm | mmm | mmm |\n|:--|:-:|--:|\n| mmm | mmm | mmm |\n");
+        // comparable: left 0, centre half, right full. CSS text-align is
+        // physical and the cell is LTR-based, so the same holds for RTL text.
         let theme = Theme::light();
+        for word in ["mmm", "عربي"] {
+            let md =
+                format!("| {word} | {word} | {word} |\n|:--|:-:|--:|\n| {word} | {word} | {word} |\n");
+            let document = Document::parse(&md);
+            let laid = Engine::new().layout(&document, 788.0, 1.0, None, &theme);
+            let cells: Vec<&PlacedText> = laid
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Placed::Text(t) => Some(t),
+                    _ => None,
+                })
+                .take(3)
+                .collect();
+            let offsets: Vec<f32> = cells
+                .iter()
+                .map(|t| t.layout.lines().next().unwrap().metrics().offset)
+                .collect();
+            assert_eq!(offsets.len(), 3);
+            assert!(offsets[0].abs() < 0.1, "{word}: left column offset {}", offsets[0]);
+            assert!(offsets[2] > 1.0, "{word}: right column not right-aligned: {}", offsets[2]);
+            assert!(
+                (offsets[1] - offsets[2] / 2.0).abs() < 0.1,
+                "{word}: centre {} is not half of right {}",
+                offsets[1],
+                offsets[2]
+            );
+        }
+        // The cell's base direction is the CSS one (ltr), not the text's:
+        // mixed content keeps its logical start at the left.
+        let document = Document::parse("| عربي abc |\n|---|\n| x |\n");
         let laid = Engine::new().layout(&document, 788.0, 1.0, None, &theme);
-        let offsets: Vec<f32> = laid
+        let header = laid
             .items
             .iter()
-            .filter_map(|i| match i {
-                Placed::Text(t) => Some(t.layout.lines().next().unwrap().metrics().offset),
+            .find_map(|i| match i {
+                Placed::Text(t) => Some(t),
                 _ => None,
             })
-            .take(3)
-            .collect();
-        assert_eq!(offsets.len(), 3);
-        assert!(offsets[0].abs() < 0.1, "left column offset {}", offsets[0]);
-        assert!(offsets[2] > 1.0, "right column not right-aligned: {}", offsets[2]);
-        assert!(
-            (offsets[1] - offsets[2] / 2.0).abs() < 0.1,
-            "centre {} is not half of right {}",
-            offsets[1],
-            offsets[2]
-        );
+            .unwrap();
+        let first_run_start = header
+            .layout
+            .lines()
+            .next()
+            .unwrap()
+            .runs()
+            .next()
+            .unwrap()
+            .text_range()
+            .start;
+        assert_eq!(first_run_start, 0, "cell base direction is not LTR");
     }
 
     #[test]
