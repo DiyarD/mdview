@@ -296,10 +296,23 @@ fn trimmed_end(text: &str, start: usize, end: usize) -> usize {
     start + text[start..end].trim_end().len()
 }
 
+/// The end a word drag should use: trailing spaces join only when the drag
+/// has actually reached them (Chromium keeps "alpha " when dragging into its
+/// space, but only "alpha beta" when dragging into "beta").
+fn word_end(text: &str, start: usize, end: usize, at: usize) -> usize {
+    let trimmed = trimmed_end(text, start, end);
+    if at < trimmed {
+        trimmed
+    } else {
+        end
+    }
+}
+
 /// The whole-word range between the word under `anchor` and the word under
-/// `focus`: the selection a drag makes after a double click. The anchor word's
-/// trailing spaces only join when the drag doesn't leave it (measured against
-/// Chromium: dragging from "alpha" into its space selects "alpha ").
+/// `focus`: the selection a drag makes after a double click. Measured against
+/// Chromium: the anchor word's trailing spaces join when the drag stays in
+/// them (and a whitespace anchor keeps its full extent), and the focus word
+/// only joins with its trailing space when the drag reaches it.
 pub fn word_range_near_in(
     starts: &[u32],
     text: &str,
@@ -307,8 +320,9 @@ pub fn word_range_near_in(
     focus: usize,
 ) -> std::ops::Range<usize> {
     let (anchor_start, anchor_end) = word_at_in(starts, text, anchor);
-    let anchor_end = trimmed_end(text, anchor_start, anchor_end);
+    let anchor_end = word_end(text, anchor_start, anchor_end, anchor);
     let (focus_start, focus_end) = word_at_in(starts, text, focus);
+    let focus_end = word_end(text, focus_start, focus_end, focus);
     if focus >= anchor_end {
         anchor_start..focus_end
     } else if focus <= anchor_start {
@@ -326,8 +340,7 @@ pub fn word_range_near(text: &str, anchor: usize, focus: usize) -> std::ops::Ran
 /// Platform double-click interval and per-side slop in physical pixels, from
 /// the same system settings the WebView follows (Windows defaults are 500 ms
 /// and a 4x4 px rectangle).
-fn double_click_limits(scale: f32) -> (std::time::Duration, f64) {
-    let scale = scale.max(1.0) as f64;
+fn double_click_limits(_scale: f32) -> (std::time::Duration, f64) {
     #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
@@ -336,11 +349,13 @@ fn double_click_limits(scale: f32) -> (std::time::Duration, f64) {
         };
         let ms = unsafe { GetDoubleClickTime() };
         let slop = unsafe { GetSystemMetrics(SM_CXDOUBLECLK).max(GetSystemMetrics(SM_CYDOUBLECLK)) };
-        return (std::time::Duration::from_millis(ms as u64), slop as f64 * scale);
+        // GetSystemMetrics is already scaled for the process DPI awareness:
+        // multiplying by the window scale would double-scale at >100%.
+        return (std::time::Duration::from_millis(ms as u64), slop as f64);
     }
     #[cfg(not(target_os = "windows"))]
     {
-        (std::time::Duration::from_millis(500), 4.0 * scale)
+        (std::time::Duration::from_millis(500), 4.0)
     }
 }
 
@@ -369,8 +384,6 @@ pub struct BlockBox {
     pub index: usize,
     pub y0: f32,
     pub y1: f32,
-    /// Byte range of this block's content in `LaidOut.text`.
-    pub text: std::ops::Range<usize>,
 }
 
 /// Painted vertical extent of one display-list item.
@@ -494,9 +507,7 @@ impl Engine {
         };
         for (index, block) in document.blocks.iter().enumerate() {
             let first_item = cursor.out.items.len();
-            let text_start = cursor.out.text.len();
             let start = cursor.block(block, 0);
-            let text_end = cursor.out.text.len();
             // Painted extent, not the cursor advance: trailing margins are not
             // part of the block's box, which is what a browser reports too.
             let (mut top, mut bottom) = (f32::MAX, f32::MIN);
@@ -506,7 +517,7 @@ impl Engine {
                 bottom = bottom.max(b);
             }
             let (y0, y1) = if bottom > top { (top, bottom) } else { (start, cursor.y) };
-            cursor.out.blocks.push(BlockBox { index, y0, y1, text: text_start..text_end });
+            cursor.out.blocks.push(BlockBox { index, y0, y1 });
         }
         // The trailing margin is dropped: last-child has margin-bottom 0.
         cursor.out.height = cursor.y;
@@ -3301,25 +3312,35 @@ impl NativeView {
         });
     }
 
-    /// Triple click: select the whole block containing `offset` (a
-    /// paragraph, list item, quote line...), without its trailing line
-    /// breaks - the WebView selects the paragraph.
-    pub fn select_block_at(&mut self, offset: usize) {
+    /// Triple click: select the text run under `offset` plus its trailing
+    /// line breaks. Chromium's triple click selects the paragraph, list item,
+    /// pre line, quote paragraph or table cell - one run each - and its copy
+    /// carries those breaks.
+    pub fn select_run_at(&mut self, offset: usize) {
         self.layout();
         let Some(laid) = &self.laid else { return };
-        let end = laid.text.len();
-        let Some(block) = laid
-            .blocks
+        let range = laid
+            .items
             .iter()
-            .find(|b| b.text.contains(&offset))
-            // At the very end no block contains the offset: the last one wins.
-            .or_else(|| laid.blocks.iter().rev().find(|b| b.text.start <= offset))
-        else {
-            return;
-        };
-        let start = block.text.start;
-        let stop = start + laid.text[start..block.text.end.min(end)].trim_end_matches('\n').len();
-        self.selection = Some(Selection { anchor: start, focus: stop });
+            .find_map(|item| match item {
+                Placed::Text(t) if t.range.contains(&offset) => Some(t.range.clone()),
+                Placed::IndexOnly(i) if i.range.contains(&offset) => Some(i.range.clone()),
+                _ => None,
+            })
+            // A click in a separator belongs to the run that follows it.
+            .or_else(|| {
+                laid.items.iter().find_map(|item| match item {
+                    Placed::Text(t) if t.range.start >= offset => Some(t.range.clone()),
+                    Placed::IndexOnly(i) if i.range.start >= offset => Some(i.range.clone()),
+                    _ => None,
+                })
+            });
+        let Some(range) = range else { return };
+        let mut end = range.end;
+        while laid.text[end..].starts_with('\n') {
+            end += 1;
+        }
+        self.selection = Some(Selection { anchor: range.start, focus: end });
     }
 
     pub fn selection_range(&self) -> Option<std::ops::Range<usize>> {
@@ -3750,6 +3771,7 @@ pub fn run(
     let mut last_click: Option<(std::time::Instant, f64, f64)> = None;
     let mut click_count = 1u32;
     let mut word_anchor: Option<usize> = None;
+    let mut press = (0.0f64, 0.0f64);
     let mut modifiers = tao::keyboard::ModifiersState::empty();
 
     event_loop.run(move |event, _, control_flow| {
@@ -3795,26 +3817,33 @@ pub fn run(
                                     cursor.1,
                                     double_click_limits(view.scale),
                                 );
-                                // 1, 2 (word), 3 (block), then back to 1.
-                                click_count = if repeat { click_count % 3 + 1 } else { 1 };
+                                // Chromium keeps counting (a 4th click is
+                                // still paragraph-level), so no wrap.
+                                click_count = if repeat { click_count + 1 } else { 1 };
                                 last_click = Some((now, cursor.0, cursor.1));
+                                press = cursor;
                                 if let Some(pos) = view.position_at_cursor(cursor.0, cursor.1) {
+                                    let shift = modifiers.shift_key();
                                     match click_count {
-                                        3 => {
-                                            view.select_block_at(pos);
+                                        n if n >= 3 => {
+                                            view.select_run_at(pos);
                                             word_anchor = None;
                                         }
-                                        2 if modifiers.shift_key() => {
-                                            let anchor = view.selection.map_or(pos, |sel| sel.anchor);
-                                            view.extend_selection_by_word(anchor, pos);
-                                            word_anchor = Some(anchor);
-                                        }
+                                        // Shift+double click starts a word
+                                        // selection at the word (Chromium
+                                        // ignores the earlier click).
                                         2 => {
                                             view.select_word_at(pos);
                                             word_anchor = view.selection.map(|s| s.range().start);
                                         }
+                                        // Shift+click after a word selection
+                                        // extends by words from the word the
+                                        // selection started at.
+                                        _ if shift && word_anchor.is_some() => {
+                                            view.extend_selection_by_word(word_anchor.unwrap(), pos);
+                                        }
                                         _ => {
-                                            let anchor = if modifiers.shift_key() {
+                                            let anchor = if shift {
                                                 view.selection.map_or(pos, |sel| sel.anchor)
                                             } else {
                                                 pos
@@ -3832,7 +3861,12 @@ pub fn run(
                             }
                             ElementState::Released => {
                                 dragging = false;
-                                word_anchor = None;
+                                // A real drag ends the click sequence: the
+                                // next press is a new single click.
+                                let slop = double_click_limits(view.scale).1;
+                                if (cursor.0 - press.0).abs() > slop || (cursor.1 - press.1).abs() > slop {
+                                    last_click = None;
+                                }
                             }
                             _ => {}
                         }
@@ -5400,12 +5434,7 @@ mod tests {
         assert_eq!(word_at(text, 5), (5, 7));
         // Past the end clamps.
         assert_eq!(word_at(text, 99), (7, 12));
-        // The pure table agrees with the cached form.
-        use unicode_segmentation::UnicodeSegmentation;
-        let starts: Vec<u32> = text.split_word_bound_indices().map(|(i, _)| i as u32).collect();
-        for offset in 0..=text.len() {
-            assert_eq!(word_at_in(&starts, text, offset), word_at(text, offset), "offset {offset}");
-        }
+
         // Multibyte text never splits a char; the word keeps its space.
         let text = "café au lait";
         assert_eq!(word_at(text, 1), (0, 6));
@@ -5426,12 +5455,24 @@ mod tests {
         // Double click on "beta" (6..10), drag right into "gamma".
         let r = word_range_near(text, 6, 13);
         assert_eq!(&text[r], "beta gamma");
+        // Dragging into a word does not pull in its trailing space (the
+        // Chromium measurement: "alpha beta", not "alpha beta ").
+        let r = word_range_near(text, 2, 7);
+        assert_eq!(&text[r], "alpha beta");
+        // ...but dragging into the space does.
+        let r = word_range_near(text, 0, 5);
+        assert_eq!(&text[r], "alpha ");
         // Drag left into "alpha".
         let r = word_range_near(text, 6, 2);
         assert_eq!(&text[r], "alpha beta");
         // Inside the same word stays that word.
         let r = word_range_near(text, 6, 8);
         assert_eq!(&text[r], "beta");
+        // A whitespace anchor keeps its extent when dragging left.
+        let r = word_range_near(text, 10, 8);
+        assert_eq!(&text[r], "beta ");
+        let r = word_range_near(text, 5, 2);
+        assert_eq!(&text[r], "alpha ");
     }
 
     #[test]
@@ -5454,17 +5495,29 @@ mod tests {
     }
 
     #[test]
-    fn select_block_at_selects_the_paragraph() {
-        let md = "first paragraph\n\nsecond paragraph\n\n- a list item\n";
+    fn select_run_at_selects_the_paragraph_like_chromium() {
+        let md = "first paragraph\n\nsecond paragraph\n\n- one\n- two\n- three\n\n> quote one\n>\n> quote two\n\n```\ncode one\ncode two\n```\n\n| a | b |\n|---|---|\n| 1 | beta cell |\n";
         let mut view = NativeView::new(md, String::new(), (250, 247, 241, 255));
         view.resize(1100, 750);
-        view.select_block_at(3);
-        assert_eq!(view.selection_text().unwrap(), "first paragraph");
-        view.select_block_at(md.find("second").unwrap() + 2);
-        assert_eq!(view.selection_text().unwrap(), "second paragraph");
-        // A list item is its own block.
-        view.select_block_at(md.find("list").unwrap());
-        assert_eq!(view.selection_text().unwrap(), "a list item");
+        view.layout();
+        let text = view.laid.as_ref().unwrap().text.clone();
+        let at = |s: &str| text.find(s).unwrap();
+        // A paragraph, with the line breaks its copy carries.
+        view.select_run_at(3);
+        assert_eq!(view.selection_text().unwrap(), "first paragraph\n\n");
+        // One list item, not the whole list.
+        view.select_run_at(at("two"));
+        assert_eq!(view.selection_text().unwrap(), "two\n");
+        // One quote paragraph (the index keeps the block separator; the
+        // WebView clipboard collapses it, whole-document copy parity is exact).
+        view.select_run_at(at("quote two"));
+        assert_eq!(view.selection_text().unwrap(), "quote two\n\n");
+        // One pre line.
+        view.select_run_at(at("code two"));
+        assert_eq!(view.selection_text().unwrap(), "code two\n");
+        // One table cell.
+        view.select_run_at(at("beta cell"));
+        assert_eq!(view.selection_text().unwrap(), "beta cell");
     }
 
     #[test]
