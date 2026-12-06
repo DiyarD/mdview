@@ -659,8 +659,25 @@ when selected); and the trailing separator is trimmed. Math and Mermaid are stri
 input by the parity tool because they are Phase 7 placeholders in the native renderer - the
 exclusion happens on the shared input, so any real difference still fails.
 
-Still open for the Phase 5 exit: the find bar with highlight-all, annotations and re-anchoring,
-double-click word selection, drag auto-scroll, and keyboard caret movement.
+Still open for the Phase 5 exit: annotations and re-anchoring, double-click word selection, drag
+auto-scroll, and keyboard caret movement.
+
+**Find bar (2026-12-06).** Native find over the same text index: matching uses Unicode
+full case folding (a 297-entry table for the code points whose fold differs from lowercase -
+`ß`→`ss`, final sigma→sigma, ligatures) and Knuth-Morris-Pratt over the folded chars, so the scan
+is linear with no backtracking on repetitive text and memory stays O(needle) via a ring of the last
+needle folded chars. Matches cover whole original chars (ranges are never empty), are
+non-overlapping and capped at 10k. Ctrl/Cmd+F opens it (seeded with the exact selection slice,
+newlines included, so a multi-line selection can match itself), typing recomputes matches and
+reveals the current one, Backspace edits, Enter/Shift+Enter wrap next/previous, Escape closes it
+before the selection before the window. All matches paint in the accent at low alpha with the
+current one stronger, behind the glyphs and under the selection - one line walk per run regardless
+of match count; the bar is an overlay card whose text is never part of the document index, and a
+long query shows its clipped tail. Find matches are recomputed when the layout generation changes
+(document or resize). Tests: **166 native** (16 find tests: folding incl. σ/ς and ß, a 2000-case
+randomized comparison against a brute-force definition, the cap, wrap navigation, seeding,
+reveal inside a multi-line paragraph, highlight pixels at a nonzero run offset, bar clipping,
+document change, key handling), **110 default**; UI **156/156**.
 
 Unicode corpus (`tools/unicode-parity.md`): Arabic, Hebrew, Sorani Kurdish, Persian, mixed bidi,
 Japanese, Chinese, Korean, Thai, Devanagari, Tamil, Khmer, combining marks, ZWJ emoji/flags/skin

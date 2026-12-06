@@ -1862,22 +1862,19 @@ pub fn paint_highlights(
                 // Matches first (weak), then the current match (strong), then
                 // the selection on top - the browser's stacking.
                 if !matches.is_empty() {
-                    let color = theme.find_match_color();
                     let first = matches.partition_point(|m| m.end <= t.range.start);
-                    for m in &matches[first..] {
-                        if m.start >= t.range.end {
-                            break;
-                        }
-                        paint_range(out, t, m, scroll, color);
-                    }
+                    let last = first + matches[first..].partition_point(|m| m.start < t.range.end);
+                    paint_matches(out, t, &matches[first..last], scroll, theme.find_match_color());
                 }
                 if let Some(cur) = current {
-                    paint_range(out, t, cur, scroll, theme.find_current_color());
+                    let cur = std::slice::from_ref(cur);
+                    paint_matches(out, t, cur, scroll, theme.find_current_color());
                 }
                 if let Some(sel) = selection {
-                    paint_range(out, t, sel, scroll, theme.selection_color());
+                    let sel = std::slice::from_ref(sel);
+                    paint_matches(out, t, sel, scroll, theme.selection_color());
                 }
-                stats.glyphs_painted += paint_text(out, t, scroll, cache);
+                stats.glyphs_painted += paint_text(out, t, scroll, cache, None);
             }
             Placed::Image(img) => {
                 if img.y + img.h < top || img.y > bottom {
@@ -1926,19 +1923,22 @@ pub fn paint_highlights(
     stats
 }
 
-/// Paint the part of one text run inside `range` behind its glyphs. Clusters
-/// are graphemes in visual order; adjacent selected clusters merge into one
-/// rectangle per line.
-fn paint_range(
+/// Paint every part of one text run inside any of `ranges` behind its glyphs.
+/// Clusters are graphemes in visual order; adjacent highlighted clusters
+/// merge into one rectangle per line. One walk per line no matter how many
+/// ranges there are, so 10k find matches cost the same as one.
+fn paint_matches(
     out: &mut Pixmap,
     text: &PlacedText,
-    range: &std::ops::Range<usize>,
+    ranges: &[std::ops::Range<usize>],
     scroll: f32,
     color: [u8; 4],
 ) {
-    if range.is_empty() || text.range.end < range.start || range.end < text.range.start {
+    let first = ranges.partition_point(|r| r.end <= text.range.start);
+    if first == ranges.len() || ranges[first].start >= text.range.end {
         return;
     }
+    let ranges = &ranges[first..];
     let mut paint = Paint::default();
     paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
     let viewport = out.height() as f32;
@@ -1964,7 +1964,11 @@ fn paint_range(
                     text.range.start + cluster_range.start,
                     text.range.start + cluster_range.end,
                 );
-                if start < range.end && end > range.start && end > start {
+                // Sorted, disjoint ranges: a binary search per cluster keeps
+                // the walk independent of how many ranges there are.
+                let k = ranges.partition_point(|r| r.end <= start);
+                let hit = end > start && ranges.get(k).is_some_and(|r| r.start < end);
+                if hit {
                     if let Some((s, e)) = merge_span(&mut span, x0, x1, start..end) {
                         fill_span(out, &paint, text.x + s, text.x + e, top, height);
                     }
@@ -2023,8 +2027,15 @@ fn fill_span(out: &mut Pixmap, paint: &Paint, x0: f32, x1: f32, y: f32, h: f32) 
 
 /// Paint one text block, returning the glyphs actually drawn. Lines outside
 /// the viewport are skipped before their items are walked, so one enormous
-/// paragraph costs the viewport, not the paragraph.
-fn paint_text(out: &mut Pixmap, text: &PlacedText, scroll: f32, cache: &mut GlyphCache) -> usize {
+/// paragraph costs the viewport, not the paragraph. `clip` limits painting to
+/// an x-range (the find bar shows the tail of a long query).
+fn paint_text(
+    out: &mut Pixmap,
+    text: &PlacedText,
+    scroll: f32,
+    cache: &mut GlyphCache,
+    clip: Option<(f32, f32)>,
+) -> usize {
     let viewport = out.height() as f32;
     let mut painted = 0;
     for line in text.layout.lines() {
@@ -2048,6 +2059,11 @@ fn paint_text(out: &mut Pixmap, text: &PlacedText, scroll: f32, cache: &mut Glyp
                 // painting cost tracks the viewport.
                 if oy < -font_size * 2.0 || oy > viewport + font_size * 2.0 {
                     continue;
+                }
+                if let Some((lo, hi)) = clip {
+                    if ox < lo || ox > hi {
+                        continue;
+                    }
                 }
                 // Quarter-pixel subpixel positioning: the mask is cached per
                 // phase, so repeated glyphs are a pure blit.
@@ -2145,6 +2161,9 @@ pub struct NativeView {
     /// Find bar state; `None` when closed.
     pub find: Option<Find>,
     laid: Option<LaidOut>,
+    /// Bumped whenever `laid` is rebuilt; find matches remember the
+    /// generation they were computed for.
+    laid_gen: u64,
     cache: GlyphCache,
 }
 
@@ -2156,62 +2175,488 @@ pub struct Find {
     pub query: String,
     pub matches: Vec<std::ops::Range<usize>>,
     pub current: usize,
+    /// The layout generation the matches belong to: after a document or
+    /// window-size change they are recomputed before anything is painted.
+    gen: u64,
 }
 
 /// Upper bound on highlighted matches: a one-letter query in a huge document
 /// must not allocate a range per character occurrence forever.
 const MAX_FIND_MATCHES: usize = 10_000;
 
-/// All non-overlapping, case-insensitive occurrences of `needle` in
-/// `haystack`, as byte ranges into `haystack`.
-///
-/// Matching is per character and never changes the reported offsets: a
-/// haystack char matches only if its whole lowercase expansion matches the
-/// next needle chars, so a range always covers whole chars (searching "i" does
-/// not match "İ", whose lowering is "i" + combining dot; "i̇" does). No
-/// per-char allocation: a 1 MB document stays cheap to search on each
-/// keystroke.
-pub fn find_all(haystack: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
-    let needle: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
-    if needle.is_empty() {
-        return Vec::new();
+/// Longest query the bar displays, in chars: far more than any bar width can
+/// show at 14 px, so the trim is invisible - but it keeps bar painting O(1) in
+/// the query length instead of reshaping the whole query every frame.
+const MAX_BAR_QUERY_CHARS: usize = 512;
+
+/* ------------------------------ case folding ------------------------------ */
+
+/// One character's full case fold: at most 3 chars (Unicode's longest
+/// CaseFolding.txt mapping, e.g. U+FB03 -> "ffi").
+#[derive(Clone, Copy)]
+struct Fold {
+    buf: [char; 3],
+    len: u8,
+}
+
+impl Fold {
+    fn new() -> Self {
+        Self { buf: ['\0'; 3], len: 0 }
     }
-    let mut out = Vec::new();
-    let mut search_from = 0;
-    'outer: while search_from < haystack.len() && out.len() < MAX_FIND_MATCHES {
-        for (i, _) in haystack[search_from..].char_indices() {
-            let i = search_from + i;
-            let mut m = 0; // needle chars matched so far
-            for (off, c) in haystack[i..].char_indices() {
-                let want = &needle[m..];
-                let mut k = 0;
-                let mut fits = true;
-                for lc in c.to_lowercase() {
-                    if k < want.len() && want[k] == lc {
-                        k += 1;
-                    } else {
-                        fits = false;
-                        break;
-                    }
-                }
-                if !fits {
-                    break;
-                }
-                m += k;
-                if m == needle.len() {
-                    let end = i + off + c.len_utf8();
-                    out.push(i..end);
-                    // Non-overlapping, like a browser's find.
-                    search_from = end;
-                    continue 'outer;
-                }
+
+    fn push(&mut self, c: char) {
+        self.buf[self.len as usize] = c;
+        self.len += 1;
+    }
+}
+
+impl IntoIterator for Fold {
+    type Item = char;
+    type IntoIter = std::iter::Take<std::array::IntoIter<char, 3>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.buf.into_iter().take(self.len as usize)
+    }
+}
+
+/// Code points whose full case fold differs from `to_lowercase` (the C and
+/// F entries of CaseFolding.txt), sorted by code point. Lowercase alone is not
+/// case folding: ß folds to "ss", final sigma to sigma, ligatures to their
+/// letters. Generated from the Unicode Character Database (Python 3.11,
+/// Unicode 15) - every other code point folds as its lowercase.
+const FULL_FOLD: &[(char, &[char])] = &[
+    ('\u{b5}', &['\u{3bc}']),
+    ('\u{df}', &['\u{73}', '\u{73}']),
+    ('\u{149}', &['\u{2bc}', '\u{6e}']),
+    ('\u{17f}', &['\u{73}']),
+    ('\u{1f0}', &['\u{6a}', '\u{30c}']),
+    ('\u{345}', &['\u{3b9}']),
+    ('\u{390}', &['\u{3b9}', '\u{308}', '\u{301}']),
+    ('\u{3b0}', &['\u{3c5}', '\u{308}', '\u{301}']),
+    ('\u{3c2}', &['\u{3c3}']),
+    ('\u{3d0}', &['\u{3b2}']),
+    ('\u{3d1}', &['\u{3b8}']),
+    ('\u{3d5}', &['\u{3c6}']),
+    ('\u{3d6}', &['\u{3c0}']),
+    ('\u{3f0}', &['\u{3ba}']),
+    ('\u{3f1}', &['\u{3c1}']),
+    ('\u{3f5}', &['\u{3b5}']),
+    ('\u{587}', &['\u{565}', '\u{582}']),
+    ('\u{13a0}', &['\u{13a0}']),
+    ('\u{13a1}', &['\u{13a1}']),
+    ('\u{13a2}', &['\u{13a2}']),
+    ('\u{13a3}', &['\u{13a3}']),
+    ('\u{13a4}', &['\u{13a4}']),
+    ('\u{13a5}', &['\u{13a5}']),
+    ('\u{13a6}', &['\u{13a6}']),
+    ('\u{13a7}', &['\u{13a7}']),
+    ('\u{13a8}', &['\u{13a8}']),
+    ('\u{13a9}', &['\u{13a9}']),
+    ('\u{13aa}', &['\u{13aa}']),
+    ('\u{13ab}', &['\u{13ab}']),
+    ('\u{13ac}', &['\u{13ac}']),
+    ('\u{13ad}', &['\u{13ad}']),
+    ('\u{13ae}', &['\u{13ae}']),
+    ('\u{13af}', &['\u{13af}']),
+    ('\u{13b0}', &['\u{13b0}']),
+    ('\u{13b1}', &['\u{13b1}']),
+    ('\u{13b2}', &['\u{13b2}']),
+    ('\u{13b3}', &['\u{13b3}']),
+    ('\u{13b4}', &['\u{13b4}']),
+    ('\u{13b5}', &['\u{13b5}']),
+    ('\u{13b6}', &['\u{13b6}']),
+    ('\u{13b7}', &['\u{13b7}']),
+    ('\u{13b8}', &['\u{13b8}']),
+    ('\u{13b9}', &['\u{13b9}']),
+    ('\u{13ba}', &['\u{13ba}']),
+    ('\u{13bb}', &['\u{13bb}']),
+    ('\u{13bc}', &['\u{13bc}']),
+    ('\u{13bd}', &['\u{13bd}']),
+    ('\u{13be}', &['\u{13be}']),
+    ('\u{13bf}', &['\u{13bf}']),
+    ('\u{13c0}', &['\u{13c0}']),
+    ('\u{13c1}', &['\u{13c1}']),
+    ('\u{13c2}', &['\u{13c2}']),
+    ('\u{13c3}', &['\u{13c3}']),
+    ('\u{13c4}', &['\u{13c4}']),
+    ('\u{13c5}', &['\u{13c5}']),
+    ('\u{13c6}', &['\u{13c6}']),
+    ('\u{13c7}', &['\u{13c7}']),
+    ('\u{13c8}', &['\u{13c8}']),
+    ('\u{13c9}', &['\u{13c9}']),
+    ('\u{13ca}', &['\u{13ca}']),
+    ('\u{13cb}', &['\u{13cb}']),
+    ('\u{13cc}', &['\u{13cc}']),
+    ('\u{13cd}', &['\u{13cd}']),
+    ('\u{13ce}', &['\u{13ce}']),
+    ('\u{13cf}', &['\u{13cf}']),
+    ('\u{13d0}', &['\u{13d0}']),
+    ('\u{13d1}', &['\u{13d1}']),
+    ('\u{13d2}', &['\u{13d2}']),
+    ('\u{13d3}', &['\u{13d3}']),
+    ('\u{13d4}', &['\u{13d4}']),
+    ('\u{13d5}', &['\u{13d5}']),
+    ('\u{13d6}', &['\u{13d6}']),
+    ('\u{13d7}', &['\u{13d7}']),
+    ('\u{13d8}', &['\u{13d8}']),
+    ('\u{13d9}', &['\u{13d9}']),
+    ('\u{13da}', &['\u{13da}']),
+    ('\u{13db}', &['\u{13db}']),
+    ('\u{13dc}', &['\u{13dc}']),
+    ('\u{13dd}', &['\u{13dd}']),
+    ('\u{13de}', &['\u{13de}']),
+    ('\u{13df}', &['\u{13df}']),
+    ('\u{13e0}', &['\u{13e0}']),
+    ('\u{13e1}', &['\u{13e1}']),
+    ('\u{13e2}', &['\u{13e2}']),
+    ('\u{13e3}', &['\u{13e3}']),
+    ('\u{13e4}', &['\u{13e4}']),
+    ('\u{13e5}', &['\u{13e5}']),
+    ('\u{13e6}', &['\u{13e6}']),
+    ('\u{13e7}', &['\u{13e7}']),
+    ('\u{13e8}', &['\u{13e8}']),
+    ('\u{13e9}', &['\u{13e9}']),
+    ('\u{13ea}', &['\u{13ea}']),
+    ('\u{13eb}', &['\u{13eb}']),
+    ('\u{13ec}', &['\u{13ec}']),
+    ('\u{13ed}', &['\u{13ed}']),
+    ('\u{13ee}', &['\u{13ee}']),
+    ('\u{13ef}', &['\u{13ef}']),
+    ('\u{13f0}', &['\u{13f0}']),
+    ('\u{13f1}', &['\u{13f1}']),
+    ('\u{13f2}', &['\u{13f2}']),
+    ('\u{13f3}', &['\u{13f3}']),
+    ('\u{13f4}', &['\u{13f4}']),
+    ('\u{13f5}', &['\u{13f5}']),
+    ('\u{13f8}', &['\u{13f0}']),
+    ('\u{13f9}', &['\u{13f1}']),
+    ('\u{13fa}', &['\u{13f2}']),
+    ('\u{13fb}', &['\u{13f3}']),
+    ('\u{13fc}', &['\u{13f4}']),
+    ('\u{13fd}', &['\u{13f5}']),
+    ('\u{1c80}', &['\u{432}']),
+    ('\u{1c81}', &['\u{434}']),
+    ('\u{1c82}', &['\u{43e}']),
+    ('\u{1c83}', &['\u{441}']),
+    ('\u{1c84}', &['\u{442}']),
+    ('\u{1c85}', &['\u{442}']),
+    ('\u{1c86}', &['\u{44a}']),
+    ('\u{1c87}', &['\u{463}']),
+    ('\u{1c88}', &['\u{a64b}']),
+    ('\u{1e96}', &['\u{68}', '\u{331}']),
+    ('\u{1e97}', &['\u{74}', '\u{308}']),
+    ('\u{1e98}', &['\u{77}', '\u{30a}']),
+    ('\u{1e99}', &['\u{79}', '\u{30a}']),
+    ('\u{1e9a}', &['\u{61}', '\u{2be}']),
+    ('\u{1e9b}', &['\u{1e61}']),
+    ('\u{1e9e}', &['\u{73}', '\u{73}']),
+    ('\u{1f50}', &['\u{3c5}', '\u{313}']),
+    ('\u{1f52}', &['\u{3c5}', '\u{313}', '\u{300}']),
+    ('\u{1f54}', &['\u{3c5}', '\u{313}', '\u{301}']),
+    ('\u{1f56}', &['\u{3c5}', '\u{313}', '\u{342}']),
+    ('\u{1f80}', &['\u{1f00}', '\u{3b9}']),
+    ('\u{1f81}', &['\u{1f01}', '\u{3b9}']),
+    ('\u{1f82}', &['\u{1f02}', '\u{3b9}']),
+    ('\u{1f83}', &['\u{1f03}', '\u{3b9}']),
+    ('\u{1f84}', &['\u{1f04}', '\u{3b9}']),
+    ('\u{1f85}', &['\u{1f05}', '\u{3b9}']),
+    ('\u{1f86}', &['\u{1f06}', '\u{3b9}']),
+    ('\u{1f87}', &['\u{1f07}', '\u{3b9}']),
+    ('\u{1f88}', &['\u{1f00}', '\u{3b9}']),
+    ('\u{1f89}', &['\u{1f01}', '\u{3b9}']),
+    ('\u{1f8a}', &['\u{1f02}', '\u{3b9}']),
+    ('\u{1f8b}', &['\u{1f03}', '\u{3b9}']),
+    ('\u{1f8c}', &['\u{1f04}', '\u{3b9}']),
+    ('\u{1f8d}', &['\u{1f05}', '\u{3b9}']),
+    ('\u{1f8e}', &['\u{1f06}', '\u{3b9}']),
+    ('\u{1f8f}', &['\u{1f07}', '\u{3b9}']),
+    ('\u{1f90}', &['\u{1f20}', '\u{3b9}']),
+    ('\u{1f91}', &['\u{1f21}', '\u{3b9}']),
+    ('\u{1f92}', &['\u{1f22}', '\u{3b9}']),
+    ('\u{1f93}', &['\u{1f23}', '\u{3b9}']),
+    ('\u{1f94}', &['\u{1f24}', '\u{3b9}']),
+    ('\u{1f95}', &['\u{1f25}', '\u{3b9}']),
+    ('\u{1f96}', &['\u{1f26}', '\u{3b9}']),
+    ('\u{1f97}', &['\u{1f27}', '\u{3b9}']),
+    ('\u{1f98}', &['\u{1f20}', '\u{3b9}']),
+    ('\u{1f99}', &['\u{1f21}', '\u{3b9}']),
+    ('\u{1f9a}', &['\u{1f22}', '\u{3b9}']),
+    ('\u{1f9b}', &['\u{1f23}', '\u{3b9}']),
+    ('\u{1f9c}', &['\u{1f24}', '\u{3b9}']),
+    ('\u{1f9d}', &['\u{1f25}', '\u{3b9}']),
+    ('\u{1f9e}', &['\u{1f26}', '\u{3b9}']),
+    ('\u{1f9f}', &['\u{1f27}', '\u{3b9}']),
+    ('\u{1fa0}', &['\u{1f60}', '\u{3b9}']),
+    ('\u{1fa1}', &['\u{1f61}', '\u{3b9}']),
+    ('\u{1fa2}', &['\u{1f62}', '\u{3b9}']),
+    ('\u{1fa3}', &['\u{1f63}', '\u{3b9}']),
+    ('\u{1fa4}', &['\u{1f64}', '\u{3b9}']),
+    ('\u{1fa5}', &['\u{1f65}', '\u{3b9}']),
+    ('\u{1fa6}', &['\u{1f66}', '\u{3b9}']),
+    ('\u{1fa7}', &['\u{1f67}', '\u{3b9}']),
+    ('\u{1fa8}', &['\u{1f60}', '\u{3b9}']),
+    ('\u{1fa9}', &['\u{1f61}', '\u{3b9}']),
+    ('\u{1faa}', &['\u{1f62}', '\u{3b9}']),
+    ('\u{1fab}', &['\u{1f63}', '\u{3b9}']),
+    ('\u{1fac}', &['\u{1f64}', '\u{3b9}']),
+    ('\u{1fad}', &['\u{1f65}', '\u{3b9}']),
+    ('\u{1fae}', &['\u{1f66}', '\u{3b9}']),
+    ('\u{1faf}', &['\u{1f67}', '\u{3b9}']),
+    ('\u{1fb2}', &['\u{1f70}', '\u{3b9}']),
+    ('\u{1fb3}', &['\u{3b1}', '\u{3b9}']),
+    ('\u{1fb4}', &['\u{3ac}', '\u{3b9}']),
+    ('\u{1fb6}', &['\u{3b1}', '\u{342}']),
+    ('\u{1fb7}', &['\u{3b1}', '\u{342}', '\u{3b9}']),
+    ('\u{1fbc}', &['\u{3b1}', '\u{3b9}']),
+    ('\u{1fbe}', &['\u{3b9}']),
+    ('\u{1fc2}', &['\u{1f74}', '\u{3b9}']),
+    ('\u{1fc3}', &['\u{3b7}', '\u{3b9}']),
+    ('\u{1fc4}', &['\u{3ae}', '\u{3b9}']),
+    ('\u{1fc6}', &['\u{3b7}', '\u{342}']),
+    ('\u{1fc7}', &['\u{3b7}', '\u{342}', '\u{3b9}']),
+    ('\u{1fcc}', &['\u{3b7}', '\u{3b9}']),
+    ('\u{1fd2}', &['\u{3b9}', '\u{308}', '\u{300}']),
+    ('\u{1fd3}', &['\u{3b9}', '\u{308}', '\u{301}']),
+    ('\u{1fd6}', &['\u{3b9}', '\u{342}']),
+    ('\u{1fd7}', &['\u{3b9}', '\u{308}', '\u{342}']),
+    ('\u{1fe2}', &['\u{3c5}', '\u{308}', '\u{300}']),
+    ('\u{1fe3}', &['\u{3c5}', '\u{308}', '\u{301}']),
+    ('\u{1fe4}', &['\u{3c1}', '\u{313}']),
+    ('\u{1fe6}', &['\u{3c5}', '\u{342}']),
+    ('\u{1fe7}', &['\u{3c5}', '\u{308}', '\u{342}']),
+    ('\u{1ff2}', &['\u{1f7c}', '\u{3b9}']),
+    ('\u{1ff3}', &['\u{3c9}', '\u{3b9}']),
+    ('\u{1ff4}', &['\u{3ce}', '\u{3b9}']),
+    ('\u{1ff6}', &['\u{3c9}', '\u{342}']),
+    ('\u{1ff7}', &['\u{3c9}', '\u{342}', '\u{3b9}']),
+    ('\u{1ffc}', &['\u{3c9}', '\u{3b9}']),
+    ('\u{ab70}', &['\u{13a0}']),
+    ('\u{ab71}', &['\u{13a1}']),
+    ('\u{ab72}', &['\u{13a2}']),
+    ('\u{ab73}', &['\u{13a3}']),
+    ('\u{ab74}', &['\u{13a4}']),
+    ('\u{ab75}', &['\u{13a5}']),
+    ('\u{ab76}', &['\u{13a6}']),
+    ('\u{ab77}', &['\u{13a7}']),
+    ('\u{ab78}', &['\u{13a8}']),
+    ('\u{ab79}', &['\u{13a9}']),
+    ('\u{ab7a}', &['\u{13aa}']),
+    ('\u{ab7b}', &['\u{13ab}']),
+    ('\u{ab7c}', &['\u{13ac}']),
+    ('\u{ab7d}', &['\u{13ad}']),
+    ('\u{ab7e}', &['\u{13ae}']),
+    ('\u{ab7f}', &['\u{13af}']),
+    ('\u{ab80}', &['\u{13b0}']),
+    ('\u{ab81}', &['\u{13b1}']),
+    ('\u{ab82}', &['\u{13b2}']),
+    ('\u{ab83}', &['\u{13b3}']),
+    ('\u{ab84}', &['\u{13b4}']),
+    ('\u{ab85}', &['\u{13b5}']),
+    ('\u{ab86}', &['\u{13b6}']),
+    ('\u{ab87}', &['\u{13b7}']),
+    ('\u{ab88}', &['\u{13b8}']),
+    ('\u{ab89}', &['\u{13b9}']),
+    ('\u{ab8a}', &['\u{13ba}']),
+    ('\u{ab8b}', &['\u{13bb}']),
+    ('\u{ab8c}', &['\u{13bc}']),
+    ('\u{ab8d}', &['\u{13bd}']),
+    ('\u{ab8e}', &['\u{13be}']),
+    ('\u{ab8f}', &['\u{13bf}']),
+    ('\u{ab90}', &['\u{13c0}']),
+    ('\u{ab91}', &['\u{13c1}']),
+    ('\u{ab92}', &['\u{13c2}']),
+    ('\u{ab93}', &['\u{13c3}']),
+    ('\u{ab94}', &['\u{13c4}']),
+    ('\u{ab95}', &['\u{13c5}']),
+    ('\u{ab96}', &['\u{13c6}']),
+    ('\u{ab97}', &['\u{13c7}']),
+    ('\u{ab98}', &['\u{13c8}']),
+    ('\u{ab99}', &['\u{13c9}']),
+    ('\u{ab9a}', &['\u{13ca}']),
+    ('\u{ab9b}', &['\u{13cb}']),
+    ('\u{ab9c}', &['\u{13cc}']),
+    ('\u{ab9d}', &['\u{13cd}']),
+    ('\u{ab9e}', &['\u{13ce}']),
+    ('\u{ab9f}', &['\u{13cf}']),
+    ('\u{aba0}', &['\u{13d0}']),
+    ('\u{aba1}', &['\u{13d1}']),
+    ('\u{aba2}', &['\u{13d2}']),
+    ('\u{aba3}', &['\u{13d3}']),
+    ('\u{aba4}', &['\u{13d4}']),
+    ('\u{aba5}', &['\u{13d5}']),
+    ('\u{aba6}', &['\u{13d6}']),
+    ('\u{aba7}', &['\u{13d7}']),
+    ('\u{aba8}', &['\u{13d8}']),
+    ('\u{aba9}', &['\u{13d9}']),
+    ('\u{abaa}', &['\u{13da}']),
+    ('\u{abab}', &['\u{13db}']),
+    ('\u{abac}', &['\u{13dc}']),
+    ('\u{abad}', &['\u{13dd}']),
+    ('\u{abae}', &['\u{13de}']),
+    ('\u{abaf}', &['\u{13df}']),
+    ('\u{abb0}', &['\u{13e0}']),
+    ('\u{abb1}', &['\u{13e1}']),
+    ('\u{abb2}', &['\u{13e2}']),
+    ('\u{abb3}', &['\u{13e3}']),
+    ('\u{abb4}', &['\u{13e4}']),
+    ('\u{abb5}', &['\u{13e5}']),
+    ('\u{abb6}', &['\u{13e6}']),
+    ('\u{abb7}', &['\u{13e7}']),
+    ('\u{abb8}', &['\u{13e8}']),
+    ('\u{abb9}', &['\u{13e9}']),
+    ('\u{abba}', &['\u{13ea}']),
+    ('\u{abbb}', &['\u{13eb}']),
+    ('\u{abbc}', &['\u{13ec}']),
+    ('\u{abbd}', &['\u{13ed}']),
+    ('\u{abbe}', &['\u{13ee}']),
+    ('\u{abbf}', &['\u{13ef}']),
+    ('\u{fb00}', &['\u{66}', '\u{66}']),
+    ('\u{fb01}', &['\u{66}', '\u{69}']),
+    ('\u{fb02}', &['\u{66}', '\u{6c}']),
+    ('\u{fb03}', &['\u{66}', '\u{66}', '\u{69}']),
+    ('\u{fb04}', &['\u{66}', '\u{66}', '\u{6c}']),
+    ('\u{fb05}', &['\u{73}', '\u{74}']),
+    ('\u{fb06}', &['\u{73}', '\u{74}']),
+    ('\u{fb13}', &['\u{574}', '\u{576}']),
+    ('\u{fb14}', &['\u{574}', '\u{565}']),
+    ('\u{fb15}', &['\u{574}', '\u{56b}']),
+    ('\u{fb16}', &['\u{57e}', '\u{576}']),
+    ('\u{fb17}', &['\u{574}', '\u{56d}']),
+];
+
+/// Full Unicode case folding (CaseFolding.txt C+F): the relation Unicode
+/// defines for caseless matching.
+fn fold(c: char) -> Fold {
+    let mut f = Fold::new();
+    match FULL_FOLD.binary_search_by_key(&c, |&(k, _)| k) {
+        Ok(i) => {
+            for &ch in FULL_FOLD[i].1 {
+                f.push(ch);
             }
         }
-        break;
+        Err(_) => {
+            for ch in c.to_lowercase() {
+                f.push(ch);
+            }
+        }
+    }
+    f
+}
+
+/// One folded char of a haystack, with the original character it came from.
+struct FoldedChar {
+    folded: char,
+    start: usize,
+    end: usize,
+    first: bool,
+    last: bool,
+}
+
+/// Streams a haystack as folded chars, remembering each one's original char.
+struct Folded<'a> {
+    chars: std::str::CharIndices<'a>,
+    pending: Fold,
+    at: usize,
+    start: usize,
+    end: usize,
+}
+
+impl<'a> Folded<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { chars: text.char_indices(), pending: Fold::new(), at: 0, start: 0, end: 0 }
+    }
+}
+
+impl Iterator for Folded<'_> {
+    type Item = FoldedChar;
+
+    fn next(&mut self) -> Option<FoldedChar> {
+        loop {
+            if self.at < self.pending.len as usize {
+                let k = self.at;
+                self.at += 1;
+                return Some(FoldedChar {
+                    folded: self.pending.buf[k],
+                    start: self.start,
+                    end: self.end,
+                    first: k == 0,
+                    last: k + 1 == self.pending.len as usize,
+                });
+            }
+            let (i, c) = self.chars.next()?;
+            self.start = i;
+            self.end = i + c.len_utf8();
+            self.pending = fold(c);
+            self.at = 0;
+        }
+    }
+}
+
+/// All non-overlapping occurrences of `needle` in `haystack`, caselessly
+/// matched by Unicode case folding and reported as byte ranges into
+/// `haystack`.
+///
+/// Knuth-Morris-Pratt over the folded chars: the scan is O(haystack + needle)
+/// with no backtracking, so a long repetitive document and query cannot go
+/// quadratic. A match is only reported when it covers whole original
+/// characters (searching "i" does not match "İ", whose fold is "i" + combining
+/// dot; "i̇" does), so ranges are never empty and always slice cleanly. A ring
+/// of the last `needle` folded chars maps a match back to the original char
+/// spans it came from.
+pub fn find_all(haystack: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
+    let pattern: Vec<char> = needle.chars().flat_map(fold).collect();
+    let m = pattern.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    // Longest proper prefix-suffix per position: where a mismatch resumes.
+    let mut pi = vec![0usize; m];
+    for i in 1..m {
+        let mut k = pi[i - 1];
+        while k > 0 && pattern[i] != pattern[k] {
+            k = pi[k - 1];
+        }
+        if pattern[i] == pattern[k] {
+            k += 1;
+        }
+        pi[i] = k;
+    }
+    let mut start = vec![0usize; m];
+    let mut end = vec![0usize; m];
+    // 1 = first folded char of its original char, 2 = last.
+    let mut bounds = vec![0u8; m];
+    let mut seen = 0usize;
+    let mut matched = 0usize;
+    let mut out = Vec::new();
+    for fc in Folded::new(haystack) {
+        while matched > 0 && pattern[matched] != fc.folded {
+            matched = pi[matched - 1];
+        }
+        if pattern[matched] == fc.folded {
+            matched += 1;
+        }
+        let slot = seen % m;
+        start[slot] = fc.start;
+        end[slot] = fc.end;
+        bounds[slot] = fc.first as u8 | (fc.last as u8) << 1;
+        seen += 1;
+        if matched == m {
+            let first = seen - m;
+            if bounds[first % m] & 1 != 0 && bounds[(seen - 1) % m] & 2 != 0 {
+                out.push(start[first % m]..end[(seen - 1) % m]);
+                if out.len() >= MAX_FIND_MATCHES {
+                    break;
+                }
+                // Greedy non-overlap, like a browser's find.
+                matched = 0;
+            } else {
+                // The match ends inside a char: keep scanning within it.
+                matched = pi[m - 1];
+            }
+        }
     }
     out
 }
-
 impl NativeView {
     pub fn new(text: &str, name: String, background: (u8, u8, u8, u8)) -> Self {
         Self {
@@ -2229,6 +2674,7 @@ impl NativeView {
             last_error: None,
             find: None,
             laid: None,
+            laid_gen: 0,
             cache: GlyphCache::new(),
         }
     }
@@ -2300,6 +2746,14 @@ impl NativeView {
         self.scroll = 0.0;
         self.selection = None;
         self.laid = None;
+        // The find query survives a document change, but its matches point
+        // into the old text: drop them now and let the next paint recompute
+        // them against the new document (the generation makes them stale).
+        if let Some(find) = &mut self.find {
+            find.matches.clear();
+            find.current = 0;
+            find.gen = 0;
+        }
     }
 
     pub fn scroll_by(&mut self, delta: f32) {
@@ -2426,12 +2880,16 @@ impl NativeView {
     }
 
     /// Ctrl+F: open the find bar on the current selection, if any, else
-    /// empty. An already-open bar keeps its query.
+    /// empty. An already-open bar keeps its query. The document is laid out
+    /// first: a selection made before a resize must still seed the query.
     pub fn open_find(&mut self) {
+        self.layout();
         if self.find.is_some() {
             return;
         }
-        let query = self.selection_text().map(|t| t.replace('\n', " ")).unwrap_or_default();
+        // The exact index slice, newlines included: the query is matched
+        // against that same index, so a multi-line selection can match.
+        let query = self.selection_text().unwrap_or_default();
         self.find = Some(Find { query, ..Find::default() });
         self.refresh_find();
     }
@@ -2449,6 +2907,7 @@ impl NativeView {
             let Some(laid) = &self.laid else { return };
             let Some(find) = &mut self.find else { return };
             find.matches = find_all(&laid.text, &find.query);
+            find.gen = self.laid_gen;
             if find.matches.is_empty() {
                 find.current = 0;
             } else {
@@ -2473,6 +2932,25 @@ impl NativeView {
             find.current = 0;
         }
         self.refresh_find();
+    }
+
+    /// Keys while the find bar is open. Returns true when the key was
+    /// consumed, so the caller does not also scroll or exit on it.
+    fn find_key(&mut self, key: &tao::keyboard::Key<'_>, shift: bool) -> bool {
+        use tao::keyboard::Key;
+        match key {
+            Key::Escape => self.close_find(),
+            Key::Backspace => self.find_backspace(),
+            Key::Enter if shift => self.find_previous(),
+            Key::Enter => self.find_next(),
+            Key::Character(text) => {
+                for ch in text.chars() {
+                    self.find_type(ch);
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// Move to the next match (wrapping) and scroll it into view.
@@ -2500,18 +2978,27 @@ impl NativeView {
         self.layout();
         let (Some(find), Some(laid)) = (&self.find, &self.laid) else { return };
         let Some(range) = find.matches.get(find.current) else { return };
-        // The text run owning the match start gives the y to reveal; a match
-        // starting in a separator falls through to the next run.
+        // The match's own line: a paragraph is one text run spanning many
+        // lines, so the run top would not reveal a match deep inside it. A
+        // match starting in a separator falls through to the next run.
+        let line_top = |t: &PlacedText, at: usize| {
+            let local = at.saturating_sub(t.range.start);
+            t.layout
+                .lines()
+                .find(|line| line.text_range().contains(&local))
+                .map(|line| t.y + line.metrics().content_block_min_coord)
+                .unwrap_or(t.y)
+        };
         let y = laid
             .items
             .iter()
             .find_map(|item| match item {
-                Placed::Text(t) if t.range.contains(&range.start) => Some(t.y),
+                Placed::Text(t) if t.range.contains(&range.start) => Some(line_top(t, range.start)),
                 _ => None,
             })
             .or_else(|| {
                 laid.items.iter().find_map(|item| match item {
-                    Placed::Text(t) if t.range.start >= range.start => Some(t.y),
+                    Placed::Text(t) if t.range.start >= range.start => Some(line_top(t, t.range.start)),
                     _ => None,
                 })
             })
@@ -2586,10 +3073,16 @@ impl NativeView {
         // padding. Computed once, after every offset.
         self.content_height = laid.height + pad_bottom;
         self.laid = Some(laid);
+        self.laid_gen += 1;
     }
 
     pub fn paint(&mut self, pixmap: &mut Pixmap) {
         self.layout();
+        // A document or size change rebuilt the layout: recompute find
+        // matches against the new text before painting any old range.
+        if self.find.as_ref().is_some_and(|f| f.gen != self.laid_gen) {
+            self.refresh_find();
+        }
         let scroll = self.scroll;
         let selection = self.selection_range();
         let matches = self.find.as_ref().map_or(&[][..], |f| f.matches.as_slice());
@@ -2675,34 +3168,45 @@ impl NativeView {
         } else {
             color(theme.fg)
         };
-        // A long query shows its tail, like a scrolled input: the caret and
-        // the newest characters must stay visible, never wrap out of the bar.
-        let mut shown = if find.query.is_empty() {
+        // The bar is one line: newlines show as spaces, and a long query shows
+        // its tail (where the caret is), like a scrolled input. Only the
+        // display is bounded - matching always uses the full query.
+        let display = if find.query.is_empty() {
             "Find…".to_string()
         } else {
-            find.query.clone()
+            find.query.replace('\n', " ")
         };
-        let mut query = self
+        let skip = display.chars().count().saturating_sub(MAX_BAR_QUERY_CHARS);
+        let shown: String = display.chars().skip(skip).collect();
+        let query = self
             .engine
-            .text_layout(&shown, query_w, 14.0, SANS, brush, &[], 1.4);
-        while query.lines().count() > 1 {
-            shown = shown.chars().skip(1).collect();
-            query = self
-                .engine
-                .text_layout(&shown, query_w, 14.0, SANS, brush, &[], 1.4);
-        }
+            .text_layout(&shown, 1.0e6, 14.0, SANS, brush, &[], 1.4);
+        let query_ink = query.width();
+        // Right-align an overflowing query so its end stays visible, and clip
+        // the glyphs to the query area.
+        let text_x = if query_ink <= query_w {
+            x0 + pad
+        } else {
+            x0 + pad + query_w - query_ink
+        };
         let text_y = y0 + (bar_h - query.height()) / 2.0;
         let placed = PlacedText {
-            x: x0 + pad,
+            x: text_x,
             y: text_y,
             layout: query,
             range: 0..0,
             extent: (0.0, 0.0),
         };
-        paint_text(out, &placed, 0.0, &mut self.cache);
+        paint_text(
+            out,
+            &placed,
+            0.0,
+            &mut self.cache,
+            Some((x0 + pad, x0 + pad + query_w)),
+        );
         if !find.query.is_empty() {
-            // Caret after the query text.
-            let caret_x = placed.x + placed.layout.width();
+            // Caret after the query text, at the right edge when it overflows.
+            let caret_x = x0 + pad + query_ink.min(query_w);
             let mut caret = Paint::default();
             caret.set_color_rgba8(theme.fg[0], theme.fg[1], theme.fg[2], 255);
             if let Some(rect) = tiny_skia::Rect::from_xywh(caret_x + s, y0 + 9.0 * s, s, bar_h - 18.0 * s) {
@@ -2720,7 +3224,7 @@ impl NativeView {
                 range: 0..0,
                 extent: (0.0, 0.0),
             };
-            paint_text(out, &placed, 0.0, &mut self.cache);
+            paint_text(out, &placed, 0.0, &mut self.cache, None);
         }
     }
 
@@ -2865,25 +3369,8 @@ pub fn run(
                         // Escape closes. Other shortcuts (arrows, scrolling)
                         // stay out of the way.
                         if view.find_is_open() {
-                            if ctrl {
-                                return;
-                            }
-                            match &event.logical_key {
-                                Key::Escape => view.close_find(),
-                                Key::Backspace => view.find_backspace(),
-                                Key::Enter => {
-                                    if modifiers.shift_key() {
-                                        view.find_previous();
-                                    } else {
-                                        view.find_next();
-                                    }
-                                }
-                                Key::Character(text) => {
-                                    for ch in text.chars() {
-                                        view.find_type(ch);
-                                    }
-                                }
-                                _ => {}
+                            if !ctrl {
+                                view.find_key(&event.logical_key, modifiers.shift_key());
                             }
                             window.request_redraw();
                             return;
@@ -3985,14 +4472,84 @@ mod tests {
         for r in &hits {
             assert_eq!(&text[r.clone()], "日本語");
         }
-        // Simple case folding: ß is not SS (that is full folding), but mixed
-        // case still matches.
-        let text = "Straße STRASSE straße";
-        let hits = find_all(text, "straße");
-        assert_eq!(hits.len(), 2);
-        for r in &hits {
-            assert_eq!(text[r.clone()].to_lowercase(), "straße");
+    }
+
+    #[test]
+    fn find_all_folds_case_like_unicode() {
+        // Full case folding, not just lowercase: ß folds to "ss", so it
+        // matches SS, and final sigma folds to sigma.
+        let text = "Straße STRASSE";
+        let hits = find_all(text, "strasse");
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(&text[hits[0].clone()], "Straße");
+        assert_eq!(&text[hits[1].clone()], "STRASSE");
+        assert_eq!(find_all("ΟΣ", "ος").len(), 1, "final sigma must match sigma");
+        assert_eq!(find_all("ς σ Σ", "σ").len(), 3);
+        // A ligature folds to its letters.
+        assert_eq!(find_all("e\u{fb03}cient", "efficient").len(), 1);
+    }
+
+    /// The brute-force definition: try every char start, consume whole
+    /// haystack chars while their fold matches the needle's next chars, and
+    /// take the leftmost non-overlapping hits. Independent of the KMP code.
+    fn find_naive(haystack: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
+        let needle: Vec<char> = needle.chars().flat_map(fold).collect();
+        if needle.is_empty() {
+            return Vec::new();
         }
+        let chars: Vec<(usize, Vec<char>)> = haystack
+            .char_indices()
+            .map(|(i, c)| (i, fold(c).into_iter().collect()))
+            .collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let mut m = 0;
+            let mut j = i;
+            while j < chars.len()
+                && m + chars[j].1.len() <= needle.len()
+                && needle[m..m + chars[j].1.len()] == chars[j].1[..]
+            {
+                m += chars[j].1.len();
+                j += 1;
+            }
+            if m == needle.len() {
+                let end = chars.get(j).map_or(haystack.len(), |c| c.0);
+                out.push(chars[i].0..end);
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn find_all_agrees_with_the_brute_force_definition() {
+        // A tiny deterministic generator: xorshift over an alphabet of the
+        // chars that make folding and char alignment interesting.
+        let alphabet: Vec<char> =
+            "aAİi̇ßẞΣσς高😀e\u{301}f\u{fb03}\u{0} \n".chars().collect();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        for _ in 0..2000 {
+            let h: String = (0..next(24)).map(|_| alphabet[next(alphabet.len())]).collect();
+            let n: String = (0..next(5)).map(|_| alphabet[next(alphabet.len())]).collect();
+            assert_eq!(find_all(&h, &n), find_naive(&h, &n), "haystack {h:?} needle {n:?}");
+        }
+    }
+
+    #[test]
+    fn find_all_is_capped() {
+        let text = "a".repeat(MAX_FIND_MATCHES + 100);
+        let hits = find_all(&text, "a");
+        assert_eq!(hits.len(), MAX_FIND_MATCHES);
+        assert_eq!(hits[MAX_FIND_MATCHES - 1], MAX_FIND_MATCHES - 1..MAX_FIND_MATCHES);
     }
 
     #[test]
@@ -4043,11 +4600,13 @@ mod tests {
 
     #[test]
     fn find_reveals_the_current_match_without_touching_the_index() {
-        let md: String = (0..80)
-            .map(|i| format!("paragraph {i} with filler words\n"))
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n\nneedle at the end\n";
+        // One long paragraph: a single text run of many lines, so revealing
+        // the run's top instead of the match's line would leave the match
+        // off-screen.
+        let md = format!(
+            "{} needle at the end\n",
+            "filler words that wrap across the window width. ".repeat(200)
+        );
         let mut view = NativeView::new(&md, String::new(), (250, 247, 241, 255));
         view.resize(1100, 750);
         view.layout();
@@ -4061,35 +4620,69 @@ mod tests {
         assert_eq!(view.laid.as_ref().unwrap().text, before);
         let find = view.find.clone().unwrap();
         assert_eq!(find.matches.len(), 1);
-        // The match scrolled into view: not at the top any more, and its run
-        // sits inside the viewport.
-        assert!(view.scroll > 0.0, "match not revealed (scroll {})", view.scroll);
         let range = find.matches[0].clone();
-        let y = view
+        // The match's own line is in the viewport...
+        let t = view
             .laid
             .as_ref()
             .unwrap()
             .items
             .iter()
             .find_map(|item| match item {
-                Placed::Text(t) if t.range.contains(&range.start) => Some(t.y),
+                Placed::Text(t) if t.range.contains(&range.start) => Some(t),
                 _ => None,
             })
             .unwrap();
+        let local = range.start - t.range.start;
+        let line = t
+            .layout
+            .lines()
+            .find(|l| l.text_range().contains(&local))
+            .unwrap();
+        let y = t.y + line.metrics().content_block_min_coord;
         let (top, bottom) = (view.scroll, view.scroll + view.height as f32);
-        assert!(y >= top && y <= bottom, "match at {y} outside [{top}, {bottom}]");
+        assert!(y >= top && y <= bottom, "match line at {y} outside [{top}, {bottom}]");
+        // ...while the paragraph itself starts well above the viewport, so
+        // revealing the run top cannot have produced this scroll.
+        assert!(t.layout.height() > view.height as f32 * 2.0);
+        assert!(t.y < top, "paragraph top {} is still visible", t.y);
+    }
+
+    /// The painted x-span of the clusters covering `range` in one run, walked
+    /// independently of the painter (per line: line offset, then advances).
+    fn cluster_span(text: &PlacedText, range: &std::ops::Range<usize>) -> (f32, f32) {
+        let mut lo = f32::MAX;
+        let mut hi = f32::MIN;
+        for line in text.layout.lines() {
+            let mut pen = line.metrics().offset + line.metrics().inline_min_coord;
+            for run in line.runs() {
+                for cluster in run.visual_clusters() {
+                    let a = text.range.start + cluster.text_range().start;
+                    let b = text.range.start + cluster.text_range().end;
+                    if a < range.end && b > range.start && b > a {
+                        lo = lo.min(pen);
+                        hi = hi.max(pen + cluster.advance());
+                    }
+                    pen += cluster.advance();
+                }
+            }
+        }
+        (lo, hi)
     }
 
     #[test]
     fn find_highlights_are_painted_behind_the_glyphs() {
-        let document = Document::parse("hello world\n");
+        // The match sits in the second paragraph, so its run has a nonzero
+        // text offset: a local-vs-absolute mixup would highlight the whole
+        // run, and the span check below would see it.
+        let document = Document::parse("first paragraph here\n\nhello world again\n");
         let theme = Theme::light();
-        let laid = Engine::new().layout(&document, 800.0, 1.0, None, &theme);
+        let laid = Engine::new().layout(&document, 500.0, 1.0, None, &theme);
         let world = laid.text.find("world").unwrap();
         let range = world..world + "world".len();
-        let mut plain = Pixmap::new(400, 120).unwrap();
-        let mut all_only = Pixmap::new(400, 120).unwrap();
-        let mut current = Pixmap::new(400, 120).unwrap();
+        let mut plain = Pixmap::new(400, 200).unwrap();
+        let mut all_only = Pixmap::new(400, 200).unwrap();
+        let mut current = Pixmap::new(400, 200).unwrap();
         paint(&mut plain, &laid, &theme, 0.0, &mut GlyphCache::new());
         paint_highlights(
             &mut all_only,
@@ -4130,7 +4723,19 @@ mod tests {
         // Glyphs are drawn on top of the highlight: the ink survives.
         let ink = |p: &Pixmap| p.data().chunks_exact(4).filter(|px| px[0] < 150).count();
         assert!(ink(&current) >= ink(&plain));
-        // Nothing left of the word is highlighted.
+        // Every changed pixel is inside the match's own span: nothing before
+        // it in the run is highlighted.
+        let t = laid
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Placed::Text(t) if t.range.contains(&range.start) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        assert!(t.range.start > 0, "the fixture must exercise a nonzero run offset");
+        let (lo, hi) = cluster_span(t, &range);
+        assert!(hi > lo);
         for (i, (a, b)) in plain
             .data()
             .chunks_exact(4)
@@ -4138,7 +4743,13 @@ mod tests {
             .enumerate()
         {
             if a != b {
-                assert!((i % 400) as f32 > 30.0, "highlight leaks left of the word");
+                let x = (i % 400) as f32;
+                assert!(
+                    x >= t.x + lo - 1.0 && x <= t.x + hi + 1.0,
+                    "highlight at x={x} outside the match span [{}, {}]",
+                    t.x + lo,
+                    t.x + hi
+                );
             }
         }
     }
@@ -4151,22 +4762,117 @@ mod tests {
         let mut closed = Pixmap::new(1100, 750).unwrap();
         view.paint(&mut closed);
         view.open_find();
-        for ch in "text".chars() {
+        // Far longer than the bar can show: it must show its tail, clipped.
+        for ch in "x".repeat(600).chars() {
             view.find_type(ch);
         }
+        // Typing revealed a match while the query was still one char; the
+        // final query matches nothing, so put the document back.
+        view.scroll_top();
         let mut open = Pixmap::new(1100, 750).unwrap();
         view.paint(&mut open);
         let w = 1100usize;
         let mut bar_px = 0;
-        for y in 0..60 {
-            for x in 700..1090 {
+        let mut outside = 0;
+        let (mut min_x, mut max_x, mut min_y, mut max_y) = (usize::MAX, 0, usize::MAX, 0);
+        // The bar is (1100 - 340 - 12 - 10) .. (1100 - 22) wide, 12 .. 46 tall.
+        for y in 0..750 {
+            for x in 0..1100 {
                 let i = (y * w + x) * 4;
-                if closed.data()[i..i + 4] != open.data()[i..i + 4] {
+                if closed.data()[i..i + 4] == open.data()[i..i + 4] {
+                    continue;
+                }
+                if (736..=1079).contains(&x) && y <= 48 {
                     bar_px += 1;
+                } else {
+                    outside += 1;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
                 }
             }
         }
         assert!(bar_px > 1000, "find bar not painted ({bar_px} px)");
+        assert_eq!(
+            outside, 0,
+            "the query leaked outside the bar ({outside} px in x {min_x}..={max_x}, y {min_y}..={max_y})"
+        );
+    }
+
+    #[test]
+    fn find_matches_follow_a_document_change() {
+        let mut view = NativeView::new("alpha beta alpha\n", String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.open_find();
+        for ch in "alpha".chars() {
+            view.find_type(ch);
+        }
+        assert_eq!(view.find.as_ref().unwrap().matches.len(), 2);
+        view.set_document("gamma delta gamma\n", String::new());
+        // The stale ranges are gone immediately...
+        assert!(view.find.as_ref().unwrap().matches.is_empty());
+        // ...and the next paint recomputes them against the new text.
+        let mut pixmap = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut pixmap);
+        assert!(view.find.as_ref().unwrap().matches.is_empty());
+        for _ in 0.."alpha".len() {
+            view.find_backspace();
+        }
+        for ch in "gamma".chars() {
+            view.find_type(ch);
+        }
+        assert_eq!(view.find.as_ref().unwrap().matches.len(), 2);
+        let text = view.laid.as_ref().unwrap().text.clone();
+        for m in &view.find.as_ref().unwrap().matches {
+            assert_eq!(&text[m.clone()], "gamma");
+        }
+    }
+
+    #[test]
+    fn open_find_seeds_the_exact_index_slice() {
+        let mut view = NativeView::new("first line here\n\nsecond line here\n", String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        let text = view.laid.as_ref().unwrap().text.clone();
+        let start = text.find("first").unwrap();
+        let end = text.find("second").unwrap() + "second".len();
+        view.set_selection(start, end);
+        view.open_find();
+        let find = view.find.as_ref().unwrap();
+        // Newlines are kept: the query is matched against the same index.
+        assert_eq!(find.query, text[start..end]);
+        assert!(!find.matches.is_empty(), "a multi-line seed must match itself");
+        assert_eq!(find.matches[0].start, start);
+        view.close_find();
+
+        // A resize drops the layout; the seed must still be there.
+        view.set_selection(start, start + 5);
+        view.resize(900, 750);
+        view.open_find();
+        assert_eq!(view.find.as_ref().unwrap().query, text[start..start + 5]);
+    }
+
+    #[test]
+    fn find_keys_drive_the_bar() {
+        use tao::keyboard::Key;
+        let mut view = NativeView::new("one two one two\n", String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        view.open_find();
+        assert!(view.find_key(&Key::Character("one"), false));
+        assert_eq!(view.find.as_ref().unwrap().matches.len(), 2);
+        assert!(view.find_key(&Key::Enter, false));
+        assert_eq!(view.find.as_ref().unwrap().current, 1);
+        assert!(view.find_key(&Key::Enter, true));
+        assert_eq!(view.find.as_ref().unwrap().current, 0);
+        assert!(view.find_key(&Key::Backspace, false));
+        assert_eq!(view.find.as_ref().unwrap().query, "on");
+        // Keys that are not the bar's are left for the document.
+        assert!(!view.find_key(&Key::Tab, false));
+        // Escape closes the bar, and only then does the document see it.
+        assert!(view.find_key(&Key::Escape, false));
+        assert!(!view.find_is_open());
     }
 
     #[test]
