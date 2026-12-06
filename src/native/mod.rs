@@ -2047,29 +2047,68 @@ fn fill_span(out: &mut Pixmap, paint: &Paint, x0: f32, x1: f32, y: f32, h: f32) 
 
 /// Where the find query line and its caret go inside the query area
 /// `[area.0, area.1]`: `offset` is the line's alignment offset, `width` its
-/// advance and `caret_layout` the layout x of the logical end. A short query
-/// hugs its natural side (left for LTR, right for RTL); an overflowing one is
-/// anchored by the caret so the logical end stays visible. Returns
-/// `(text_x, caret_x)`.
+/// advance, `caret` the layout x of the logical end and `last_run` the layout
+/// span of the run holding the last logical char. A short query hugs its
+/// natural side (left for LTR, right for RTL); an overflowing one is anchored
+/// so the caret stays visible and, when it fits, the last run is fully shown
+/// too. Returns `(text_x, caret_x)`.
 fn find_bar_anchor(
     offset: f32,
     width: f32,
-    caret_layout: f32,
+    caret: f32,
+    last_run: (f32, f32),
     area: (f32, f32),
     rtl: bool,
 ) -> (f32, f32) {
-    let text_x = if width <= area.1 - area.0 {
+    let room = area.1 - area.0;
+    let text_x = if width <= room {
         if rtl {
             area.1 - width - offset
         } else {
             area.0 - offset
         }
-    } else if rtl {
-        area.0 - caret_layout
     } else {
-        area.1 - caret_layout
+        let run = last_run.1 - last_run.0;
+        if rtl {
+            // Caret at the left edge; keep the run's start visible if it fits.
+            let by_caret = area.0 - caret;
+            if run <= room {
+                (area.0 - last_run.0).max(by_caret)
+            } else {
+                by_caret
+            }
+        } else {
+            // Caret at the right edge; keep the run's end visible if it fits.
+            let by_caret = area.1 - caret;
+            if run <= room {
+                (area.1 - last_run.1).min(by_caret)
+            } else {
+                by_caret
+            }
+        }
     };
-    (text_x, text_x + caret_layout)
+    (text_x, text_x + caret)
+}
+
+/// Layout x of the caret at the logical end of a line, and the layout span of
+/// the run holding the last logical char. The caret sits at that run's
+/// trailing edge - the right edge of an LTR run, the left edge of an RTL one,
+/// where logical order runs right to left.
+fn line_caret(line: &parley::layout::Line<'_, Brush>) -> (f32, (f32, f32)) {
+    let mut pen = line.metrics().offset + line.metrics().inline_min_coord;
+    let mut last_end = 0;
+    let mut caret = pen;
+    let mut last_span = (pen, pen);
+    for run in line.runs() {
+        let span = (pen, pen + run.advance());
+        if run.text_range().end >= last_end {
+            last_end = run.text_range().end;
+            caret = if run.is_rtl() { span.0 } else { span.1 };
+            last_span = span;
+        }
+        pen = span.1;
+    }
+    (caret, last_span)
 }
 
 /// Paint one text block, returning the glyphs actually drawn. Lines outside
@@ -3247,25 +3286,16 @@ impl NativeView {
         let line = query.lines().next();
         let offset = line.map_or(0.0, |l| l.metrics().offset);
         let rtl = query.is_rtl();
-        // The caret is the logical end: the trailing edge of the run holding
-        // the last logical char - the right edge of an LTR run, the left edge
-        // of an RTL one - in layout coordinates.
-        let caret_layout = line.map_or(0.0, |l| {
-            let mut pen = l.metrics().offset + l.metrics().inline_min_coord;
-            let mut last_end = 0;
-            let mut caret = pen;
-            for run in l.runs() {
-                let span = (pen, pen + run.advance());
-                if run.text_range().end >= last_end {
-                    last_end = run.text_range().end;
-                    caret = if run.is_rtl() { span.0 } else { span.1 };
-                }
-                pen = span.1;
-            }
-            caret
-        });
+        let (caret_layout, last_run) = line.map_or((0.0, (0.0, 0.0)), |l| line_caret(&l));
         let (area0, area1) = (x0 + pad, x0 + pad + query_w);
-        let (text_x, caret_x) = find_bar_anchor(offset, query_ink, caret_layout, (area0, area1), rtl);
+        let (text_x, caret_x) = find_bar_anchor(
+            offset,
+            query_ink,
+            caret_layout,
+            last_run,
+            (area0, area1),
+            rtl,
+        );
         let text_y = y0 + (bar_h - query.height()) / 2.0;
         let placed = PlacedText {
             x: text_x,
@@ -4921,17 +4951,102 @@ mod tests {
     fn find_bar_anchor_keeps_the_caret_visible() {
         let area = (100.0, 400.0);
         // Short LTR: left-aligned, caret after the text.
-        assert_eq!(find_bar_anchor(0.0, 80.0, 80.0, area, false), (100.0, 180.0));
+        assert_eq!(find_bar_anchor(0.0, 80.0, 80.0, (80.0, 80.0), area, false), (100.0, 180.0));
         // Short RTL: the line is right-aligned (offset 200 in a 280 wide
         // layout) and the caret is the logical end, the text's left edge.
-        assert_eq!(find_bar_anchor(200.0, 80.0, 200.0, area, true), (120.0, 320.0));
-        // Overflowing LTR: the caret anchors at the right edge, the visible
-        // window is the tail.
-        assert_eq!(find_bar_anchor(0.0, 900.0, 640.0, area, false), (-240.0, 400.0));
-        // Overflowing RTL whose last logical run is LTR: the paragraph is RTL,
-        // so the caret anchors at the left edge even though the leftmost
-        // visual run reads LTR.
-        assert_eq!(find_bar_anchor(0.0, 900.0, 40.0, area, true), (60.0, 100.0));
+        assert_eq!(find_bar_anchor(200.0, 80.0, 200.0, (200.0, 280.0), area, true), (120.0, 320.0));
+        // Overflowing LTR: the caret anchors at the right edge.
+        assert_eq!(find_bar_anchor(0.0, 900.0, 900.0, (0.0, 900.0), area, false), (-500.0, 400.0));
+        // Overflowing RTL: the caret (the run's left edge) anchors left.
+        assert_eq!(find_bar_anchor(100.0, 900.0, 100.0, (100.0, 1000.0), area, true), (0.0, 100.0));
+        // Base RTL whose last logical run is LTR: the caret is that run's
+        // right edge, and the run stays visible at the left edge.
+        assert_eq!(find_bar_anchor(0.0, 900.0, 40.0, (0.0, 40.0), area, true), (100.0, 140.0));
+        // Base LTR whose last logical run is RTL: mirrored.
+        assert_eq!(find_bar_anchor(0.0, 900.0, 640.0, (640.0, 700.0), area, false), (-300.0, 340.0));
+        // A last run wider than the area cannot fully fit: the caret wins.
+        assert_eq!(find_bar_anchor(0.0, 900.0, 500.0, (0.0, 500.0), area, true), (-400.0, 100.0));
+    }
+
+    #[test]
+    fn the_caret_sits_at_the_logical_end() {
+        let mut engine = Engine::new();
+        // Independent oracle at cluster granularity: the trailing edge of
+        // the cluster holding the last logical char, in its run's direction.
+        fn expected(layout: &Layout<Brush>) -> f32 {
+            let line = layout.lines().next().unwrap();
+            let mut pen = line.metrics().offset + line.metrics().inline_min_coord;
+            let mut best = (0usize, 0.0f32, 0.0f32, false);
+            for run in line.runs() {
+                for cluster in run.visual_clusters() {
+                    let (x0, x1) = (pen, pen + cluster.advance());
+                    pen += cluster.advance();
+                    let r = cluster.text_range();
+                    if r.end >= best.0 {
+                        best = (r.end, x0, x1, run.is_rtl());
+                    }
+                }
+            }
+            if best.3 {
+                best.1
+            } else {
+                best.2
+            }
+        }
+        for text in [
+            "abc", "مرحبا", "مرحبا abc", "abc مرحبا", "123 مرحبا", "مرحبا 123", "אבג abc",
+            "aمرb", "اabcا",
+        ] {
+            let layout = engine.text_layout(text, 1.0e6, 14.0, SANS, color([0, 0, 0]), &[], 1.4);
+            let line = layout.lines().next().unwrap();
+            let (caret, span) = line_caret(&line);
+            let want = expected(&layout);
+            assert!((caret - want).abs() < 0.1, "{text:?}: caret {caret} != {want}");
+            assert!(span.1 >= span.0);
+        }
+    }
+
+    #[test]
+    fn index_only_boxes_cull_and_binary_search_their_matches() {
+        let theme = Theme::light();
+        let mut laid = LaidOut::default();
+        // 500 boxes far below the viewport...
+        for i in 0..500 {
+            laid.items.push(Placed::IndexOnly(PlacedIndex {
+                range: i * 10..i * 10 + 5,
+                x: 10.0,
+                y: 5000.0 + i as f32,
+                w: 20.0,
+                h: 10.0,
+            }));
+        }
+        // ...and one visible box.
+        laid.items.push(Placed::IndexOnly(PlacedIndex {
+            range: 9000..9005,
+            x: 10.0,
+            y: 10.0,
+            w: 20.0,
+            h: 10.0,
+        }));
+        // Many matches, the visible box's last: found by binary search.
+        let matches: Vec<_> = (0..1000)
+            .map(|i| i * 10..i * 10 + 5)
+            .chain(std::iter::once(9000..9005))
+            .collect();
+        let mut pixmap = Pixmap::new(100, 100).unwrap();
+        let stats = paint_highlights(
+            &mut pixmap,
+            &laid,
+            &theme,
+            0.0,
+            &mut GlyphCache::new(),
+            None,
+            &matches,
+            None,
+        );
+        assert_eq!(stats.items_visited, 1, "off-screen index boxes were visited");
+        let px = pixmap.pixel(15, 12).unwrap();
+        assert_ne!([px.red(), px.green(), px.blue()], theme.bg, "visible box not highlighted");
     }
 
     #[test]
@@ -4986,6 +5101,51 @@ mod tests {
         assert!(hi >= 1000, "mixed RTL query not right-anchored: {lo}..{hi}");
         // Wider than the Arabic-only query, extending further left.
         assert!(lo + 10 < arabic_lo, "mixed RTL query too narrow: {lo} vs {arabic_lo}");
+        // Overflowing mixed queries keep the last logical run visible at the
+        // anchored edge, not just the caret: count inked columns (a caret is
+        // one column, a word is many).
+        let ink_columns = |p: &Pixmap, x0: usize, x1: usize| {
+            let mut cols = 0;
+            for x in x0..x1 {
+                let mut dark = false;
+                for y in 12..46 {
+                    let i = (y * 1100 + x) * 4;
+                    if p.data()[i] < 80 {
+                        dark = true;
+                        break;
+                    }
+                }
+                if dark {
+                    cols += 1;
+                }
+            }
+            cols
+        };
+        let long_rtl: String = "مرحبا ".repeat(10) + "abc";
+        for _ in 0.."مرحبا abc".chars().count() {
+            view.find_backspace();
+        }
+        for ch in long_rtl.chars() {
+            view.find_type(ch);
+        }
+        let mut overflow = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut overflow);
+        // Base RTL ending in Latin: the Latin run sits at the left edge.
+        let near = ink_columns(&overflow, 748, 778);
+        assert!(near >= 10, "last run hidden at the left edge ({near} columns)");
+        let long_ltr: String = "abc ".repeat(10) + "مرحبا";
+        for _ in 0..long_rtl.chars().count() {
+            view.find_backspace();
+        }
+        for ch in long_ltr.chars() {
+            view.find_type(ch);
+        }
+        let mut overflow = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut overflow);
+        // Base LTR ending in Arabic: the Arabic run sits at the right edge
+        // (the query area ends at ~1006 with a counter shown).
+        let near = ink_columns(&overflow, 978, 1006);
+        assert!(near >= 10, "last run hidden at the right edge ({near} columns)");
     }
 
     #[test]
