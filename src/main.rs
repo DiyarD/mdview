@@ -24,6 +24,8 @@ mod appicon;
 mod db;
 mod doc;
 mod highlight;
+#[cfg(feature = "native")]
+mod native;
 mod sanitize;
 
 const SINGLE_ADDR: &str = "127.0.0.1:17842";
@@ -113,6 +115,24 @@ fn main() {
 
     // Possible file/URL argument (Explorer "Open with" or CLI).
     let open_arg: Option<String> = args.iter().find(|a| !a.starts_with("--")).cloned();
+
+    // Phase 4: the native reading renderer, behind a flag while the WebView
+    // path is still the shipping one. Runs before the single-instance lock so
+    // it can be tried side by side with the normal viewer.
+    #[cfg(feature = "native")]
+    if args.iter().any(|a| a == "--native") {
+        let initial = open_arg
+            .as_deref()
+            .map(resolve_open_arg)
+            .unwrap_or(InitialDoc {
+                name: String::new(),
+                text: String::new(),
+                base: String::new(),
+                source: String::new(),
+            });
+        native::run(&initial.text, initial.name, startup_bg());
+        return;
+    }
 
     // ---- single instance: second launch just signals the first, then exits ----
     let primary_listener: TcpListener = match TcpListener::bind(SINGLE_ADDR) {

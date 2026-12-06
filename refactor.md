@@ -587,6 +587,23 @@ the old writer and span scanner remain only under `#[cfg(test)]` as parity oracl
   Chromium output, 60 fps scroll on a 1 MB document, and measured idle private RAM and frame-time on
   the corpus recorded against the §8.0 budget.
 
+**Status (2026-12-06) — first native slice, behind `--native`.** `src/native/mod.rs` (cargo feature
+`native`, off by default) opens a plain tao window, lays the document model out with `parley`
+(Georgia/Segoe UI/Consolas families, per-run bold/italic/code/link styling), rasterizes glyph outlines
+from `skrifa` through `tiny-skia` into a CPU pixmap and presents with `softbuffer`. Headings,
+paragraphs, tight/loose lists, quotes, code blocks, rules, tables and footnotes render; math/diagrams
+draw a labelled placeholder (Phase 7) and images a box (media phase). Scrolling (wheel, arrows,
+PageUp/Down, Home/End), resize relayout, file drop and Esc-to-exit work. Painting is viewport-culled
+by block and by glyph, and glyph outlines are cached by (font, size, glyph), so frame cost tracks the
+viewport instead of the document; nesting deeper than 24 levels is flattened to text so a 2 KB paste
+of 10k nested quotes cannot overflow the stack. Tests cover layout ordering, width-responsive
+wrapping, real ink on the pixmap, scroll clamping, deep nesting on a 1 MiB stack, the
+viewport-vs-document culling property and same-size resizes keeping the layout. Measured in release:
+a 1 MB document's viewport paints in 6.0 ms warm (30 of 65,940 items visible; the 60 fps target is
+16.7 ms per frame), and the running native window sits at 31.4 MB working set / 9.1 MB private.
+Remaining before the Phase 4 exit is met: images, selection, high-DPI scaling, geometry comparison
+against Chromium, and a recorded frame-time/RAM budget table on the corpus.
+
 ### Phase 5 — Selection, copy, find, annotations (weeks)
 - One selection model over the text index; find bar with highlight-all and per-tab search; annotation
   painting from text ranges.

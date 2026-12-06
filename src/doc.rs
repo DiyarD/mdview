@@ -85,6 +85,7 @@ pub enum Block {
     },
     HtmlBlock(String),
     MetadataBlock {
+        #[allow(dead_code)] // model fidelity: the HTML backend deliberately hides it
         kind: MetadataBlockKind,
         text: String,
     },
@@ -916,6 +917,12 @@ impl Drop for Document {
         let mut inlines = Vec::new();
         drain_model(&mut blocks, &mut inlines);
     }
+}
+
+/// Plain text of a block sequence (no markup), for the native renderer's
+/// flattening fallback and any other content-only consumer.
+pub fn text_of_blocks(blocks: &[Block]) -> String {
+    document_text(blocks)
 }
 
 /* ================================ HTML backend =========================== */

@@ -45,6 +45,15 @@ miniz_oxide = { version = "0.9", default-features = false, features = ["with-all
 global-hotkey = "0.8"
 tray-icon = "0.25"
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_Foundation"] }
+# Phase 4 native reading renderer (behind the `native` feature): pure-Rust text
+# layout, CPU raster and window presentation. None of it is in the default
+# build while the WebView path is still the shipping one.
+parley = { version = "0.14", optional = true }
+tiny-skia = { version = "0.12", optional = true }
+softbuffer = { version = "0.4", optional = true }
+# Glyph outlines for the native renderer come from the same skrifa copy parley
+# already links against.
+skrifa = { version = "0.33", optional = true }
 
 [features]
 default = []
@@ -52,6 +61,9 @@ default = []
 # wreq/BoringSSL) for the image subset §12 accepts losing. Off by default so a
 # plain `cargo build` needs only rustup + MSVC.
 tls-emulation = ["dep:wreq", "dep:wreq-util", "dep:tokio"]
+# Native reading renderer (Phase 4): `mdview --native` opens a window painted by
+# our own layout engine instead of WebView2.
+native = ["dep:parley", "dep:tiny-skia", "dep:softbuffer", "dep:skrifa"]
 
 [profile.release]
 opt-level = "z"

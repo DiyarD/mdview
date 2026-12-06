@@ -1,0 +1,1295 @@
+//! Native reading renderer (Phase 4), behind the `native` feature.
+//!
+//! The document model (`crate::doc`) is laid out with `parley` (pure-Rust text
+//! shaping/line breaking), rasterized with `tiny-skia` into a CPU pixmap, and
+//! presented through `softbuffer` on a plain `tao` window. No WebView2, no
+//! JavaScript. This first slice covers the reading path: headings,
+//! paragraphs, lists, quotes, code, rules, tables and footnotes; math and
+//! diagrams draw a labelled placeholder until Phase 7, and images a box until
+//! the media phase.
+
+use std::num::NonZeroU32;
+
+use parley::{
+    Alignment, FontContext, FontFamily, FontStyle, FontWeight, Layout, LayoutContext,
+    PositionedLayoutItem, StyleProperty,
+};
+use skrifa::{
+    instance::{LocationRef, Size},
+    outline::{DrawSettings, OutlinePen},
+    FontRef, MetadataProvider,
+};
+use tao::{
+    dpi::LogicalSize,
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoop},
+    window::WindowBuilder,
+};
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
+
+use crate::doc::{Block, Document, Heading, Inline, TableBlock};
+
+/* ================================= theme ================================= */
+
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub bg: [u8; 3],
+    pub fg: [u8; 3],
+    pub quote: [u8; 3],
+    pub quote_bar: [u8; 3],
+    pub border: [u8; 3],
+    pub accent: [u8; 3],
+    pub pre_bg: [u8; 3],
+    pub tbl_alt: [u8; 3],
+    pub tbl_head_line: [u8; 3],
+}
+
+impl Theme {
+    pub fn light() -> Self {
+        Self {
+            bg: [250, 247, 241],
+            fg: [44, 38, 32],
+            quote: [119, 106, 82],
+            quote_bar: [207, 192, 158],
+            border: [226, 216, 195],
+            accent: [47, 111, 106],
+            pre_bg: [241, 235, 221],
+            tbl_alt: [244, 239, 226],
+            tbl_head_line: [201, 187, 156],
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            bg: [26, 21, 18],
+            fg: [233, 225, 211],
+            quote: [165, 151, 125],
+            quote_bar: [77, 67, 50],
+            border: [58, 50, 39],
+            accent: [208, 164, 104],
+            pre_bg: [35, 29, 22],
+            tbl_alt: [32, 26, 20],
+            tbl_head_line: [87, 73, 58],
+        }
+    }
+
+    pub fn from_background(bg: (u8, u8, u8, u8)) -> Self {
+        if bg.0 < 128 {
+            Self::dark()
+        } else {
+            Self::light()
+        }
+    }
+}
+
+/* ============================== display list ============================= */
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Brush {
+    pub color: [u8; 4],
+}
+
+// parley has a blanket `Brush` impl for Clone + PartialEq + Default + Debug.
+
+pub struct PlacedText {
+    pub x: f32,
+    pub y: f32,
+    pub layout: Layout<Brush>,
+}
+
+pub struct PlacedRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub color: [u8; 4],
+    pub radius: f32,
+}
+
+pub struct PlacedLine {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+    pub width: f32,
+    pub color: [u8; 4],
+}
+
+pub enum Placed {
+    Text(PlacedText),
+    Rect(PlacedRect),
+    Line(PlacedLine),
+}
+
+#[derive(Default)]
+pub struct LaidOut {
+    pub items: Vec<Placed>,
+    pub height: f32,
+}
+
+/* ============================== font engine ============================== */
+
+pub struct Engine {
+    font_cx: FontContext,
+    layout_cx: LayoutContext<Brush>,
+}
+
+const SERIF: &str = "Georgia";
+const SANS: &str = "Segoe UI";
+const MONO: &str = "Consolas";
+
+fn color(c: [u8; 3]) -> Brush {
+    Brush { color: [c[0], c[1], c[2], 255] }
+}
+
+fn rgba(c: [u8; 4]) -> Brush {
+    Brush { color: c }
+}
+
+fn accent(theme: Theme) -> [u8; 4] {
+    [theme.accent[0], theme.accent[1], theme.accent[2], 255]
+}
+
+impl Engine {
+    pub fn new() -> Self {
+        Self {
+            font_cx: FontContext::new(),
+            layout_cx: LayoutContext::new(),
+        }
+    }
+
+    /// Lay the whole document out at `width` logical pixels.
+    pub fn layout(&mut self, document: &Document, width: f32, theme: &Theme) -> LaidOut {
+        let mut cursor = Cursor {
+            engine: self,
+            out: LaidOut::default(),
+            width: width.max(160.0),
+            y: 0.0,
+            theme,
+            indent: 0.0,
+        };
+        for block in &document.blocks {
+            cursor.block(block, 0);
+        }
+        cursor.out.height = cursor.y;
+        cursor.out
+    }
+
+    fn text_layout(
+        &mut self,
+        text: &str,
+        width: f32,
+        base_size: f32,
+        family: &str,
+        brush: Brush,
+        styles: &[StyleRun],
+        line_height: f32,
+    ) -> Layout<Brush> {
+        let mut builder = self.layout_cx.ranged_builder(&mut self.font_cx, text, 1.0, true);
+        builder.push_default(StyleProperty::FontFamily(FontFamily::Source(family.into())));
+        builder.push_default(StyleProperty::FontSize(base_size));
+        builder.push_default(StyleProperty::LineHeight(
+            parley::LineHeight::FontSizeRelative(line_height),
+        ));
+        builder.push_default(StyleProperty::Brush(brush));
+        for style in styles {
+            match style.style {
+                InlineStyle::Strong => {
+                    builder.push(StyleProperty::FontWeight(FontWeight::new(600.0)), style.range.clone())
+                }
+                InlineStyle::Emphasis => {
+                    builder.push(StyleProperty::FontStyle(FontStyle::Italic), style.range.clone())
+                }
+                InlineStyle::Strike => {
+                    builder.push(StyleProperty::Strikethrough(true), style.range.clone())
+                }
+                InlineStyle::Code => {
+                    builder.push(
+                        StyleProperty::FontFamily(FontFamily::Source(MONO.into())),
+                        style.range.clone(),
+                    );
+                    builder.push(
+                        StyleProperty::FontSize(base_size * 0.86),
+                        style.range.clone(),
+                    );
+                }
+                InlineStyle::Link => {
+                    builder.push(StyleProperty::Underline(true), style.range.clone());
+                    if let Some(c) = style.color {
+                        builder.push(StyleProperty::Brush(rgba(c)), style.range.clone());
+                    }
+                }
+                InlineStyle::Superscript => {
+                    builder.push(StyleProperty::FontSize(base_size * 0.7), style.range.clone())
+                }
+                InlineStyle::Subscript => {
+                    builder.push(StyleProperty::FontSize(base_size * 0.7), style.range.clone())
+                }
+            }
+        }
+        let mut layout = builder.build(text);
+        layout.set_alignment(Alignment::Start, Default::default());
+        layout.break_all_lines(Some(width));
+        layout
+    }
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/* ============================== inline runs ============================== */
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum InlineStyle {
+    Strong,
+    Emphasis,
+    Strike,
+    Code,
+    Link,
+    Superscript,
+    Subscript,
+}
+
+#[derive(Clone, Debug)]
+pub struct StyleRun {
+    pub range: std::ops::Range<usize>,
+    pub style: InlineStyle,
+    /// Explicit ink for this run (used for links, which take the accent).
+    pub color: Option<[u8; 4]>,
+}
+
+impl StyleRun {
+    fn new(range: std::ops::Range<usize>, style: InlineStyle) -> Self {
+        Self { range, style, color: None }
+    }
+}
+
+/// Flattened inline content: plain text plus the style ranges over it.
+#[derive(Default, Debug)]
+pub struct FlatInline {
+    pub text: String,
+    pub styles: Vec<StyleRun>,
+}
+
+impl FlatInline {
+    fn push(&mut self, text: &str, style: Option<InlineStyle>) {
+        let start = self.text.len();
+        self.text.push_str(text);
+        if let Some(style) = style {
+            self.styles.push(StyleRun::new(start..self.text.len(), style));
+        }
+    }
+
+    fn push_all(&mut self, inlines: &[Inline], inherited: Option<InlineStyle>, accent: [u8; 4]) {
+        // Iterative for the same reason as the model: inline nesting has no
+        // depth limit and this runs on untrusted documents.
+        enum Job<'a> {
+            Inlines(&'a [Inline], Option<InlineStyle>),
+            Inline(&'a Inline, Option<InlineStyle>),
+            Text(&'a str, Option<InlineStyle>),
+            Owned(String, Option<InlineStyle>),
+            LinkEnd(usize, [u8; 4]),
+        }
+        let mut stack = vec![Job::Inlines(inlines, inherited)];
+        while let Some(job) = stack.pop() {
+            match job {
+                Job::Inlines(list, style) => {
+                    for inline in list.iter().rev() {
+                        stack.push(Job::Inline(inline, style));
+                    }
+                }
+                Job::Inline(inline, inherited) => match inline {
+                    Inline::Text(t) => stack.push(Job::Text(t, inherited)),
+                    Inline::Code(t) => stack.push(Job::Text(t, Some(InlineStyle::Code))),
+                    Inline::InlineMath(t) => {
+                        stack.push(Job::Owned(format!("${t}$"), None))
+                    }
+                    Inline::DisplayMath(t) => {
+                        stack.push(Job::Owned(format!("$${t}$$"), None))
+                    }
+                    Inline::InlineHtml(html) | Inline::Html(html) => {
+                        stack.push(Job::Owned(crate::sanitize::raw_text(html), None))
+                    }
+                    Inline::SoftBreak | Inline::HardBreak => stack.push(Job::Text(" ", None)),
+                    Inline::Rule => {}
+                    Inline::FootnoteReference(name) => {
+                        stack.push(Job::Owned(format!("[{name}]"), None))
+                    }
+                    Inline::TaskListMarker(done) => {
+                        stack.push(Job::Text(if *done { "[x] " } else { "[ ] " }, None))
+                    }
+                    Inline::Emphasis(c) => {
+                        stack.push(Job::Inlines(c, Some(InlineStyle::Emphasis)))
+                    }
+                    Inline::Strong(c) => stack.push(Job::Inlines(c, Some(InlineStyle::Strong))),
+                    Inline::Strikethrough(c) => {
+                        stack.push(Job::Inlines(c, Some(InlineStyle::Strike)))
+                    }
+                    Inline::Subscript(c) => {
+                        stack.push(Job::Inlines(c, Some(InlineStyle::Subscript)))
+                    }
+                    Inline::Superscript(c) => {
+                        stack.push(Job::Inlines(c, Some(InlineStyle::Superscript)))
+                    }
+                    Inline::Link(link) => {
+                        stack.push(Job::LinkEnd(self.text.len(), accent));
+                        stack.push(Job::Inlines(&link.content, inherited));
+                    }
+                    Inline::Image(image) => {
+                        stack.push(Job::Inlines(&image.alt, None));
+                        stack.push(Job::Text("\u{fffc}", None));
+                    }
+                },
+                Job::Text(t, style) => self.push(t, style),
+                Job::Owned(s, style) => self.push(&s, style),
+                Job::LinkEnd(start, accent) => self.styles.push(StyleRun {
+                    range: start..self.text.len(),
+                    style: InlineStyle::Link,
+                    color: Some(accent),
+                }),
+            }
+        }
+    }
+}
+
+impl FlatInline {
+    pub fn from_inlines(inlines: &[Inline], accent: [u8; 4]) -> Self {
+        let mut flat = Self::default();
+        flat.push_all(inlines, None, accent);
+        flat
+    }
+}
+
+/* ================================ layout ================================= */
+
+struct Cursor<'a> {
+    engine: &'a mut Engine,
+    out: LaidOut,
+    width: f32,
+    y: f32,
+    theme: &'a Theme,
+    indent: f32,
+}
+
+const BODY: f32 = 16.0;
+const LINE: f32 = 1.6;
+/// Containers recurse while laying out; past this depth the rest of the
+/// subtree is rendered as flattened text at the current indent, so a 2 KB
+/// paste of 10k nested quotes cannot overflow the stack.
+const MAX_NEST: usize = 24;
+
+impl<'a> Cursor<'a> {
+    fn push(&mut self, item: Placed) {
+        self.out.items.push(item);
+    }
+
+    fn text(
+        &mut self,
+        text: &str,
+        x: f32,
+        width: f32,
+        size: f32,
+        family: &str,
+        brush: Brush,
+        styles: &[StyleRun],
+        line_height: f32,
+    ) -> f32 {
+        if text.trim().is_empty() {
+            return 0.0;
+        }
+        let layout =
+            self.engine
+                .text_layout(text, width, size, family, brush, styles, line_height);
+        let height = layout.height();
+        self.push(Placed::Text(PlacedText { x, y: self.y, layout }));
+        height
+    }
+
+    fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4], radius: f32) {
+        self.push(Placed::Rect(PlacedRect { x, y, w, h, color, radius }));
+    }
+
+    fn line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: [u8; 4]) {
+        self.push(Placed::Line(PlacedLine { x1, y1, x2, y2, width, color }));
+    }
+
+    fn block(&mut self, block: &Block, depth: usize) {
+        let theme = *self.theme;
+        let left = self.indent;
+        let width = (self.width - left).max(80.0);
+        if depth >= MAX_NEST {
+            let text = crate::doc::text_of_blocks(std::slice::from_ref(block));
+            let h = self.text(&text, left, width, BODY, SERIF, color(theme.fg), &[], LINE);
+            self.y += h + 10.0;
+            return;
+        }
+        match block {
+            Block::Heading(heading) => {
+                self.y += 14.0;
+                self.heading(heading, left, width, depth);
+                self.y += 6.0;
+            }
+            Block::Paragraph(inlines) | Block::Inline(inlines) => {
+                let flat = FlatInline::from_inlines(inlines, accent(*self.theme));
+                let h = self.text(
+                    &flat.text,
+                    left,
+                    width,
+                    BODY,
+                    SERIF,
+                    color(theme.fg),
+                    &flat.styles,
+                    LINE,
+                );
+                self.y += h + 10.0;
+            }
+            Block::CodeBlock(code) => {
+                let pad = 12.0;
+                let text = code.chunks.concat();
+                let mut layouts = Vec::new();
+                let mut total = 0.0f32;
+                for line in text.lines() {
+                    let layout = self.engine.text_layout(
+                        line,
+                        width - pad * 2.0,
+                        13.0,
+                        MONO,
+                        color(theme.fg),
+                        &[],
+                        1.4,
+                    );
+                    total += layout.height();
+                    layouts.push(layout);
+                }
+                let h = total.max(18.2) + pad * 2.0;
+                self.rect(left, self.y, width, h, [theme.pre_bg[0], theme.pre_bg[1], theme.pre_bg[2], 255], 8.0);
+                let mut inner_y = self.y + pad;
+                for layout in layouts {
+                    let lh = layout.height();
+                    self.push(Placed::Text(PlacedText { x: left + pad, y: inner_y, layout }));
+                    inner_y += lh;
+                }
+                self.y += h + 12.0;
+            }
+            Block::BlockQuote { kind, children } => {
+                let bar = 3.0;
+                let pad = 14.0;
+                let start = self.y;
+                self.indent += bar + pad;
+                for child in children {
+                    self.block(child, depth + 1);
+                }
+                self.indent -= bar + pad;
+                let h = (self.y - start).max(1.0);
+                self.rect(left, start, bar, h, [theme.quote_bar[0], theme.quote_bar[1], theme.quote_bar[2], 255], 0.0);
+                let _ = kind;
+                self.y += 6.0;
+            }
+            Block::List { items, start } => {
+                let mut number = start.unwrap_or(1);
+                for item in items {
+                    if let Block::ListItem(children) = item {
+                        let marker = match start {
+                            Some(_) => format!("{number}. "),
+                            None => "• ".to_string(),
+                        };
+                        number += 1;
+                        let marker_w = if start.is_some() { 30.0 } else { 16.0 };
+                        let marker_y = self.y;
+                        self.text(
+                            &marker,
+                            left,
+                            marker_w,
+                            BODY,
+                            SERIF,
+                            color(self.theme.quote),
+                            &[],
+                            LINE,
+                        );
+                        self.indent += marker_w;
+                        for child in children {
+                            self.block(child, depth + 1);
+                        }
+                        self.indent -= marker_w;
+                        if self.y == marker_y {
+                            self.y += BODY * LINE;
+                        }
+                    }
+                }
+                self.y += 4.0;
+            }
+            Block::ListItem(children) => {
+                for child in children {
+                    self.block(child, depth + 1);
+                }
+            }
+            Block::Table(table) => {
+                self.table(table, left, width);
+                self.y += 12.0;
+            }
+            Block::FootnoteDefinition { name, children } => {
+                let h = self.text(
+                    &format!("[{name}]"),
+                    left,
+                    width,
+                    13.0,
+                    SANS,
+                    color(theme.quote),
+                    &[],
+                    1.4,
+                );
+                self.y += h;
+                self.indent += 18.0;
+                for child in children {
+                    self.block(child, depth + 1);
+                }
+                self.indent -= 18.0;
+                self.y += 6.0;
+            }
+            Block::HtmlBlock(html) => {
+                let text = crate::sanitize::raw_text(html);
+                if !text.trim().is_empty() {
+                    let h = self.text(&text, left, width, BODY, SERIF, color(theme.fg), &[], LINE);
+                    self.y += h + 8.0;
+                }
+            }
+            Block::MetadataBlock { .. } => {}
+            Block::Rule => {
+                self.y += 12.0;
+                self.line(
+                    left,
+                    self.y,
+                    left + width,
+                    self.y,
+                    1.0,
+                    [theme.border[0], theme.border[1], theme.border[2], 255],
+                );
+                self.y += 14.0;
+            }
+            Block::DisplayMath(text) => {
+                let h = self.placeholder(&format!("math: {}", first_line(text)), left, width, 72.0);
+                self.y += h + 10.0;
+            }
+        }
+    }
+
+    fn heading(&mut self, heading: &Heading, left: f32, width: f32, _depth: usize) {
+        let size = match heading.level {
+            pulldown_cmark::HeadingLevel::H1 => 32.0,
+            pulldown_cmark::HeadingLevel::H2 => 25.0,
+            pulldown_cmark::HeadingLevel::H3 => 21.0,
+            pulldown_cmark::HeadingLevel::H4 => 18.0,
+            pulldown_cmark::HeadingLevel::H5 => 16.0,
+            pulldown_cmark::HeadingLevel::H6 => 14.0,
+        };
+        let flat = FlatInline::from_inlines(&heading.inlines, accent(*self.theme));
+        let brush = if matches!(heading.level, pulldown_cmark::HeadingLevel::H6) {
+            color(self.theme.quote)
+        } else {
+            color(self.theme.fg)
+        };
+        let mut styles = flat.styles.clone();
+        styles.push(StyleRun::new(0..flat.text.len(), InlineStyle::Strong));
+        let h = self.text(&flat.text, left, width, size, SERIF, brush, &styles, 1.25);
+        self.y += h;
+    }
+
+    fn placeholder(&mut self, label: &str, left: f32, width: f32, height: f32) -> f32 {
+        let theme = *self.theme;
+        self.rect(
+            left,
+            self.y,
+            width,
+            height,
+            [theme.pre_bg[0], theme.pre_bg[1], theme.pre_bg[2], 255],
+            8.0,
+        );
+        self.text(
+            label,
+            left + 12.0,
+            width - 24.0,
+            12.0,
+            MONO,
+            color(theme.quote),
+            &[],
+            1.4,
+        );
+        height
+    }
+
+    fn table(&mut self, table: &TableBlock, left: f32, width: f32) {
+        let theme = *self.theme;
+        let columns = table
+            .head
+            .len()
+            .max(table.rows.iter().map(|r| r.len()).max().unwrap_or(0))
+            .max(1);
+        let col_w = width / columns as f32;
+        let pad = 8.0;
+        self.table_row(&table.head, left, col_w, pad, true);
+        self.line(
+            left,
+            self.y,
+            left + width,
+            self.y,
+            1.0,
+            [theme.tbl_head_line[0], theme.tbl_head_line[1], theme.tbl_head_line[2], 255],
+        );
+        for (i, row) in table.rows.iter().enumerate() {
+            let h = self.table_row_height(row, col_w, pad);
+            if i % 2 == 1 {
+                self.rect(
+                    left,
+                    self.y,
+                    width,
+                    h,
+                    [theme.tbl_alt[0], theme.tbl_alt[1], theme.tbl_alt[2], 255],
+                    0.0,
+                );
+            }
+            self.table_row(row, left, col_w, pad, false);
+        }
+        self.line(
+            left,
+            self.y,
+            left + width,
+            self.y,
+            1.0,
+            [theme.border[0], theme.border[1], theme.border[2], 255],
+        );
+    }
+
+    fn table_row_height(&mut self, cells: &[Vec<Inline>], col_w: f32, pad: f32) -> f32 {
+        let theme = *self.theme;
+        let mut h: f32 = 26.0;
+        for cell in cells {
+            let flat = FlatInline::from_inlines(cell, accent(theme));
+            let layout = self.engine.text_layout(
+                &flat.text,
+                col_w - pad * 2.0,
+                14.0,
+                SERIF,
+                color(theme.fg),
+                &flat.styles,
+                1.35,
+            );
+            h = h.max(layout.height() + 12.0);
+        }
+        h
+    }
+
+    fn table_row(
+        &mut self,
+        cells: &[Vec<Inline>],
+        left: f32,
+        col_w: f32,
+        pad: f32,
+        header: bool,
+    ) -> f32 {
+        let theme = *self.theme;
+        let top = self.y;
+        let mut row_h: f32 = 26.0;
+        for (i, cell) in cells.iter().enumerate() {
+            let flat = FlatInline::from_inlines(cell, accent(theme));
+            let layout = self.engine.text_layout(
+                &flat.text,
+                col_w - pad * 2.0,
+                14.0,
+                SERIF,
+                color(if header { theme.fg } else { theme.fg }),
+                &flat.styles,
+                1.35,
+            );
+            let h = layout.height();
+            row_h = row_h.max(h + 12.0);
+            let x = left + i as f32 * col_w + pad;
+            let y = top + 6.0;
+            self.push(Placed::Text(PlacedText { x, y, layout }));
+        }
+        self.line(
+            left,
+            top + row_h,
+            left + col_w * cells.len() as f32,
+            top + row_h,
+            1.0,
+            [theme.border[0], theme.border[1], theme.border[2], 255],
+        );
+        self.y += row_h;
+        row_h
+    }
+}
+
+fn first_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.chars().count() > 60 {
+        line.chars().take(60).collect::<String>() + "…"
+    } else {
+        line.to_string()
+    }
+}
+
+/* ================================ painting =============================== */
+
+/// Rasterized glyph outlines, keyed by (font blob, face, size, glyph). A
+/// document repeats a few hundred distinct glyphs millions of times, so
+/// rebuilding each outline per occurrence is the difference between a
+/// snappy page and a slideshow.
+#[derive(Default)]
+pub struct GlyphCache {
+    paths: std::collections::HashMap<(usize, u32, u32, u32), Option<tiny_skia::Path>>,
+}
+
+impl GlyphCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn path(
+        &mut self,
+        font: &parley::FontData,
+        size: f32,
+        id: u32,
+    ) -> Option<&tiny_skia::Path> {
+        let key = (font.data.as_ref().as_ptr() as usize, font.index, size.to_bits(), id);
+        let entry = self.paths.entry(key).or_insert_with(|| {
+            let font_ref = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
+            let outline = font_ref.outline_glyphs().get(skrifa::GlyphId::new(id))?;
+            let mut pen = TinyPen { builder: PathBuilder::new() };
+            let settings = DrawSettings::unhinted(Size::new(size), LocationRef::default());
+            outline.draw(settings, &mut pen).ok()?;
+            pen.builder.finish()
+        });
+        entry.as_ref()
+    }
+}
+
+pub fn paint(out: &mut Pixmap, laid: &LaidOut, theme: &Theme, scroll: f32, cache: &mut GlyphCache) {
+    out.fill(tiny_skia::Color::from_rgba8(
+        theme.bg[0],
+        theme.bg[1],
+        theme.bg[2],
+        255,
+    ));
+    // Only what the viewport can show: scrolling stays O(visible), not
+    // O(document), so a 1 MB page keeps the same frame cost as a short one.
+    let top = scroll - 64.0;
+    let bottom = scroll + out.height() as f32 + 64.0;
+    for item in &laid.items {
+        match item {
+            Placed::Rect(r) => {
+                if r.y + r.h < top || r.y > bottom {
+                    continue;
+                }
+                let mut paint = Paint::default();
+                paint.set_color_rgba8(r.color[0], r.color[1], r.color[2], r.color[3]);
+                let rect =
+                    tiny_skia::Rect::from_xywh(r.x, r.y - scroll, r.w.max(0.0), r.h.max(0.0));
+                if let Some(rect) = rect {
+                    if r.radius > 0.0 {
+                        let path = PathBuilder::from_rect(rect);
+                        out.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                    } else {
+                        out.fill_rect(rect, &paint, Transform::identity(), None);
+                    }
+                }
+            }
+            Placed::Line(l) => {
+                if l.y1 < top || l.y1 > bottom {
+                    continue;
+                }
+                let mut paint = Paint::default();
+                paint.set_color_rgba8(l.color[0], l.color[1], l.color[2], l.color[3]);
+                let (y1, y2) = (l.y1 - scroll, l.y2 - scroll);
+                let dx = l.x2 - l.x1;
+                let dy = y2 - y1;
+                let len = (dx * dx + dy * dy).sqrt().max(0.01);
+                let nx = -dy / len * l.width / 2.0;
+                let ny = dx / len * l.width / 2.0;
+                let mut pb = PathBuilder::new();
+                pb.move_to(l.x1 + nx, y1 + ny);
+                pb.line_to(l.x2 + nx, y2 + ny);
+                pb.line_to(l.x2 - nx, y2 - ny);
+                pb.line_to(l.x1 - nx, y1 - ny);
+                pb.close();
+                if let Some(path) = pb.finish() {
+                    out.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+            Placed::Text(t) => {
+                if t.y + t.layout.height() < top || t.y > bottom {
+                    continue;
+                }
+                paint_text(out, t, scroll, cache)
+            }
+        }
+    }
+}
+
+fn paint_text(out: &mut Pixmap, text: &PlacedText, scroll: f32, cache: &mut GlyphCache) {
+    let viewport = out.height() as f32;
+    for line in text.layout.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(run) = item else {
+                continue;
+            };
+            let color = run.style().brush.color;
+            let font = run.run().font();
+            let font_size = run.run().font_size();
+            for glyph in run.positioned_glyphs() {
+                let y = text.y + glyph.y - scroll;
+                // A glyph is at most one em tall; skip the off-screen ones so
+                // painting cost tracks the viewport.
+                if y < -font_size * 2.0 || y > viewport + font_size * 2.0 {
+                    continue;
+                }
+                let Some(path) = cache.path(font, font_size, glyph.id) else {
+                    continue;
+                };
+                let mut paint = Paint::default();
+                paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
+                let transform = Transform::from_translate(text.x + glyph.x, y);
+                out.fill_path(path, &paint, FillRule::Winding, transform, None);
+            }
+        }
+    }
+}
+
+struct TinyPen {
+    builder: PathBuilder,
+}
+
+impl OutlinePen for TinyPen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.builder.move_to(x, -y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.builder.line_to(x, -y);
+    }
+
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.builder.quad_to(cx0, -cy0, x, -y);
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.builder.cubic_to(cx0, -cy0, cx1, -cy1, x, -y);
+    }
+
+    fn close(&mut self) {
+        self.builder.close();
+    }
+}
+
+/* ================================= window ================================ */
+
+pub struct NativeView {
+    pub document: Document,
+    pub name: String,
+    pub theme: Theme,
+    pub width: u32,
+    pub height: u32,
+    pub scroll: f32,
+    pub content_height: f32,
+    pub engine: Engine,
+    laid: Option<LaidOut>,
+    cache: GlyphCache,
+}
+
+impl NativeView {
+    pub fn new(text: &str, name: String, background: (u8, u8, u8, u8)) -> Self {
+        Self {
+            document: Document::parse(text),
+            name,
+            theme: Theme::from_background(background),
+            width: 1100,
+            height: 750,
+            scroll: 0.0,
+            content_height: 0.0,
+            engine: Engine::new(),
+            laid: None,
+            cache: GlyphCache::new(),
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let (width, height) = (width.max(1), height.max(1));
+        if (self.width, self.height) != (width, height) {
+            self.width = width;
+            self.height = height;
+            self.laid = None;
+        }
+    }
+
+    pub fn set_document(&mut self, text: &str, name: String) {
+        self.document = Document::parse(text);
+        self.name = name;
+        self.scroll = 0.0;
+        self.laid = None;
+    }
+
+    pub fn scroll_by(&mut self, delta: f32) {
+        self.scroll = (self.scroll - delta).clamp(0.0, (self.content_height - self.height as f32).max(0.0));
+    }
+
+    fn layout(&mut self) {
+        if self.laid.is_some() {
+            return;
+        }
+        let margin = ((self.width as f32 - 860.0) / 2.0).max(24.0);
+        let mut engine = std::mem::replace(&mut self.engine, Engine::new());
+        let laid = engine.layout(&self.document, self.width as f32 - margin * 2.0, &self.theme);
+        self.engine = engine;
+        self.content_height = laid.height + margin;
+        // Shift every item by the reading margin.
+        let mut laid = laid;
+        for item in &mut laid.items {
+            match item {
+                Placed::Text(t) => t.x += margin,
+                Placed::Rect(r) => r.x += margin,
+                Placed::Line(l) => {
+                    l.x1 += margin;
+                    l.x2 += margin;
+                }
+            }
+        }
+        laid.height += margin;
+        self.laid = Some(laid);
+    }
+
+    pub fn paint(&mut self, pixmap: &mut Pixmap) {
+        self.layout();
+        let scroll = self.scroll;
+        let laid = self.laid.as_ref().unwrap();
+        paint(pixmap, laid, &self.theme, scroll, &mut self.cache);
+        // Scrollbar
+        if self.content_height > self.height as f32 {
+            let track_h = self.height as f32;
+            let thumb_h = (track_h * track_h / self.content_height).max(32.0);
+            let thumb_y = (track_h - thumb_h) * self.scroll
+                / (self.content_height - track_h).max(1.0);
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(
+                self.theme.quote_bar[0],
+                self.theme.quote_bar[1],
+                self.theme.quote_bar[2],
+                200,
+            );
+            if let Some(rect) = tiny_skia::Rect::from_xywh(self.width as f32 - 8.0, thumb_y, 4.0, thumb_h) {
+                pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+            }
+        }
+    }
+
+    pub fn scroll_top(&mut self) {
+        self.scroll = 0.0;
+    }
+}
+
+pub fn run(initial_text: &str, name: String, background: (u8, u8, u8, u8)) {
+    let event_loop = EventLoop::new();
+    let title = if name.is_empty() {
+        "mdview — native".to_string()
+    } else {
+        format!("mdview — {name}")
+    };
+    let window = std::rc::Rc::new(
+        WindowBuilder::new()
+            .with_title(title)
+            .with_inner_size(LogicalSize::new(1100.0, 750.0))
+            .with_min_inner_size(LogicalSize::new(480.0, 360.0))
+            .with_background_color(background)
+            .build(&event_loop)
+            .expect("create native window"),
+    );
+
+    let context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
+    let mut surface = softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
+    let mut view = NativeView::new(initial_text, name, background);
+
+    event_loop.run(move |event, _, control_flow| {
+        let window = window.clone();
+        *control_flow = ControlFlow::Wait;
+        match event {
+            Event::WindowEvent { event, .. } => match event {
+                WindowEvent::CloseRequested => *control_flow = ControlFlow::Exit,
+                WindowEvent::Resized(size) => {
+                    view.resize(size.width, size.height);
+                    window.request_redraw();
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let dy = match delta {
+                        tao::event::MouseScrollDelta::LineDelta(_, y) => y * 48.0,
+                        tao::event::MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                        _ => 0.0,
+                    };
+                    view.scroll_by(dy);
+                    window.request_redraw();
+                }
+                WindowEvent::KeyboardInput { event, .. } => {
+                    use tao::event::ElementState;
+                    use tao::keyboard::KeyCode;
+                    if event.state == ElementState::Pressed {
+                        let page = view.height as f32 * 0.9;
+                        match event.physical_key {
+                            KeyCode::ArrowDown => view.scroll_by(-48.0),
+                            KeyCode::ArrowUp => view.scroll_by(48.0),
+                            KeyCode::PageDown | KeyCode::Space => view.scroll_by(-page),
+                            KeyCode::PageUp => view.scroll_by(page),
+                            KeyCode::Home => view.scroll_top(),
+                            KeyCode::End => view.scroll_by(-f32::MAX / 4.0),
+                            KeyCode::Escape => *control_flow = ControlFlow::Exit,
+                            _ => return,
+                        }
+                        window.request_redraw();
+                    }
+                }
+                WindowEvent::DroppedFile(path) => {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        view.set_document(&text, name.clone());
+                        window.set_title(&format!("mdview — {name}"));
+                        window.request_redraw();
+                    }
+                }
+                _ => {}
+            },
+            Event::RedrawRequested(_) => {
+                let size = window.inner_size();
+                let (w, h) = (size.width.max(1), size.height.max(1));
+                view.resize(w, h);
+                let (Some(w_nz), Some(h_nz)) = (NonZeroU32::new(w), NonZeroU32::new(h)) else {
+                    return;
+                };
+                if surface.resize(w_nz, h_nz).is_err() {
+                    return;
+                }
+                let Ok(mut buffer) = surface.buffer_mut() else {
+                    return;
+                };
+                let mut pixmap = Pixmap::new(w, h).expect("pixmap");
+                view.paint(&mut pixmap);
+                let data = pixmap.data();
+                for (dst, px) in buffer.iter_mut().zip(data.chunks_exact(4)) {
+                    *dst = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | px[2] as u32;
+                }
+                let _ = buffer.present();
+            }
+            _ => {}
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &str = "# Title\n\nA paragraph with **bold**, *italic*, `code` and [a link](x.md).\n\n- one\n- two\n  - nested\n\n> quoted text\n\n```rust\nfn main() { let x = 1; }\n```\n\n---\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nFootnote[^1].\n\n[^1]: the note\n\n$$\nx = 1\n$$\n";
+
+    fn fixture_document() -> Document {
+        Document::parse(FIXTURE)
+    }
+
+    fn laid(width: f32) -> LaidOut {
+        Engine::new().layout(&fixture_document(), width, &Theme::light())
+    }
+
+    #[test]
+    fn theme_follows_background() {
+        let dark = Theme::from_background((26, 21, 18, 255));
+        let light = Theme::from_background((250, 247, 241, 255));
+        assert!(dark.fg[0] > dark.bg[0], "dark ink must be lighter than paper");
+        assert!(light.fg[0] < light.bg[0], "light ink must be darker than paper");
+        assert_eq!(Theme::from_background((26, 21, 18, 255)).bg, dark.bg);
+        assert_eq!(Theme::from_background((250, 247, 241, 255)).bg, light.bg);
+    }
+
+    #[test]
+    fn layout_places_every_block_kind() {
+        let laid = laid(800.0);
+        assert!(laid.height > 200.0, "height {}", laid.height);
+        let texts = laid.items.iter().filter(|i| matches!(i, Placed::Text(_))).count();
+        let rules = laid.items.iter().filter(|i| matches!(i, Placed::Line(_))).count();
+        assert!(texts >= 8, "only {texts} text runs");
+        assert!(rules >= 1, "the horizontal rule and table lines must be drawn");
+        // Every placed item is inside the measured content box.
+        for item in &laid.items {
+            let (x, y) = match item {
+                Placed::Text(t) => (t.x, t.y),
+                Placed::Rect(r) => (r.x, r.y),
+                Placed::Line(l) => (l.x1, l.y1),
+            };
+            assert!(x >= 0.0 && y >= -1.0 && y <= laid.height + 1.0, "item outside: {x},{y}");
+        }
+    }
+
+    #[test]
+    fn layout_is_stable_and_width_responsive() {
+        let long = "word ".repeat(160);
+        let document = Document::parse(&format!("# H\n\n{long}\n\n```rust\nfn main() {{}}\n```\n"));
+        let narrow = Engine::new().layout(&document, 300.0, &Theme::light());
+        let wide = Engine::new().layout(&document, 900.0, &Theme::light());
+        assert!(
+            narrow.height > wide.height,
+            "narrow column should wrap more: {} vs {}",
+            narrow.height,
+            wide.height
+        );
+        let again = Engine::new().layout(&document, 900.0, &Theme::light());
+        assert_eq!(wide.items.len(), again.items.len());
+        assert_eq!(wide.height, again.height);
+    }
+
+    #[test]
+    fn paint_puts_ink_on_the_paper() {
+        let laid = laid(800.0);
+        let theme = Theme::light();
+        let mut pixmap = Pixmap::new(800, 600).unwrap();
+        paint(&mut pixmap, &laid, &theme, 0.0, &mut GlyphCache::new());
+        let data = pixmap.data();
+        let bg = [theme.bg[0], theme.bg[1], theme.bg[2]];
+        let ink = data
+            .chunks_exact(4)
+            .filter(|px| [px[0], px[1], px[2]] != bg)
+            .count();
+        assert!(ink > 2000, "only {ink} non-background pixels");
+        // Corners stay paper.
+        let corner = &data[..4];
+        assert_eq!([corner[0], corner[1], corner[2]], bg);
+    }
+
+    #[test]
+    fn scrolling_changes_what_is_painted() {
+        let mut document = String::new();
+        for i in 0..200 {
+            document.push_str(&format!("Paragraph {i} of a long document.\n\n"));
+        }
+        let mut view = NativeView::new(&document, "long".into(), (250, 247, 241, 255));
+        view.resize(800, 400);
+        let mut first = Pixmap::new(800, 400).unwrap();
+        view.paint(&mut first);
+        assert!(view.content_height > 400.0, "content {}", view.content_height);
+        view.scroll_by(-600.0);
+        assert!(view.scroll > 0.0);
+        let mut second = Pixmap::new(800, 400).unwrap();
+        view.paint(&mut second);
+        assert_ne!(first.data(), second.data());
+        // Scrolling past the end clamps.
+        view.scroll_by(-1e9);
+        assert!(view.scroll <= view.content_height - 400.0 + 0.5);
+    }
+
+    #[test]
+    #[ignore = "manual visual probe: writes target/native-preview.png"]
+    fn dump_fixture_png() {
+        let md = std::fs::read_to_string("docs/demo/field-notes.md").unwrap_or_else(|_| FIXTURE.into());
+        let document = Document::parse(&md);
+        let theme = Theme::light();
+        let laid = Engine::new().layout(&document, 860.0, &theme);
+        let h = (laid.height.ceil() as u32 + 40).min(6000);
+        let mut pixmap = Pixmap::new(860, h).unwrap();
+        paint(&mut pixmap, &laid, &theme, 0.0, &mut GlyphCache::new());
+        std::fs::create_dir_all("target").unwrap();
+        pixmap.save_png("target/native-preview.png").unwrap();
+        let dark = Theme::dark();
+        let laid = Engine::new().layout(&document, 860.0, &dark);
+        let mut pixmap = Pixmap::new(860, h).unwrap();
+        paint(&mut pixmap, &laid, &dark, 0.0, &mut GlyphCache::new());
+        pixmap.save_png("target/native-preview-dark.png").unwrap();
+
+        // A small crop of the top of the page, for eyeballing spacing.
+        let small = Document::parse("# Title\n\nA paragraph with **bold** text that wraps across a couple of lines when the column is narrow enough to force it.\n\n- one\n- two\n\n> quote\n\n```rust\nfn main() {}\n```\n\n---\n\n| a | b |\n|---|---|\n| 1 | 2 |\n");
+        let laid = Engine::new().layout(&small, 520.0, &theme);
+        let mut pixmap = Pixmap::new(520, 520).unwrap();
+        paint(&mut pixmap, &laid, &theme, 0.0, &mut GlyphCache::new());
+        pixmap.save_png("target/native-preview-small.png").unwrap();
+    }
+
+    #[test]
+    fn paint_cost_tracks_the_viewport_not_the_document() {
+        // A 1 MB document laid out once: only the viewport's slice of it may
+        // be walked when painting, or scrolling could never hit 60 fps.
+        let mut md = String::new();
+        while md.len() < 1_000_000 {
+            md.push_str("## Heading\n\nA paragraph with **bold** and `code` and [link](x.md).\n\n");
+            md.push_str("- item one\n- item two\n\n");
+        }
+        let document = Document::parse(&md);
+        let theme = Theme::light();
+        let laid = Engine::new().layout(&document, 860.0, &theme);
+        assert!(laid.height > 10_000.0, "fixture too short: {}", laid.height);
+        let visible = laid
+            .items
+            .iter()
+            .filter(|item| match item {
+                Placed::Text(t) => t.y + t.layout.height() >= 0.0 && t.y <= 800.0,
+                Placed::Rect(r) => r.y + r.h >= 0.0 && r.y <= 800.0,
+                Placed::Line(l) => l.y1 >= 0.0 && l.y1 <= 800.0,
+            })
+            .count();
+        assert!(
+            visible * 10 < laid.items.len(),
+            "culling has nothing to do: {visible} visible of {}",
+            laid.items.len()
+        );
+        let mut viewport = Pixmap::new(860, 800).unwrap();
+        let mut cache = GlyphCache::new();
+        let t = std::time::Instant::now();
+        paint(&mut viewport, &laid, &theme, 0.0, &mut cache);
+        let first = t.elapsed();
+        let t = std::time::Instant::now();
+        paint(&mut viewport, &laid, &theme, 0.0, &mut cache);
+        let warm = t.elapsed();
+        eprintln!(
+            "viewport {first:?} first, {warm:?} warm ({visible} of {} items visible)",
+            laid.items.len()
+        );
+        assert!(
+            warm < std::time::Duration::from_millis(250),
+            "warm viewport paint too slow in debug: {warm:?}"
+        );
+        // A scrolled viewport paints different pixels.
+        let mut scrolled = Pixmap::new(860, 800).unwrap();
+        paint(&mut scrolled, &laid, &theme, 5_000.0, &mut cache);
+        assert_ne!(viewport.data(), scrolled.data());
+    }
+
+    #[test]
+    fn resize_keeps_the_layout_when_nothing_changed() {
+        // RedrawRequested reports the current size every frame; resize must
+        // only invalidate the layout when the size actually changed.
+        let mut view = NativeView::new("# Title\n\ntext\n", "t".into(), (250, 247, 241, 255));
+        view.resize(800, 600);
+        let mut first = Pixmap::new(800, 600).unwrap();
+        view.paint(&mut first);
+        assert!(view.laid.is_some());
+        view.resize(800, 600);
+        assert!(view.laid.is_some(), "same-size resize threw the layout away");
+        view.resize(700, 600);
+        assert!(view.laid.is_none(), "a real resize must relayout");
+    }
+
+    #[test]
+    fn deep_nesting_stays_on_a_small_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                for md in [
+                    "> ".repeat(10_000) + "x\n",
+                    "- x\n  - y\n  - z\n".repeat(5_000),
+                    "*a ".repeat(5_000) + "x" + &" b*".repeat(5_000),
+                ] {
+                    let document = Document::parse(&md);
+                    let laid = Engine::new().layout(&document, 800.0, &Theme::light());
+                    assert!(laid.height > 0.0);
+                }
+            })
+            .unwrap();
+        handle.join().expect("deep layout overflowed the stack");
+    }
+}
