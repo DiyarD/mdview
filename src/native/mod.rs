@@ -11,8 +11,8 @@
 use std::num::NonZeroU32;
 
 use parley::{
-    Alignment, FontContext, FontFamily, FontStyle, FontWeight, Layout, LayoutContext,
-    PositionedLayoutItem, StyleProperty,
+    Alignment, Cluster, ClusterSide, FontContext, FontFamily, FontStyle, FontWeight, Layout,
+    LayoutContext, PositionedLayoutItem, StyleProperty,
 };
 use skrifa::{
     instance::{LocationRef, Size},
@@ -80,6 +80,17 @@ impl Theme {
             Self::light()
         }
     }
+
+    /// `::selection{ background: var(--accent-soft) }`, with the stylesheet's
+    /// exact value for each theme.
+    pub fn selection_color(&self) -> [u8; 4] {
+        let luma = (self.bg[0] as u32 * 299 + self.bg[1] as u32 * 587 + self.bg[2] as u32 * 114) / 1000;
+        if luma < 128 {
+            [200, 160, 106, 41] // dark: rgba(200,160,106,.16)
+        } else {
+            [226, 232, 218, 255] // light: #e2e8da
+        }
+    }
 }
 
 /* ============================== display list ============================= */
@@ -95,6 +106,8 @@ pub struct PlacedText {
     pub x: f32,
     pub y: f32,
     pub layout: Layout<Brush>,
+    /// Byte range of this run's source text in `LaidOut.text`.
+    pub range: std::ops::Range<usize>,
 }
 
 pub struct PlacedRect {
@@ -136,6 +149,41 @@ pub struct LaidOut {
     pub height: f32,
     /// One entry per top-level block, in document order, as laid out.
     pub blocks: Vec<BlockBox>,
+    /// The text of every placed run, in reading order, separated by newlines.
+    /// One index for selection, copy, find and annotations.
+    pub text: String,
+}
+
+/// A text selection in `LaidOut.text` byte offsets. `anchor` is where the
+/// drag began, `focus` where it currently ends; the two may be in either order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Selection {
+    pub anchor: usize,
+    pub focus: usize,
+}
+
+impl Selection {
+    pub fn range(&self) -> std::ops::Range<usize> {
+        self.anchor.min(self.focus)..self.anchor.max(self.focus)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.focus
+    }
+}
+
+/// Clamp a byte range to `text`, snapping to char boundaries so a stale
+/// selection can never panic a slice.
+fn clamp_range(text: &str, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let mut start = range.start.min(text.len());
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = range.end.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    start..end.max(start)
 }
 
 /// Vertical extent of one top-level block, mirroring the HTML renderer's
@@ -485,8 +533,21 @@ impl<'a> Cursor<'a> {
             self.engine
                 .text_layout(text, width, size, family, brush, styles, line_height);
         let height = layout.height();
-        self.push(Placed::Text(PlacedText { x, y: self.y, layout }));
+        self.text_item(x, self.y, layout, text);
         height
+    }
+
+    /// Push a text run and register its source text in the layout index.
+    fn text_item(&mut self, x: f32, y: f32, layout: Layout<Brush>, source: &str) {
+        let start = self.out.text.len();
+        self.out.text.push_str(source);
+        self.out.text.push('\n');
+        self.push(Placed::Text(PlacedText {
+            x,
+            y,
+            layout,
+            range: start..start + source.len(),
+        }));
     }
 
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4], radius: f32) {
@@ -536,14 +597,14 @@ impl<'a> Cursor<'a> {
                         1.55,
                     );
                     total += layout.height();
-                    layouts.push(layout);
+                    layouts.push((line.to_string(), layout));
                 }
                 let h = total.max(18.2 * s) + pad * 2.0;
                 self.rect(left, self.y, width, h, [theme.pre_bg[0], theme.pre_bg[1], theme.pre_bg[2], 255], 10.0 * s);
                 let mut inner_y = self.y + pad;
-                for layout in layouts {
+                for (line, layout) in layouts {
                     let lh = layout.height();
-                    self.push(Placed::Text(PlacedText { x: left + pad_x, y: inner_y, layout }));
+                    self.text_item(left + pad_x, inner_y, layout, &line);
                     inner_y += lh;
                 }
                 self.y += h + 1.4 * BODY * s;
@@ -914,7 +975,7 @@ impl<'a> Cursor<'a> {
             let h = layout.height();
             row_h = row_h.max(h + 18.0 * s);
             let y = top + 9.0 * s;
-            self.push(Placed::Text(PlacedText { x: x + pad, y, layout }));
+            self.text_item(x + pad, y, layout, &flat.text);
             x += col_w;
         }
         self.line(
@@ -1138,12 +1199,26 @@ pub struct PaintStats {
     pub glyphs_painted: usize,
 }
 
+/// `paint` without a selection; kept for tests that don't care about it.
+#[cfg(test)]
 pub fn paint(
     out: &mut Pixmap,
     laid: &LaidOut,
     theme: &Theme,
     scroll: f32,
     cache: &mut GlyphCache,
+) -> PaintStats {
+    paint_with_selection(out, laid, theme, scroll, cache, None)
+}
+
+/// `paint`, plus optional selection highlights painted behind the glyphs.
+pub fn paint_with_selection(
+    out: &mut Pixmap,
+    laid: &LaidOut,
+    theme: &Theme,
+    scroll: f32,
+    cache: &mut GlyphCache,
+    selection: Option<&std::ops::Range<usize>>,
 ) -> PaintStats {
     let mut stats = PaintStats::default();
     out.fill(tiny_skia::Color::from_rgba8(
@@ -1211,6 +1286,9 @@ pub fn paint(
                     continue;
                 }
                 stats.items_visited += 1;
+                if let Some(sel) = selection {
+                    paint_selection(out, t, sel, scroll, theme);
+                }
                 stats.glyphs_painted += paint_text(out, t, scroll, cache);
             }
             Placed::Image(img) => {
@@ -1239,6 +1317,73 @@ pub fn paint(
         }
     }
     stats
+}
+
+/// Paint the selected part of one text run behind its glyphs. Clusters are
+/// graphemes in visual order; adjacent selected clusters merge into one
+/// rectangle per line.
+fn paint_selection(
+    out: &mut Pixmap,
+    text: &PlacedText,
+    selection: &std::ops::Range<usize>,
+    scroll: f32,
+    theme: &Theme,
+) {
+    if selection.is_empty() || text.range.end < selection.start || selection.end < text.range.start {
+        return;
+    }
+    let color = theme.selection_color();
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
+    let viewport = out.height() as f32;
+    for line in text.layout.lines() {
+        let metrics = line.metrics();
+        let top = text.y + metrics.content_block_min_coord - scroll;
+        let height = metrics.content_block_max_coord - metrics.content_block_min_coord;
+        if height <= 0.0 || top + height < 0.0 || top > viewport {
+            continue;
+        }
+        let mut span: Option<(f32, f32)> = None;
+        // Runs are laid left to right; the pen is the layout-space x of the
+        // next cluster (shaped glyph x is only cluster-relative).
+        let mut run_offset = line.metrics().offset + line.metrics().inline_min_coord;
+        for run in line.runs() {
+            let mut pen = run_offset;
+            for cluster in run.visual_clusters() {
+                let advance = cluster.advance();
+                let (x0, x1) = (pen.min(pen + advance), pen.max(pen + advance));
+                pen += advance;
+                let range = cluster.text_range();
+                let (start, end) = (text.range.start + range.start, text.range.start + range.end);
+                if start < selection.end && end > selection.start && end > start {
+                    match &mut span {
+                        Some((_, e)) if (x0 - *e).abs() < 0.5 => *e = x1,
+                        Some((s, e)) => {
+                            fill_span(out, &paint, text.x + *s, text.x + *e, top, height);
+                            *s = x0;
+                            *e = x1;
+                        }
+                        None => span = Some((x0, x1)),
+                    }
+                } else if let Some((s, e)) = span.take() {
+                    fill_span(out, &paint, text.x + s, text.x + e, top, height);
+                }
+            }
+            run_offset += run.advance();
+        }
+        if let Some((s, e)) = span.take() {
+            fill_span(out, &paint, text.x + s, text.x + e, top, height);
+        }
+    }
+}
+
+fn fill_span(out: &mut Pixmap, paint: &Paint, x0: f32, x1: f32, y: f32, h: f32) {
+    if x1 <= x0 {
+        return;
+    }
+    if let Some(rect) = tiny_skia::Rect::from_xywh(x0, y, x1 - x0, h) {
+        out.fill_rect(rect, paint, Transform::identity(), None);
+    }
 }
 
 /// Paint one text block, returning the glyphs actually drawn. Lines outside
@@ -1356,6 +1501,8 @@ pub struct NativeView {
     /// Document base (directory or URL) for relative media refs.
     pub base: Option<String>,
     pub engine: Engine,
+    /// Text selection in `LaidOut.text` byte offsets.
+    pub selection: Option<Selection>,
     laid: Option<LaidOut>,
     cache: GlyphCache,
 }
@@ -1373,6 +1520,7 @@ impl NativeView {
             content_height: 0.0,
             base: None,
             engine: Engine::new(),
+            selection: None,
             laid: None,
             cache: GlyphCache::new(),
         }
@@ -1400,11 +1548,69 @@ impl NativeView {
         self.document = Document::parse(text);
         self.name = name;
         self.scroll = 0.0;
+        self.selection = None;
         self.laid = None;
     }
 
     pub fn scroll_by(&mut self, delta: f32) {
         self.scroll = (self.scroll - delta).clamp(0.0, (self.content_height - self.height as f32).max(0.0));
+    }
+
+    /// The text offset (in `LaidOut.text`) nearest to a page-space point.
+    /// Clicks in the margin between blocks snap to the closest text run, and
+    /// a point inside a run snaps to the nearest grapheme edge.
+    pub fn position_at(&mut self, x: f32, y: f32) -> Option<usize> {
+        self.layout();
+        let laid = self.laid.as_ref()?;
+        let mut best: Option<(f32, f32, &PlacedText)> = None;
+        for item in &laid.items {
+            let Placed::Text(t) = item else { continue };
+            let right = t.x + t.layout.width();
+            let bottom = t.y + t.layout.height();
+            let v = if y < t.y { t.y - y } else if y > bottom { y - bottom } else { 0.0 };
+            let h = if x < t.x { t.x - x } else if x > right { x - right } else { 0.0 };
+            if best.map_or(true, |(bv, bh, _)| (v, h) < (bv, bh)) {
+                best = Some((v, h, t));
+            }
+        }
+        let (_, _, t) = best?;
+        let lx = (x - t.x).clamp(0.0, t.layout.width());
+        let ly = (y - t.y).clamp(0.0, (t.layout.height() - 0.01).max(0.0));
+        let (cluster, side) = Cluster::from_point(&t.layout, lx, ly)?;
+        let range = cluster.text_range();
+        // For RTL runs the visual side is the logical end, as in parley's
+        // own cursor mapping.
+        let leading = matches!(side, ClusterSide::Left) != cluster.is_rtl();
+        let offset = if leading { range.start } else { range.end };
+        Some(t.range.start + offset)
+    }
+
+    pub fn set_selection(&mut self, anchor: usize, focus: usize) {
+        self.selection = Some(Selection { anchor, focus });
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    pub fn select_all(&mut self) {
+        self.layout();
+        if let Some(laid) = &self.laid {
+            let len = laid.text.len();
+            self.selection = Some(Selection { anchor: 0, focus: len });
+        }
+    }
+
+    pub fn selection_range(&self) -> Option<std::ops::Range<usize>> {
+        let selection = self.selection?;
+        (!selection.is_empty()).then(|| selection.range())
+    }
+
+    /// The selected text exactly as it appears in the document index.
+    pub fn selection_text(&self) -> Option<String> {
+        let laid = self.laid.as_ref()?;
+        let range = clamp_range(&laid.text, self.selection?.range());
+        (!range.is_empty()).then(|| laid.text[range].to_string())
     }
 
     fn layout(&mut self) {
@@ -1445,8 +1651,16 @@ impl NativeView {
     pub fn paint(&mut self, pixmap: &mut Pixmap) {
         self.layout();
         let scroll = self.scroll;
+        let selection = self.selection_range();
         let laid = self.laid.as_ref().unwrap();
-        paint(pixmap, laid, &self.theme, scroll, &mut self.cache);
+        paint_with_selection(
+            pixmap,
+            laid,
+            &self.theme,
+            scroll,
+            &mut self.cache,
+            selection.as_ref(),
+        );
         // Scrollbar
         if self.content_height > self.height as f32 {
             let s = self.scale;
@@ -1507,6 +1721,10 @@ pub fn run(
     }
     view.set_scale(window.scale_factor() as f32);
 
+    let mut cursor = (0.0f64, 0.0f64);
+    let mut dragging = false;
+    let mut modifiers = tao::keyboard::ModifiersState::empty();
+
     event_loop.run(move |event, _, control_flow| {
         let window = window.clone();
         *control_flow = ControlFlow::Wait;
@@ -1521,6 +1739,47 @@ pub fn run(
                     view.set_scale(scale_factor as f32);
                     window.request_redraw();
                 }
+                WindowEvent::ModifiersChanged(state) => modifiers = state,
+                WindowEvent::CursorMoved { position, .. } => {
+                    cursor = (position.x, position.y);
+                    if dragging {
+                        let s = view.scale;
+                        let x = cursor.0 as f32 / s;
+                        let y = cursor.1 as f32 / s + view.scroll;
+                        if let Some(pos) = view.position_at(x, y) {
+                            if let Some(sel) = &mut view.selection {
+                                sel.focus = pos;
+                            }
+                            window.request_redraw();
+                        }
+                    }
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    use tao::event::{ElementState, MouseButton};
+                    if button == MouseButton::Left {
+                        match state {
+                            ElementState::Pressed => {
+                                let s = view.scale;
+                                let x = cursor.0 as f32 / s;
+                                let y = cursor.1 as f32 / s + view.scroll;
+                                if let Some(pos) = view.position_at(x, y) {
+                                    let anchor = if modifiers.shift_key() {
+                                        view.selection.map_or(pos, |sel| sel.anchor)
+                                    } else {
+                                        pos
+                                    };
+                                    view.set_selection(anchor, pos);
+                                } else {
+                                    view.clear_selection();
+                                }
+                                dragging = true;
+                                window.request_redraw();
+                            }
+                            ElementState::Released => dragging = false,
+                            _ => {}
+                        }
+                    }
+                }
                 WindowEvent::MouseWheel { delta, .. } => {
                     let dy = match delta {
                         tao::event::MouseScrollDelta::LineDelta(_, y) => y * 48.0,
@@ -1534,6 +1793,23 @@ pub fn run(
                     use tao::event::ElementState;
                     use tao::keyboard::KeyCode;
                     if event.state == ElementState::Pressed {
+                        // Ctrl on Windows/Linux, Cmd on macOS.
+                        if modifiers.control_key() || modifiers.super_key() {
+                            match event.physical_key {
+                                KeyCode::KeyA => {
+                                    view.select_all();
+                                    window.request_redraw();
+                                    return;
+                                }
+                                KeyCode::KeyC => {
+                                    if let Some(text) = view.selection_text() {
+                                        let _ = crate::copy_to_clipboard(&text);
+                                    }
+                                    return;
+                                }
+                                _ => {}
+                            }
+                        }
                         let page = view.height as f32 * 0.9;
                         match event.physical_key {
                             KeyCode::ArrowDown => view.scroll_by(-48.0),
@@ -1542,7 +1818,14 @@ pub fn run(
                             KeyCode::PageUp => view.scroll_by(page),
                             KeyCode::Home => view.scroll_top(),
                             KeyCode::End => view.scroll_by(-f32::MAX / 4.0),
-                            KeyCode::Escape => *control_flow = ControlFlow::Exit,
+                            KeyCode::Escape => {
+                                // Escape clears a selection first, then exits.
+                                if view.selection.is_some() {
+                                    view.clear_selection();
+                                } else {
+                                    *control_flow = ControlFlow::Exit;
+                                }
+                            }
                             _ => return,
                         }
                         window.request_redraw();
@@ -2238,5 +2521,206 @@ mod tests {
             })
             .unwrap();
         handle.join().expect("deep layout overflowed the stack");
+    }
+
+    /* ---------------------------- selection ---------------------------- */
+
+    #[test]
+    fn every_text_run_owns_exactly_its_slice_of_the_index() {
+        // The index is the single source of truth for selection, copy, find
+        // and annotations: every placed run must own a disjoint slice, in
+        // reading order, separated by newlines.
+        let laid = laid(800.0);
+        let mut rebuilt = String::new();
+        let mut last = 0;
+        for item in &laid.items {
+            if let Placed::Text(t) = item {
+                assert!(t.range.start >= last, "runs overlap: {:?} after {last}", t.range);
+                assert!(t.range.end <= laid.text.len());
+                rebuilt.push_str(&laid.text[t.range.clone()]);
+                rebuilt.push('\n');
+                last = t.range.end;
+            }
+        }
+        assert_eq!(rebuilt, laid.text);
+        // Every block kind in the fixture is text somewhere in the index.
+        for token in [
+            "Title",
+            "paragraph",
+            "bold",
+            "italic",
+            "code",
+            "one",
+            "quoted text",
+            "fn main()",
+            "a",
+            "b",
+            "the note",
+        ] {
+            assert!(laid.text.contains(token), "missing {token:?} from the index");
+        }
+    }
+
+    #[test]
+    fn hit_testing_round_trips_through_clusters() {
+        let mut view = NativeView::new(FIXTURE, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        // Where parley puts the word "paragraph", the hit test must land
+        // inside the same cluster.
+        let (run_start, local) = {
+            let laid = view.laid.as_ref().unwrap();
+            laid.items
+                .iter()
+                .find_map(|item| match item {
+                    Placed::Text(t) => laid
+                        .text
+                        .get(t.range.clone())?
+                        .find("paragraph")
+                        .map(|i| (t.range.start, i)),
+                    _ => None,
+                })
+                .expect("paragraph is laid out as text")
+        };
+        let (x, y, cluster_range) = {
+            let laid = view.laid.as_ref().unwrap();
+            let t = laid
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Text(t) if t.range.start == run_start => Some(t),
+                    _ => None,
+                })
+                .unwrap();
+            let cluster = Cluster::from_byte_index(&t.layout, local).unwrap();
+            let line = cluster.line();
+            // Shaped glyph x is cluster-relative; from_point walks clusters
+            // accumulating advances, so rebuild the same layout-space x.
+            let mut x_in_layout = line.metrics().offset + line.metrics().inline_min_coord;
+            for run in line.runs() {
+                if run.text_range().contains(&local) {
+                    for c in run.clusters() {
+                        if c.text_range().contains(&local) {
+                            break;
+                        }
+                        x_in_layout += c.advance();
+                    }
+                    x_in_layout += cluster.advance() / 2.0;
+                    break;
+                }
+                x_in_layout += run.advance();
+            }
+            (
+                t.x + x_in_layout,
+                t.y + line.metrics().baseline,
+                cluster.text_range(),
+            )
+        };
+        let hit = view.position_at(x, y).expect("point inside text hits");
+        assert!(
+            (run_start + cluster_range.start..=run_start + cluster_range.end).contains(&hit),
+            "hit {hit} outside cluster {cluster_range:?} at run {run_start}"
+        );
+    }
+
+    #[test]
+    fn hit_testing_snaps_to_the_nearest_run() {
+        let mut view = NativeView::new(FIXTURE, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        // Left of the reading column: snaps to the start of the first run.
+        assert_eq!(view.position_at(1.0, 10.0), Some(0));
+        // Far below the document: snaps to the end of the last run, never
+        // past the index.
+        let len = view.laid.as_ref().unwrap().text.len();
+        let hit = view.position_at(500.0, 1.0e6).unwrap();
+        assert!(hit <= len, "{hit} > {len}");
+    }
+
+    #[test]
+    fn selection_text_is_the_exact_index_slice() {
+        let mut view = NativeView::new(FIXTURE, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        let text = view.laid.as_ref().unwrap().text.clone();
+        let start = text.find("paragraph").unwrap();
+        let end = text.find("quoted text").unwrap() + "quoted text".len();
+        // Reversed drag direction: anchor after focus.
+        view.set_selection(end, start);
+        let selected = view.selection_text().expect("non-empty selection");
+        assert_eq!(selected, &text[start..end]);
+        assert!(selected.contains('\n'), "a multi-block selection keeps line breaks");
+        // An empty selection copies nothing.
+        view.set_selection(start, start);
+        assert_eq!(view.selection_text(), None);
+        assert_eq!(view.selection_range(), None);
+    }
+
+    #[test]
+    fn select_all_covers_the_whole_index() {
+        let mut view = NativeView::new(FIXTURE, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.select_all();
+        let text = view.laid.as_ref().unwrap().text.clone();
+        assert_eq!(view.selection_text().unwrap(), text);
+        view.clear_selection();
+        assert_eq!(view.selection_text(), None);
+    }
+
+    #[test]
+    fn selection_is_painted_behind_the_glyphs() {
+        let document = Document::parse("hello world\n");
+        let theme = Theme::light();
+        let laid = Engine::new().layout(&document, 800.0, 1.0, None, &theme);
+        let start = laid.text.find("world").unwrap();
+        let range = start..start + "world".len();
+        let mut plain = Pixmap::new(400, 120).unwrap();
+        let mut selected = Pixmap::new(400, 120).unwrap();
+        paint(&mut plain, &laid, &theme, 0.0, &mut GlyphCache::new());
+        paint_with_selection(
+            &mut selected,
+            &laid,
+            &theme,
+            0.0,
+            &mut GlyphCache::new(),
+            Some(&range),
+        );
+        let sel = theme.selection_color();
+        let count = selected
+            .data()
+            .chunks_exact(4)
+            .filter(|px| px[0] == sel[0] && px[1] == sel[1] && px[2] == sel[2])
+            .count();
+        assert!(count > 50, "selection highlight not painted ({count} px)");
+        // Glyphs are drawn on top of the highlight: the ink survives.
+        let ink = |p: &Pixmap| p.data().chunks_exact(4).filter(|px| px[0] < 150).count();
+        assert!(ink(&plain) > 0);
+        assert!(
+            ink(&selected) >= ink(&plain),
+            "selection covered the glyphs: {} < {}",
+            ink(&selected),
+            ink(&plain)
+        );
+        // Nothing outside the selected word is highlighted.
+        let plain_px = plain.data();
+        let selected_px = selected.data();
+        for (i, (a, b)) in plain_px.chunks_exact(4).zip(selected_px.chunks_exact(4)).enumerate() {
+            if a != b {
+                let x = (i % 400) as f32;
+                assert!(x > 30.0, "highlight leaks left of the word at x={x}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn clipboard_copy_round_trips() {
+        let text = "mdview clipboard ✓ test";
+        let original = crate::clipboard_text().ok();
+        crate::copy_to_clipboard(text).expect("copy to clipboard");
+        assert_eq!(crate::clipboard_text().expect("read back"), text);
+        if let Some(original) = original {
+            let _ = crate::copy_to_clipboard(&original);
+        }
     }
 }

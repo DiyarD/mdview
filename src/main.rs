@@ -2355,6 +2355,93 @@ fn clipboard_text() -> Result<String, String> {
     }
 }
 
+/// Put text on the system clipboard (the native window's Ctrl+C).
+#[cfg(feature = "native")]
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::GlobalFree;
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows_sys::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        };
+        const CF_UNICODETEXT: u32 = 13;
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return Err("clipboard is busy".into());
+            }
+            let res = (|| -> Result<(), String> {
+                if EmptyClipboard() == 0 {
+                    return Err("could not clear the clipboard".into());
+                }
+                let h = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+                if h.is_null() {
+                    return Err("out of memory".into());
+                }
+                let p = GlobalLock(h) as *mut u16;
+                if p.is_null() {
+                    let _ = GlobalFree(h);
+                    return Err("out of memory".into());
+                }
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
+                let _ = GlobalUnlock(h);
+                if SetClipboardData(CF_UNICODETEXT, h).is_null() {
+                    // Ownership only passes to the clipboard on success.
+                    let _ = GlobalFree(h);
+                    return Err("could not set the clipboard".into());
+                }
+                Ok(())
+            })();
+            let _ = CloseClipboard();
+            res
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        let mut child = std::process::Command::new("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        child
+            .stdin
+            .as_mut()
+            .ok_or("no stdin")?
+            .write_all(text.as_bytes())
+            .map_err(|e| e.to_string())?;
+        child.wait().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::io::Write;
+        let tools: [(&str, &[&str]); 3] = [
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["-b", "-i"]),
+        ];
+        for (cmd, args) in tools {
+            let Ok(mut child) = std::process::Command::new(cmd)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+            else {
+                continue;
+            };
+            if let Some(stdin) = child.stdin.as_mut() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().map(|s| s.success()).unwrap_or(false) {
+                return Ok(());
+            }
+        }
+        Err("no clipboard tool (install wl-clipboard, xclip or xsel)".into())
+    }
+}
+
 /// Files copied in Explorer (CF_HDROP) -> their real paths.
 fn clipboard_file_paths() -> Result<Vec<PathBuf>, String> {
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};

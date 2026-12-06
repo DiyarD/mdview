@@ -624,6 +624,24 @@ main remaining source of start drift).
   painting from text ranges.
 - **Exit:** user-level parity tests for select-copy, Ctrl+F, and highlight anchor survival across edits.
 
+**Status (2026-12-06) — selection and copy in the native renderer (slice 1).** `LaidOut` now carries
+one text index for selection, copy, find and annotations: every placed text run appends its source
+text (newline-separated) and records its byte range, code-block lines and table cells included. A
+selection is an anchor/focus byte pair over that index; `NativeView::position_at` hit-tests
+page-space points through parley clusters (nearest run by vertical then horizontal distance,
+grapheme snapping, RTL-aware sides), and `selection_text` returns the exact index slice,
+char-boundary clamped. Selection highlights paint behind the glyphs per line, merging contiguous
+clusters, in the stylesheet's `::selection` colours for both themes. Mouse drag selects,
+Shift-click extends, Ctrl/Cmd+A selects all, Ctrl/Cmd+C copies to the system clipboard (Win32
+`CF_UNICODETEXT` with correct ownership on failure; `pbcopy`/`wl-copy`/`xclip`/`xsel` elsewhere),
+and Escape clears the selection before exiting. Tests: **126 native** (7 new: index ownership and
+reading order, hit-test round trip through parley's cluster math, nearest-run snapping, exact
+index slice with reversed drags, select-all, highlight painted behind ink, clipboard round trip),
+**101 default**. Still open for the Phase 5 exit: the find bar with highlight-all, annotations and
+re-anchoring, double-click word selection, drag auto-scroll, and copy parity for list markers,
+table-cell separators and block gaps (measured against Chromium, not guessed), then the parity
+test suite.
+
 ### Phase 6 — Native printing (weeks)
 - Pagination + `krilla` PDF. Keep the existing print CSS rules as the *spec*, not as input.
 - **Exit:** "Save as PDF" from the native renderer produces a paginated, byte-stable PDF that matches
