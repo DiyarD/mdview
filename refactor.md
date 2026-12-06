@@ -622,9 +622,11 @@ emergency-breaks and parley uses the legitimate `/` opportunity). Budget, releas
 **8,222,720 B default** and **10,388,992 B** with the `native` feature. The Phase 4 exit criteria
 are met: the corpus renders without WebView2, per-block geometry is within the documented
 tolerance, a 1 MB document scrolls inside the 60 fps frame budget, and frame-time/RAM are recorded
-here. Remaining polish (not exit-blocking): h5/h6 letter-spacing (parley LetterSpacing is now wired for table headers), header uppercase is applied only where UTF-8 offsets are preserved (multi-char expansions such as ß -> SS keep their form), mid-sentence inline images via
-parley inline boxes, and CSS margin collapsing between blocks (the main remaining source of start
-drift).
+here. Remaining polish (not exit-blocking): h5/h6 letter-spacing (parley LetterSpacing is now wired
+for table headers), header uppercase is applied only where UTF-8 offsets are preserved (multi-char
+expansions such as ß -> SS keep their form), inline-code horizontal padding (`.18em/.42em`, so
+code-heavy tables measure ~20 px narrow), mid-sentence inline images via parley inline boxes, and
+CSS margin collapsing between blocks (the main remaining source of start drift).
 
 ### Phase 5 — Selection, copy, find, annotations (weeks)
 - One selection model over the text index; find bar with highlight-all and per-tab search; annotation

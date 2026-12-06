@@ -5898,58 +5898,72 @@ mod tests {
         // columns make the available widths equal, so the offsets are
         // comparable: left 0, centre half, right full. CSS text-align is
         // physical and the cell is LTR-based, so the same holds for RTL text.
+        // A long last row widens every column, leaving free space in both the
+        // header and the first body row.
         let theme = Theme::light();
         for word in ["mmm", "عربي"] {
-            let md =
-                format!("| {word} | {word} | {word} |\n|:--|:-:|--:|\n| {word} | {word} | {word} |\n");
+            let long = word.repeat(8);
+            let md = format!(
+                "| {word} | {word} | {word} |\n|:--|:-:|--:|\n| {word} | {word} | {word} |\n| {long} | {long} | {long} |\n"
+            );
             let document = Document::parse(&md);
             let laid = Engine::new().layout(&document, 788.0, 1.0, None, &theme);
-            let cells: Vec<&PlacedText> = laid
+            let texts: Vec<&PlacedText> = laid
                 .items
                 .iter()
                 .filter_map(|i| match i {
                     Placed::Text(t) => Some(t),
                     _ => None,
                 })
-                .take(3)
                 .collect();
-            let offsets: Vec<f32> = cells
-                .iter()
-                .map(|t| t.layout.lines().next().unwrap().metrics().offset)
-                .collect();
-            assert_eq!(offsets.len(), 3);
-            assert!(offsets[0].abs() < 0.1, "{word}: left column offset {}", offsets[0]);
-            assert!(offsets[2] > 1.0, "{word}: right column not right-aligned: {}", offsets[2]);
-            assert!(
-                (offsets[1] - offsets[2] / 2.0).abs() < 0.1,
-                "{word}: centre {} is not half of right {}",
-                offsets[1],
-                offsets[2]
-            );
+            for (row, cells) in texts.chunks(3).take(2).enumerate() {
+                let offsets: Vec<f32> = cells
+                    .iter()
+                    .map(|t| t.layout.lines().next().unwrap().metrics().offset)
+                    .collect();
+                assert_eq!(offsets.len(), 3);
+                assert!(
+                    offsets[0].abs() < 0.1,
+                    "{word} row {row}: left column offset {}",
+                    offsets[0]
+                );
+                assert!(
+                    offsets[2] > 1.0,
+                    "{word} row {row}: right column not right-aligned: {}",
+                    offsets[2]
+                );
+                assert!(
+                    (offsets[1] - offsets[2] / 2.0).abs() < 0.1,
+                    "{word} row {row}: centre {} is not half of right {}",
+                    offsets[1],
+                    offsets[2]
+                );
+            }
         }
-        // The cell's base direction is the CSS one (ltr), not the text's:
-        // mixed content keeps its logical start at the left.
-        let document = Document::parse("| عربي abc |\n|---|\n| x |\n");
+        // The base direction is the CSS one (ltr), not the text's: mixed
+        // content keeps its logical start at the left, in header and body.
+        let document = Document::parse("| عربي abc |\n|---|\n| عربي abc |\n");
         let laid = Engine::new().layout(&document, 788.0, 1.0, None, &theme);
-        let header = laid
+        let starts: Vec<usize> = laid
             .items
             .iter()
-            .find_map(|i| match i {
-                Placed::Text(t) => Some(t),
+            .filter_map(|i| match i {
+                Placed::Text(t) => Some(
+                    t.layout
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .runs()
+                        .next()
+                        .unwrap()
+                        .text_range()
+                        .start,
+                ),
                 _ => None,
             })
-            .unwrap();
-        let first_run_start = header
-            .layout
-            .lines()
-            .next()
-            .unwrap()
-            .runs()
-            .next()
-            .unwrap()
-            .text_range()
-            .start;
-        assert_eq!(first_run_start, 0, "cell base direction is not LTR");
+            .take(2)
+            .collect();
+        assert_eq!(starts, vec![0, 0], "cell base direction is not LTR");
     }
 
     #[test]
