@@ -208,6 +208,26 @@ fn item_extent(item: &Placed) -> (f32, f32) {
     }
 }
 
+/// The inline extent a layout actually paints. `Layout::width()` excludes
+/// hanging whitespace and the line's alignment offset, so a right-aligned
+/// (e.g. RTL) line can start far right of x = 0; hit-testing needs the real
+/// extent.
+fn layout_inline_extent(layout: &Layout<Brush>) -> (f32, f32) {
+    let mut left = f32::MAX;
+    let mut right = f32::MIN;
+    for line in layout.lines() {
+        let m = line.metrics();
+        let start = m.offset + m.inline_min_coord;
+        left = left.min(start);
+        right = right.max(start + m.advance);
+    }
+    if left > right {
+        (0.0, layout.width())
+    } else {
+        (left, right)
+    }
+}
+
 /* ============================== font engine ============================== */
 
 pub struct Engine {
@@ -1565,24 +1585,39 @@ impl NativeView {
         let mut best: Option<(f32, f32, &PlacedText)> = None;
         for item in &laid.items {
             let Placed::Text(t) = item else { continue };
-            let right = t.x + t.layout.width();
+            let (left, right) = layout_inline_extent(&t.layout);
+            let (left, right) = (t.x + left, t.x + right);
             let bottom = t.y + t.layout.height();
             let v = if y < t.y { t.y - y } else if y > bottom { y - bottom } else { 0.0 };
-            let h = if x < t.x { t.x - x } else if x > right { x - right } else { 0.0 };
+            let h = if x < left { left - x } else if x > right { x - right } else { 0.0 };
             if best.map_or(true, |(bv, bh, _)| (v, h) < (bv, bh)) {
                 best = Some((v, h, t));
             }
         }
         let (_, _, t) = best?;
-        let lx = (x - t.x).clamp(0.0, t.layout.width());
+        // No upper clamp: `Cluster::from_point` already snaps past the line
+        // end, and `Layout::width()` excludes the line's alignment offset, so
+        // clamping to it breaks right-aligned (e.g. RTL) lines.
+        let lx = (x - t.x).max(0.0);
         let ly = (y - t.y).clamp(0.0, (t.layout.height() - 0.01).max(0.0));
-        let (cluster, side) = Cluster::from_point(&t.layout, lx, ly)?;
+        let Some((cluster, side)) = Cluster::from_point(&t.layout, lx, ly) else {
+            // An empty run (e.g. an empty table cell): the caret belongs at
+            // its boundary rather than nowhere.
+            return Some(t.range.start);
+        };
         let range = cluster.text_range();
         // For RTL runs the visual side is the logical end, as in parley's
         // own cursor mapping.
         let leading = matches!(side, ClusterSide::Left) != cluster.is_rtl();
         let offset = if leading { range.start } else { range.end };
         Some(t.range.start + offset)
+    }
+
+    /// Hit-test a physical cursor position, as the window reports it. The
+    /// layout is built in physical units (parley receives the display scale),
+    /// so only the scroll offset is applied - never the DPI scale again.
+    pub fn position_at_cursor(&mut self, x: f64, y: f64) -> Option<usize> {
+        self.position_at(x as f32, y as f32 + self.scroll)
     }
 
     pub fn set_selection(&mut self, anchor: usize, focus: usize) {
@@ -1743,10 +1778,9 @@ pub fn run(
                 WindowEvent::CursorMoved { position, .. } => {
                     cursor = (position.x, position.y);
                     if dragging {
-                        let s = view.scale;
-                        let x = cursor.0 as f32 / s;
-                        let y = cursor.1 as f32 / s + view.scroll;
-                        if let Some(pos) = view.position_at(x, y) {
+                        // Cursor positions are physical pixels; the layout
+                        // is physical too, so no DPI conversion.
+                        if let Some(pos) = view.position_at_cursor(cursor.0, cursor.1) {
                             if let Some(sel) = &mut view.selection {
                                 sel.focus = pos;
                             }
@@ -1759,10 +1793,7 @@ pub fn run(
                     if button == MouseButton::Left {
                         match state {
                             ElementState::Pressed => {
-                                let s = view.scale;
-                                let x = cursor.0 as f32 / s;
-                                let y = cursor.1 as f32 / s + view.scroll;
-                                if let Some(pos) = view.position_at(x, y) {
+                                if let Some(pos) = view.position_at_cursor(cursor.0, cursor.1) {
                                     let anchor = if modifiers.shift_key() {
                                         view.selection.map_or(pos, |sel| sel.anchor)
                                     } else {
@@ -1782,7 +1813,7 @@ pub fn run(
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
                     let dy = match delta {
-                        tao::event::MouseScrollDelta::LineDelta(_, y) => y * 48.0,
+                        tao::event::MouseScrollDelta::LineDelta(_, y) => y * 48.0 * view.scale,
                         tao::event::MouseScrollDelta::PixelDelta(p) => p.y as f32,
                         _ => 0.0,
                     };
@@ -1791,17 +1822,19 @@ pub fn run(
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
                     use tao::event::ElementState;
-                    use tao::keyboard::KeyCode;
+                    use tao::keyboard::{Key, KeyCode};
                     if event.state == ElementState::Pressed {
-                        // Ctrl on Windows/Linux, Cmd on macOS.
+                        // Ctrl on Windows/Linux, Cmd on macOS. Match the
+                        // logical key: on AZERTY/Dvorak Ctrl+A is not the key
+                        // labelled A physically.
                         if modifiers.control_key() || modifiers.super_key() {
-                            match event.physical_key {
-                                KeyCode::KeyA => {
+                            match &event.logical_key {
+                                Key::Character(c) if c.eq_ignore_ascii_case("a") => {
                                     view.select_all();
                                     window.request_redraw();
                                     return;
                                 }
-                                KeyCode::KeyC => {
+                                Key::Character(c) if c.eq_ignore_ascii_case("c") => {
                                     if let Some(text) = view.selection_text() {
                                         let _ = crate::copy_to_clipboard(&text);
                                     }
@@ -1810,10 +1843,11 @@ pub fn run(
                                 _ => {}
                             }
                         }
+                        let step = 48.0 * view.scale;
                         let page = view.height as f32 * 0.9;
                         match event.physical_key {
-                            KeyCode::ArrowDown => view.scroll_by(-48.0),
-                            KeyCode::ArrowUp => view.scroll_by(48.0),
+                            KeyCode::ArrowDown => view.scroll_by(-step),
+                            KeyCode::ArrowUp => view.scroll_by(step),
                             KeyCode::PageDown | KeyCode::Space => view.scroll_by(-page),
                             KeyCode::PageUp => view.scroll_by(page),
                             KeyCode::Home => view.scroll_top(),
@@ -2537,6 +2571,8 @@ mod tests {
             if let Placed::Text(t) = item {
                 assert!(t.range.start >= last, "runs overlap: {:?} after {last}", t.range);
                 assert!(t.range.end <= laid.text.len());
+                // The range must match the layout's own text exactly.
+                assert_eq!(t.range.len(), t.layout.text_len(), "range {:?}", t.range);
                 rebuilt.push_str(&laid.text[t.range.clone()]);
                 rebuilt.push('\n');
                 last = t.range.end;
@@ -2558,6 +2594,17 @@ mod tests {
             "the note",
         ] {
             assert!(laid.text.contains(token), "missing {token:?} from the index");
+        }
+        // Multi-byte text: ranges stay on char boundaries and match the
+        // layout's own byte length (no run may split a grapheme).
+        let document = Document::parse("# Héllo 世界 🚀\n\n- 漢字 **粗体**\n");
+        let laid = Engine::new().layout(&document, 800.0, 1.0, None, &Theme::light());
+        for item in &laid.items {
+            if let Placed::Text(t) = item {
+                assert!(laid.text.is_char_boundary(t.range.start), "{:?}", t.range);
+                assert!(laid.text.is_char_boundary(t.range.end), "{:?}", t.range);
+                assert_eq!(t.range.len(), t.layout.text_len(), "{:?}", t.range);
+            }
         }
     }
 
@@ -2635,6 +2682,100 @@ mod tests {
         let len = view.laid.as_ref().unwrap().text.len();
         let hit = view.position_at(500.0, 1.0e6).unwrap();
         assert!(hit <= len, "{hit} > {len}");
+    }
+
+    #[test]
+    fn hit_testing_walks_rtl_lines() {
+        let mut view = NativeView::new("مرحبا שלום עולם مرحبا\n", String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        // The RTL line is right-aligned; sample across its painted extent,
+        // not [t.x, t.x + Layout::width()].
+        let (left, right, y) = {
+            let laid = view.laid.as_ref().unwrap();
+            let t = laid
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Text(t) => Some(t),
+                    _ => None,
+                })
+                .unwrap();
+            let (l, r) = layout_inline_extent(&t.layout);
+            (t.x + l, t.x + r, t.y + t.layout.height() / 2.0)
+        };
+        let mut hits = Vec::new();
+        for i in 0..=8 {
+            let x = left + (right - left) * i as f32 / 8.0;
+            hits.push(view.position_at(x, y).expect("point on the RTL line hits"));
+        }
+        let unique: std::collections::BTreeSet<_> = hits.iter().collect();
+        assert!(unique.len() >= 4, "RTL hit testing collapsed: {hits:?}");
+        // Visual left is the logical end for RTL: offsets decrease left to
+        // right.
+        assert!(hits.first() > hits.last(), "RTL direction wrong: {hits:?}");
+    }
+
+    #[test]
+    fn hit_testing_uses_physical_coordinates_at_hidpi() {
+        let text = "The quick brown fox jumps over the lazy dog.\n";
+        let mut view = NativeView::new(text, String::new(), (250, 247, 241, 255));
+        view.resize(1600, 600);
+        view.set_scale(2.0);
+        view.layout();
+        let (left, right, y, total) = {
+            let laid = view.laid.as_ref().unwrap();
+            let t = laid
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Text(t) => Some(t),
+                    _ => None,
+                })
+                .unwrap();
+            let (l, r) = layout_inline_extent(&t.layout);
+            (t.x + l, t.x + r, t.y + t.layout.height() / 2.0, t.range.len())
+        };
+        // At 2x, 75% of the physical width must land near the end of the text.
+        // Dividing the physical point by the DPI scale (the old bug) landed
+        // near 37% instead.
+        let hit = view.position_at_cursor((left + (right - left) * 0.75) as f64, y as f64).unwrap();
+        assert!(
+            hit as f32 > total as f32 * 0.6,
+            "hit {hit} of {total}: the pointer was scaled twice"
+        );
+        // Monotonic left to right, and the full span covers the whole run.
+        let mut last = 0;
+        for i in 0..=8 {
+            let x = left + (right - left) * i as f32 / 8.0;
+            let h = view.position_at_cursor(x as f64, y as f64).unwrap();
+            assert!(h >= last, "non-monotonic: {h} < {last}");
+            last = h;
+        }
+        assert_eq!(last, total);
+    }
+
+    #[test]
+    fn hit_testing_lands_in_an_empty_table_cell() {
+        let mut view = NativeView::new("| | b |\n|---|---|\n| | d |\n", String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        let (x, y) = {
+            let laid = view.laid.as_ref().unwrap();
+            let t = laid
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Text(t) if t.layout.text_len() == 0 => Some(t),
+                    _ => None,
+                })
+                .expect("the empty cell is laid out as an empty run");
+            (t.x + 1.0, t.y + t.layout.height() / 2.0)
+        };
+        assert!(
+            view.position_at(x, y).is_some(),
+            "a click in an empty cell must place the caret"
+        );
     }
 
     #[test]
