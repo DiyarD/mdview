@@ -976,6 +976,9 @@ fn heading_size(level: pulldown_cmark::HeadingLevel) -> f32 {
 
 /// Downscale a decoded image to its placed size. A 5000x5000 photo in a
 /// 600px column must not keep 100 MB alive for the document's lifetime.
+/// The data is premultiplied, which is also the correct space to filter in
+/// (an average of premultiplied colours is the premultiplied average), so the
+/// straight-alpha resize kernel is exactly what we want here.
 fn fit_image(pixmap: Pixmap, target_w: f32, target_h: f32) -> Pixmap {
     let tw = target_w.round().max(1.0) as u32;
     let th = target_h.round().max(1.0) as u32;

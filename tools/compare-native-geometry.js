@@ -184,7 +184,7 @@ async function main() {
     });
   }
   const byAbs = [...errors].sort((a, b) => Math.abs(b.rel) - Math.abs(a.rel));
-  console.log(`excluded ${excluded} placeholder blocks (math/diagram/image)`);
+  console.log(`excluded ${excluded} placeholder blocks (math/diagram)`);
   console.log("worst blocks (index, start delta px, height error %):");
   for (const e of byAbs.slice(0, 8)) {
     console.log(

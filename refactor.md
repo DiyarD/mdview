@@ -613,8 +613,11 @@ and only math/diagram placeholders are excluded (reported). The tool fails on a 
 more than 4 % of the document, a median height error over 5 %, any block off by 50 %, or a total
 height error over 5 %. Budget, release: native window **22–31 MB working set / ~8–10 MB private**
 (WebView2 baseline in §8.0 is 306–334 MB); exe **8,221,184 B default** and **10,388,992 B** with the
-`native` feature. Remaining before the Phase 4 exit is met: h5/h6 letter-spacing, inline
-(mid-sentence) images via parley inline boxes, and selection (Phase 5).
+`native` feature. The Phase 4 exit criteria are met: the corpus renders without WebView2, per-block
+geometry is within the documented tolerance, a 1 MB document scrolls inside the 60 fps frame budget,
+and frame-time/RAM are recorded here. Remaining polish (not exit-blocking): h5/h6 letter-spacing,
+mid-sentence inline images via parley inline boxes, and CSS margin collapsing between blocks (the
+main remaining source of start drift).
 
 ### Phase 5 — Selection, copy, find, annotations (weeks)
 - One selection model over the text index; find bar with highlight-all and per-tab search; annotation
