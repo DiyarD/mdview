@@ -5758,6 +5758,42 @@ mod tests {
             "annotation shows above the selection at {:?}",
             diff.map(|(i, (a, b))| (i % 400, i / 400, a.to_vec(), b.to_vec()))
         );
+        // A find match blends over an annotation, never replaces it: with the
+        // annotation opaque red, no overlap pixel may be pure red, and some
+        // must differ from the match alone (proving the annotation is there).
+        let mut match_only = Pixmap::new(400, 120).unwrap();
+        paint_highlights(
+            &mut match_only,
+            &laid,
+            &theme,
+            0.0,
+            &mut GlyphCache::new(),
+            None,
+            std::slice::from_ref(&range),
+            None,
+            &[],
+        );
+        let mut under = Pixmap::new(400, 120).unwrap();
+        paint_highlights(
+            &mut under,
+            &laid,
+            &theme,
+            0.0,
+            &mut GlyphCache::new(),
+            None,
+            std::slice::from_ref(&range),
+            None,
+            &[ann(range.clone())],
+        );
+        let red = [255u8, 0, 0, 255];
+        let mut differs = 0;
+        for (a, b) in under.data().chunks_exact(4).zip(match_only.data().chunks_exact(4)) {
+            assert_ne!(a, red, "annotation painted over the match");
+            if a != b {
+                differs += 1;
+            }
+        }
+        assert!(differs > 20, "annotation not painted under the match ({differs} px)");
         // Index-only boxes (image alt text) highlight annotations too.
         let mut laid = LaidOut::default();
         laid.items.push(Placed::IndexOnly(PlacedIndex {
