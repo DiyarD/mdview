@@ -25,15 +25,35 @@ const {
 } = require("./page-harness");
 
 const CDP_PORT = 9335;
+// Analysed divergences: a block whose difference is fully explained, pinned by
+// document and index with a bound, so a regression or a new divergence fails.
+// Each cause names the evidence (a browser rect dump, a spec rule).
+const PINNED = {
+  "unicode-parity.md": [
+    {
+      index: 17,
+      maxRel: 0.4,
+      cause:
+        "one-line wrap difference on an unbreakable 96-char URL token: Chromium " +
+        "fills the line with an emergency break (line rects 136.7/780.6/99 px, " +
+        "leaving a 99 px orphan), while parley breaks at the legitimate '/' " +
+        "opportunity (CSS text-4: break-word applies only when no acceptable " +
+        "break point exists in the line). Native's wrap is the spec-preferred one.",
+    },
+  ],
+};
 // Documented tolerances. The engines differ in margin collapsing and line
-// rounding, but a block at the wrong place, doubled or dropped must fail:
-// starts may drift cumulatively by at most 4% of the document (never less than
-// 100px), median height error stays tiny, no block is off by half, and the
-// totals agree.
-const MAX_START_DRIFT_REL = 0.04;
-const MAX_START_DRIFT_MIN = 100;
+// rounding, but a block at the wrong place, doubled or dropped must fail.
+// Placeholder blocks (math/diagrams) are excluded from the comparison and
+// their height delta is compensated out of later starts, so these bounds
+// measure real layout error only: measured 23px / 0.4% and one 8% block (a
+// wide table, which Chromium scrolls sideways and native shrinks). Starts
+// allow a line of drift per dozen blocks; the worst block allows 3x the
+// largest measured real error.
+const MAX_START_DRIFT_REL = 0.01;
+const MAX_START_DRIFT_MIN = 48;
 const MEDIAN_BOUND = 0.05;
-const WORST_BOUND = 0.5;
+const WORST_BOUND = 0.25;
 const TOTAL_HEIGHT_BOUND = 0.05;
 
 async function main() {
@@ -163,33 +183,60 @@ async function main() {
   }
   const errors = [];
   let excluded = 0;
+  let pinned = 0;
+  const pins = PINNED[path.basename(mdPath)] || [];
+  // An excluded placeholder still occupies space, so its height error shifts
+  // every later block. Subtract the accumulated placeholder delta from later
+  // starts: otherwise the excluded blocks silently absorb real errors.
+  let placeholderDelta = 0;
   for (let i = 0; i < web.blocks.length; i++) {
     const w = web.blocks[i];
     const n = native.blocks[i];
-    // Diagrams, math and images are placeholders in the native renderer
-    // until phases 5-7, so their sizes are not expected to match.
+    // Diagrams and math are placeholders in the native renderer until Phase 7,
+    // so their sizes are not expected to match.
     if (w.placeholder) {
       excluded++;
+      placeholderDelta += (n.y1 - n.y0) - (w.y1 - w.y0);
       continue;
     }
     const wh = Math.max(1, w.y1 - w.y0);
     const nh = Math.max(1, n.y1 - n.y0);
+    const rel = (nh - wh) / wh;
+    const pin = pins.find((p) => p.index === i);
+    if (pin && Math.abs(rel) <= pin.maxRel) {
+      pinned++;
+      console.log(
+        `pinned #${i}: ${(rel * 100).toFixed(0)}% (bound ${(pin.maxRel * 100).toFixed(0)}%) - ${pin.cause}`
+      );
+      continue;
+    }
     errors.push({
       index: i,
-      start: n.y0 - w.y0,
-      rel: (nh - wh) / wh,
+      start: n.y0 - w.y0 - placeholderDelta,
+      rel,
       label: w.text,
       web: wh,
       native: nh,
     });
   }
   const byAbs = [...errors].sort((a, b) => Math.abs(b.rel) - Math.abs(a.rel));
-  console.log(`excluded ${excluded} placeholder blocks (math/diagram)`);
+  console.log(`excluded ${excluded} placeholder blocks (math/diagram), pinned ${pinned}`);
   console.log("worst blocks (index, start delta px, height error %):");
   for (const e of byAbs.slice(0, 8)) {
     console.log(
       `  #${String(e.index).padStart(3)}  ${e.start >= 0 ? "+" : ""}${e.start.toFixed(1)}px  ${(e.rel * 100).toFixed(0)}%  web ${e.web.toFixed(0)} native ${e.native.toFixed(0)}  ${JSON.stringify(e.label)}`
     );
+  }
+  // Every block that is more than a rounding error away, for root-causing:
+  // each one is a real disagreement to explain, not a tolerance to absorb.
+  const notable = errors.filter((e) => Math.abs(e.rel) > 0.05 || Math.abs(e.start) > 8);
+  if (notable.length) {
+    console.log(`notable blocks (${notable.length}): index, start delta, height error`);
+    for (const e of notable) {
+      console.log(
+        `  #${String(e.index).padStart(3)}  ${e.start >= 0 ? "+" : ""}${e.start.toFixed(1)}px  ${(e.rel * 100).toFixed(0)}%  web ${e.web.toFixed(0)} native ${e.native.toFixed(0)}  ${JSON.stringify(e.label)}`
+      );
+    }
   }
   const rels = errors.map((e) => Math.abs(e.rel)).sort((a, b) => a - b);
   const median = rels[Math.floor(rels.length / 2)];
@@ -214,7 +261,7 @@ async function main() {
       `total height diverged: ${native.height.toFixed(0)} vs ${web.height} (${(totalError * 100).toFixed(1)}%)`
     );
   }
-  console.log("PASS  native geometry tracks Chromium within tolerance");
+  console.log("PASS  geometry parity: starts and heights within the documented bounds");
 }
 
 main().catch((e) => {

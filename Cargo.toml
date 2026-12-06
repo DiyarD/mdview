@@ -25,14 +25,8 @@ syntect = { version = "5.3", default-features = false, features = ["html", "pars
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-## Default build: one HTTP stack, no C++ TLS, no clang/NASM at build time.
+## One HTTP stack, pure Rust: no C++ TLS, no clang/NASM at build time.
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
-# Escape hatch, off by default: Chrome TLS/HTTP2 impersonation for the
-# Cloudflare-gated image subset. It needs clang (bindgen) and NASM (BoringSSL)
-# on the build machine, which is why it is not part of the shipping build.
-wreq = { version = "0.16", optional = true }
-wreq-util = { version = "0.2", optional = true }
-tokio = { version = "1", features = ["rt-multi-thread"], optional = true }
 
 http = "1"
 url = "2"
@@ -59,10 +53,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 [features]
 default = []
-# Bring back the pre-Phase-1 fetch path (Chrome TLS fingerprint via
-# wreq/BoringSSL) for the image subset §12 accepts losing. Off by default so a
-# plain `cargo build` needs only rustup + MSVC.
-tls-emulation = ["dep:wreq", "dep:wreq-util", "dep:tokio"]
 # Native reading renderer (Phase 4): `mdview --native` opens a window painted by
 # our own layout engine instead of WebView2.
 native = ["dep:parley", "dep:tiny-skia", "dep:softbuffer", "dep:skrifa", "dep:image"]

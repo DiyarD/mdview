@@ -179,10 +179,13 @@ files are never served through it — they are opened as tabs instead.
 
 Remote images work too, including the extensionless ones (paste an OpenAI
 CDN URL or a Google favicon proxy link — both are served as images). The app
-fetches them with **Chrome TLS/HTTP2 impersonation** (wreq + BoringSSL), checks
-the response really is an image before streaming a single byte to the view, and
-rewrites every remote `<img src>` to the internal handler, so WebView2 never
-hits the network directly and nothing is ever fetched twice. If a markdown
+fetches them over **rustls**, checks the response really is an image before
+streaming a single byte to the view, and rewrites every remote `<img src>` to
+the internal handler, so WebView2 never hits the network directly and nothing
+is ever fetched twice. Hosts that only serve to a Chrome TLS fingerprint
+(Cloudflare-gated images) are not supported: the request is a normal Rust TLS
+client, and those images show the usual fetch error rather than a wrong
+picture. If a markdown
 **link** points at an image (e.g. `[image](https://…favicons?domain=…&sz=32)`),
 it is probed with a cheap `HEAD` content-type check and promoted to an `<img>`
 when the server confirms `image/*` — if the probe fails or says otherwise, the
@@ -496,10 +499,10 @@ mdview does not.
 - **One native window, one shared WebView2.** The Edge engine is already on
   Windows, so nothing is bundled. Tabs are lightweight JS views inside it, not
   separate webviews.
-- **One tokio runtime, two workers.** The only async citizen is the remote
-  image fetcher (wreq is async-only; BoringSSL underneath). It is built lazily,
-  shares one 30s client and one 4s HEAD-probe client, and serves the protocol
-  handler's threads via `block_on`; everything else stays blocking `std` threads.
+- **One HTTP client, pure Rust.** Remote images are the only network citizen:
+  one lazily-built `ureq`/rustls agent (30s for images, 4s for HEAD probes)
+  shared by the protocol handler's threads. No async runtime, no C++ TLS stack.
+  Everything else stays blocking `std` threads.
 - **Renderer libraries are released.** When no open tab contains rendered math or
   a diagram, the inflated KaTeX/Mermaid bundle is dropped, so a long reading
   session returns to baseline instead of holding ~2.5 MB forever. The
@@ -558,16 +561,9 @@ cargo build --release                              # -> target\release\mdview.ex
 cargo test --release                               # 69 tests + 1 fixture test (+ 3 network E2Es, ignored)
 ```
 
-Remote image fetching links the app against BoringSSL (via `wreq`). That is
-**build-time only** and needs two tools present when you compile, both free
-and discrete:
-
-- **NASM** (e.g. the portable ZIP from nasm.us) on PATH — nothing else.
-- **libclang** — `pip download libclang` gives a wheel whose `libclang.dll`
-  you point `LIBCLANG_PATH` at (that is all bindgen needs).
-
-Neither ships in the binary in any installable form; BoringSSL itself links
-statically into the executable.
+No C toolchain beyond MSVC is needed: the HTTP client is `ureq` over rustls,
+so there is no BoringSSL, no bindgen/libclang and no NASM in the build. A
+machine with just rustup + MSVC builds the app.
 
 The project has no build script and no code generation. Vendored renderer assets
 are committed **gzipped**, because that is the form the binary embeds; if you ever

@@ -505,10 +505,13 @@ the probe detects execution. Unit coverage lives in `sanitize`'s tests plus
 default graph; remote images and the ambiguous-link probe use `ureq` + rustls with a browser
 `User-Agent`, capped bodies, and redirect limits. With only rustup and MSVC on `PATH` (verified absent:
 `nasm`, `clang`, `LIBCLANG_PATH`), `cargo build --release --bin mdview` finished in 49.8 s and produced
-a 5,926,400-byte exe (5.65 MB) versus the 8.75 MB baseline. The pre-Phase-1 fetcher is preserved behind
-the off-by-default `tls-emulation` feature for the §12 Cloudflare subset; a plain build never touches
-clang or NASM. Regression: images served only to a Chrome TLS fingerprint now fail to load and surface
-the normal fetch error instead of a silently wrong image.
+a 5,926,400-byte exe (5.65 MB) versus the 8.75 MB baseline. Regression: images served only to a Chrome
+TLS fingerprint now fail to load and surface the normal fetch error instead of a silently wrong image.
+The pre-Phase-1 fetcher was briefly kept behind an off-by-default `tls-emulation` feature, then
+**deleted outright** (2026-12-06): §12 accepts losing the Cloudflare-gated subset, so a second TLS
+stack, its `wreq`/`tokio` dependencies and the clang/NASM build requirement have no reason to exist in
+any configuration. `cargo tree` contains no `wreq`, `btls` or `tokio`, and no build of the app needs
+clang or NASM.
 
 ### Phase 2 — Shrink the asset budget (days–weeks)
 - Move highlighting from `hljs` to Rust (`syntect` + `two-face` grammars, trimmed syntax set) — the
@@ -608,12 +611,15 @@ cache boundedness, image placement/scaling/alt fallback/painting, and the 2x-DPI
 
 `tools/compare-native-geometry.js` renders the same document in headless Chrome and natively and
 compares per-block extents: on `docs/demo/field-notes.md` the median height error is **0 %**, total
-height is within **2.3 %** (5797 vs 5666 px), max start drift is **208 px** (3.7 % of the document),
-and only math/diagram placeholders are excluded (reported). The tool fails on a block displaced by
-more than 4 % of the document, a median height error over 5 %, any block off by 50 %, or a total
-height error over 5 %. Budget, release: native window **22–31 MB working set / ~8–10 MB private**
-(WebView2 baseline in §8.0 is 306–334 MB); exe **8,221,184 B default** and **10,388,992 B** with the
-`native` feature. The Phase 4 exit criteria are met: the corpus renders without WebView2, per-block
+height is within **2.3 %** (5797 vs 5666 px), max start drift is **23 px** (0.4 % of the document,
+after compensating the excluded math/diagram placeholders' height delta out of later starts), and
+only math/diagram placeholders are excluded (reported). The tool fails on a block displaced by
+more than 1 % of the document (min 48 px), a median height error over 5 %, any block off by 25 %,
+or a total height error over 5 %; analysed divergences must be pinned by index and bound (one: a
+one-line wrap difference on an unbreakable URL token, where Chromium emergency-breaks and parley
+uses the legitimate `/` opportunity). Budget, release: native window **22–31 MB working set /
+~8–10 MB private** (WebView2 baseline in §8.0 is 306–334 MB); exe **8,222,720 B default** and
+**10,388,992 B** with the `native` feature. The Phase 4 exit criteria are met: the corpus renders without WebView2, per-block
 geometry is within the documented tolerance, a 1 MB document scrolls inside the 60 fps frame budget,
 and frame-time/RAM are recorded here. Remaining polish (not exit-blocking): h5/h6 letter-spacing,
 mid-sentence inline images via parley inline boxes, and CSS margin collapsing between blocks (the
@@ -655,6 +661,22 @@ exclusion happens on the shared input, so any real difference still fails.
 
 Still open for the Phase 5 exit: the find bar with highlight-all, annotations and re-anchoring,
 double-click word selection, drag auto-scroll, and keyboard caret movement.
+
+Unicode corpus (`tools/unicode-parity.md`): Arabic, Hebrew, Sorani Kurdish, Persian, mixed bidi,
+Japanese, Chinese, Korean, Thai, Devanagari, Tamil, Khmer, combining marks, ZWJ emoji/flags/skin
+tones, symbols, zero-width joiners, an unbreakable URL, RTL lists/tables and a multi-script code
+block. Geometry against Chromium is **PASS** (median height error 0 %, max start drift 32 px, total
+2.6 %). Copy text matches Chromium character for character; blank-line counts are normalized by the
+tool and reported (Chromium copied the whole document with no blank lines at all, while the demo
+document matches the index exactly at 23/23). The reason is documented in the tool: Blink's
+TextIterator emits block newlines from layout-state internals its own source marks as wrong
+(FIXMEs), while the HTML innerText algorithm it cites mandates two line breaks after a `<p>` - the
+index follows the spec and the content is never tolerated.
+
+Footnote numbering is document-wide in both renderers: the reference writer is instantiated per
+block, so its counter restarted and two different footnotes were both labelled "1"; the oracle is
+renumbered (test-only) and `footnote_numbers_are_document_wide_in_both_renderers` pins 1,1,2 refs and
+1,2 definitions on both sides.
 
 ### Phase 6 — Native printing (weeks)
 - Pagination + `krilla` PDF. Keep the existing print CSS rules as the *spec*, not as input.

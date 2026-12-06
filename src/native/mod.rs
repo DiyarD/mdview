@@ -39,9 +39,14 @@ pub struct Theme {
     pub quote_bar: [u8; 3],
     pub border: [u8; 3],
     pub accent: [u8; 3],
+    /// `--accent-soft`: the selection colour, kept per theme so it can never
+    /// disagree with the palette it belongs to.
+    pub accent_soft: [u8; 4],
     pub pre_bg: [u8; 3],
     pub tbl_alt: [u8; 3],
     pub tbl_head_line: [u8; 3],
+    /// `.tw` frame background (`--card`).
+    pub card: [u8; 3],
 }
 
 impl Theme {
@@ -53,9 +58,11 @@ impl Theme {
             quote_bar: [207, 192, 158],
             border: [226, 216, 195],
             accent: [47, 111, 106],
+            accent_soft: [226, 232, 218, 255], // #e2e8da
             pre_bg: [241, 235, 221],
             tbl_alt: [244, 239, 226],
             tbl_head_line: [201, 187, 156],
+            card: [255, 253, 248],
         }
     }
 
@@ -67,14 +74,28 @@ impl Theme {
             quote_bar: [77, 67, 50],
             border: [58, 50, 39],
             accent: [208, 164, 104],
+            accent_soft: [200, 160, 106, 41], // rgba(200,160,106,.16)
             pre_bg: [35, 29, 22],
             tbl_alt: [32, 26, 20],
             tbl_head_line: [87, 73, 58],
+            card: [36, 30, 23],
         }
     }
 
+    /// Whether a colour is a dark "paper", by WCAG relative luminance.
+    ///
+    /// A channel threshold is not a brightness measure: pure green
+    /// (0,255,0) has red 0 but is one of the brightest colours there is.
+    /// The cutoff is the black/white contrast crossover: contrast with
+    /// black is (L+0.05)/0.05 and with white 1.05/(L+0.05), equal at
+    /// L = sqrt(0.05*1.05) - 0.05 ≈ 0.179. Below it, black ink reads
+    /// better; above it, white ink does.
+    pub fn is_dark(rgb: [u8; 3]) -> bool {
+        relative_luminance(rgb) <= 0.179
+    }
+
     pub fn from_background(bg: (u8, u8, u8, u8)) -> Self {
-        if bg.0 < 128 {
+        if Self::is_dark([bg.0, bg.1, bg.2]) {
             Self::dark()
         } else {
             Self::light()
@@ -84,13 +105,21 @@ impl Theme {
     /// `::selection{ background: var(--accent-soft) }`, with the stylesheet's
     /// exact value for each theme.
     pub fn selection_color(&self) -> [u8; 4] {
-        let luma = (self.bg[0] as u32 * 299 + self.bg[1] as u32 * 587 + self.bg[2] as u32 * 114) / 1000;
-        if luma < 128 {
-            [200, 160, 106, 41] // dark: rgba(200,160,106,.16)
+        self.accent_soft
+    }
+}
+
+/// WCAG relative luminance of an sRGB colour, in [0, 1].
+fn relative_luminance(c: [u8; 3]) -> f32 {
+    fn linear(v: u8) -> f32 {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
         } else {
-            [226, 232, 218, 255] // light: #e2e8da
+            ((v + 0.055) / 1.055).powf(2.4)
         }
     }
+    0.2126 * linear(c[0]) + 0.7152 * linear(c[1]) + 0.0722 * linear(c[2])
 }
 
 /* ============================== display list ============================= */
@@ -155,6 +184,8 @@ pub struct PlacedImage {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// Space the baseline's descent keeps below the image in its line box.
+    pub descent: f32,
     pub pixmap: Pixmap,
 }
 
@@ -219,7 +250,7 @@ fn item_extent(item: &Placed) -> (f32, f32) {
             l.y1.min(l.y2) - l.width / 2.0,
             l.y1.max(l.y2) + l.width / 2.0,
         ),
-        Placed::Image(i) => (i.y, i.y + i.h),
+        Placed::Image(i) => (i.y, i.y + i.h + i.descent),
         // Index-only items paint nothing; they must not stretch a block box.
         Placed::IndexOnly(_) => (f32::MAX, f32::MIN),
     }
@@ -243,6 +274,27 @@ fn layout_inline_extent(layout: &Layout<Brush>) -> (f32, f32) {
     } else {
         (left, right)
     }
+}
+
+/// A layout's height with every line box at least `strut` tall, as CSS does:
+/// a line containing only a small inline (code, sup) is still as tall as the
+/// block's font and line-height.
+fn strut_height(layout: &Layout<Brush>, strut: f32) -> f32 {
+    layout.lines().map(|l| l.metrics().line_height.max(strut)).sum()
+}
+
+/// The part of a line box below the baseline (descent + half-leading). An
+/// inline image sits on the baseline, so the line is that much taller than
+/// the image.
+fn baseline_descent(layout: &Layout<Brush>) -> f32 {
+    layout
+        .lines()
+        .next()
+        .map(|l| {
+            let m = l.metrics();
+            (m.block_max_coord - m.baseline).max(0.0)
+        })
+        .unwrap_or(0.0)
 }
 
 /* ============================== font engine ============================== */
@@ -305,11 +357,12 @@ impl Engine {
             base,
             quote: 0,
             footnotes: footnote_numbers(document),
+            pending: 0.0,
+            first: true,
         };
         for (index, block) in document.blocks.iter().enumerate() {
-            let start = cursor.y;
             let first_item = cursor.out.items.len();
-            cursor.block(block, 0);
+            let start = cursor.block(block, 0);
             // Painted extent, not the cursor advance: trailing margins are not
             // part of the block's box, which is what a browser reports too.
             let (mut top, mut bottom) = (f32::MAX, f32::MIN);
@@ -321,6 +374,7 @@ impl Engine {
             let (y0, y1) = if bottom > top { (top, bottom) } else { (start, cursor.y) };
             cursor.out.blocks.push(BlockBox { index, y0, y1 });
         }
+        // The trailing margin is dropped: last-child has margin-bottom 0.
         cursor.out.height = cursor.y;
         // Separators trail the last block too; a selection to the document
         // end must not carry them (measured: Chromium copies no trailing
@@ -349,6 +403,9 @@ impl Engine {
             parley::LineHeight::FontSizeRelative(line_height),
         ));
         builder.push_default(StyleProperty::Brush(brush));
+        // `.markdown-body{ word-wrap:break-word }`: an unbreakable token (a
+        // long URL or identifier) breaks rather than overflowing the column.
+        builder.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::BreakWord));
         for style in styles {
             match style.style {
                 InlineStyle::Strong => {
@@ -377,14 +434,16 @@ impl Engine {
                     }
                 }
                 InlineStyle::Superscript => {
-                    builder.push(StyleProperty::FontSize(base_size * 0.7), style.range.clone());
+                    // sup,sub { font-size: smaller }: the UA style is 0.83em, not a guess.
+                    builder.push(StyleProperty::FontSize(base_size * 0.83), style.range.clone());
                     builder.push(
                         StyleProperty::VerticalAlign(parley::VerticalAlign::SUPER),
                         style.range.clone(),
                     );
                 }
                 InlineStyle::Subscript => {
-                    builder.push(StyleProperty::FontSize(base_size * 0.7), style.range.clone());
+                    // sup,sub { font-size: smaller }: the UA style is 0.83em, not a guess.
+                    builder.push(StyleProperty::FontSize(base_size * 0.83), style.range.clone());
                     builder.push(
                         StyleProperty::VerticalAlign(parley::VerticalAlign::SUB),
                         style.range.clone(),
@@ -528,8 +587,10 @@ impl FlatInline {
                     Inline::HardBreak => stack.push(Job::Text("\n", None)),
                     Inline::Rule => {}
                     Inline::FootnoteReference(name) => {
-                        let number = footnotes.get(name).copied().unwrap_or(1);
-                        stack.push(Job::Owned(number.to_string(), None))
+                        let number = footnote_number(footnotes, name);
+                        // `<sup class="footnote-reference">`: the raised box
+                        // grows the line, exactly like the HTML renderer.
+                        stack.push(Job::Owned(number.to_string(), Some(InlineStyle::Superscript)))
                     }
                     // The checkbox is a painted input element in the HTML
                     // renderer; its text contribution is the space that
@@ -579,6 +640,16 @@ impl FlatInline {
         flat.push_all(inlines, None, accent, footnotes);
         flat
     }
+}
+
+/// The number for a footnote name. `footnote_numbers` numbers every name the
+/// renderer can see, so the fallback is defensive; it takes the next free
+/// number rather than 1, which would collide with a real footnote's label.
+fn footnote_number(
+    footnotes: &std::collections::HashMap<String, usize>,
+    name: &str,
+) -> usize {
+    footnotes.get(name).copied().unwrap_or(footnotes.len() + 1)
 }
 
 /// Footnote name -> number, numbered on first use in document order, exactly
@@ -657,6 +728,14 @@ struct Cursor<'a> {
     /// Footnote name -> number, numbered on first use exactly like the HTML
     /// renderer so the copied text carries the same numbers.
     footnotes: std::collections::HashMap<String, usize>,
+    /// Bottom margin of the last block, not yet applied. CSS collapses
+    /// adjacent vertical margins: the gap is max(previous bottom, next top),
+    /// never their sum. Discarded at the document end, which is exactly
+    /// `.markdown-body>*:last-child{ margin-bottom:0 }`.
+    pending: f32,
+    /// True until the first top-level block, for
+    /// `.markdown-body>*:first-child{ margin-top:0 }`.
+    first: bool,
 }
 
 /// What a paragraph segment is: a text run, an image (own row) or a painted
@@ -670,6 +749,13 @@ enum Kind {
 
 const BODY: f32 = 16.5;
 const LINE: f32 = 1.68;
+/// `.page{ max-width:860px; margin:0 auto; padding:40px 36px 96px }`.
+const PAGE_MAX_WIDTH: f32 = 860.0;
+const PAGE_PAD_X: f32 = 36.0;
+const PAGE_PAD_TOP: f32 = 40.0;
+const PAGE_PAD_BOTTOM: f32 = 96.0;
+/// One wheel notch / arrow key: 48 logical px per line of scroll.
+const SCROLL_STEP: f32 = 48.0;
 /// Containers recurse while laying out; past this depth the rest of the
 /// subtree is rendered as flattened text at the current indent, so a 2 KB
 /// paste of 10k nested quotes cannot overflow the stack.
@@ -731,7 +817,8 @@ impl<'a> Cursor<'a> {
         let layout =
             self.engine
                 .text_layout(text, width, size, family, brush, styles, line_height);
-        let height = layout.height();
+        // The line box is never shorter than the block's strut.
+        let height = strut_height(&layout, size * line_height);
         if para {
             self.text_item_para(x, self.y, layout, text);
         } else {
@@ -783,26 +870,74 @@ impl<'a> Cursor<'a> {
         self.push(Placed::Line(PlacedLine { x1, y1, x2, y2, width, color }));
     }
 
-    fn block(&mut self, block: &Block, depth: usize) {
+    /// Every block's CSS margin, read from frontend/index.html: `(top,
+    /// bottom)` in physical pixels. The em base is the block's own computed
+    /// font size, exactly as CSS resolves it; collapsing between siblings is
+    /// `Cursor::pending`'s job.
+    fn css_margins(&self, block: &Block) -> (f32, f32) {
+        let s = self.scale;
+        let body = BODY * s;
+        match block {
+            // h1..h6{ margin:1.6em 0 .7em }
+            Block::Heading(h) => {
+                let size = heading_size(h.level) * s;
+                (1.6 * size, 0.7 * size)
+            }
+            // p{ margin:0 0 1.05em }; blockquote p{ margin:0 0 .6em }.
+            Block::Paragraph(_) => (
+                0.0,
+                if self.quote > 0 { 0.6 * BODY * 1.05 * s } else { 1.05 * body },
+            ),
+            // Tight-list content is written without a <p>: no margin.
+            Block::Inline(_) => (0.0, 0.0),
+            // pre{ margin:0 0 1.4em }
+            Block::CodeBlock(_) => (0.0, 1.4 * body),
+            // blockquote{ margin:0 0 1.4em } at its own 1.05em font size.
+            Block::BlockQuote { .. } => (0.0, 1.4 * BODY * 1.05 * s),
+            // ul,ol{ margin:0 0 1.05em }
+            Block::List { .. } => (0.0, 1.05 * body),
+            // li+li{ margin-top:.3em } is applied between items by the List arm.
+            Block::ListItem(_) => (0.0, 0.0),
+            // .tw{ margin:0 auto 1.4em }
+            Block::Table(_) => (0.0, 1.4 * body),
+            // No rule: a footnote definition is a plain div.
+            Block::FootnoteDefinition { .. } => (0.0, 0.0),
+            Block::HtmlBlock(_) | Block::MetadataBlock { .. } => (0.0, 0.0),
+            // hr{ margin:2.6em auto }
+            Block::Rule => (2.6 * body, 2.6 * body),
+            // .math-display is a block span with no margin.
+            Block::DisplayMath(_) => (0.0, 0.0),
+        }
+    }
+
+    /// Lay one block out at the cursor, returning the y where its border box
+    /// started (after margin resolution). The margin below the block stays in
+    /// `pending` until the next block collapses it.
+    fn block(&mut self, block: &Block, depth: usize) -> f32 {
         let theme = *self.theme;
         let s = self.scale;
         let left = self.indent;
         let width = (self.width - left).max(80.0 * s);
+        let (mut mt, mb) = self.css_margins(block);
+        if depth == 0 && self.first {
+            // `.markdown-body>*:first-child{ margin-top:0 }`
+            mt = 0.0;
+            self.first = false;
+        }
+        // Adjacent margins collapse: the gap is the larger one, not the sum.
+        self.y += self.pending.max(mt);
+        self.pending = 0.0;
+        let start = self.y;
         if depth >= MAX_NEST {
             let text = crate::doc::text_of_blocks(std::slice::from_ref(block));
             let h = self.text(&text, left, width, BODY, SERIF, color(theme.fg), &[], LINE);
-            self.y += h + 10.0 * s;
-            return;
+            self.y += h;
+            self.pending = 10.0 * s;
+            return start;
         }
         match block {
             Block::Heading(heading) => {
-                let size = heading_size(heading.level);
-                if !self.out.items.is_empty() {
-                    // `>*:first-child { margin-top: 0 }` in the app stylesheet.
-                    self.y += 1.6 * size * s;
-                }
                 self.heading(heading, left, width, depth);
-                self.y += 0.7 * size * s;
             }
             // A <p> is a paragraph (blank line); tight-list content is not.
             Block::Paragraph(inlines) => self.paragraph(inlines, true),
@@ -826,68 +961,94 @@ impl<'a> Cursor<'a> {
                     total += layout.height();
                     layouts.push((line.to_string(), layout));
                 }
-                let h = total.max(18.2 * s) + pad * 2.0;
-                self.rect(left, self.y, width, h, [theme.pre_bg[0], theme.pre_bg[1], theme.pre_bg[2], 255], 10.0 * s);
-                let mut inner_y = self.y + pad;
+                // `pre{ border:1px solid var(--border); padding:18px 20px }`
+                let h = total.max(18.2 * s) + pad * 2.0 + 2.0 * s;
+                self.rect(left, self.y, width, h, [theme.border[0], theme.border[1], theme.border[2], 255], 10.0 * s);
+                self.rect(left + s, self.y + s, width - 2.0 * s, h - 2.0 * s, [theme.pre_bg[0], theme.pre_bg[1], theme.pre_bg[2], 255], 9.0 * s);
+                let mut inner_y = self.y + pad + s;
                 for (line, layout) in layouts {
                     let lh = layout.height();
                     self.text_item(left + pad_x, inner_y, layout, &line);
                     inner_y += lh;
                 }
-                self.y += h + 1.4 * BODY * s;
+                self.y += h;
             }
-            Block::BlockQuote { kind, children } => {
-                // `blockquote{ padding-left:1.1em; border-left:2px }`
+            // Alert kinds (Note/Tip/...) carry markdown-alert-* classes, but
+            // the app stylesheet has no rule for them, so they render exactly
+            // like a plain quote today. `blockquote_kind_is_not_styled_yet`
+            // pins that; styling them means styling both renderers.
+            Block::BlockQuote { children, .. } => {
+                // `blockquote{ margin:0 0 1.4em; padding:.2em 0 .2em 1.1em;
+                // font-size:1.05em; border-left:2px }` - every em resolves
+                // against the quote's own 1.05em font, not the body's.
+                let quote = BODY * 1.05;
                 let bar = 2.0 * s;
-                let pad = 1.1 * BODY * s;
-                let start = self.y;
-                self.indent += bar + pad;
+                let pad_top = 0.2 * quote * s;
+                let pad_bottom = 0.2 * quote * s;
+                let pad_left = 1.1 * quote * s;
+                self.y += pad_top;
+                self.indent += bar + pad_left;
                 self.quote += 1;
                 for child in children {
                     self.block(child, depth + 1);
                 }
                 self.quote -= 1;
-                self.indent -= bar + pad;
+                self.indent -= bar + pad_left;
+                // Padding stops the last child's margin collapsing out.
+                self.y += self.pending;
+                self.pending = 0.0;
+                self.y += pad_bottom;
                 let h = (self.y - start).max(1.0);
                 self.rect(left, start, bar, h, [theme.quote_bar[0], theme.quote_bar[1], theme.quote_bar[2], 255], 0.0);
-                let _ = kind;
-                self.y += 6.0 * s;
             }
             Block::List { items, start } => {
                 let mut number = start.unwrap_or(1);
-                for item in items {
-                    if let Block::ListItem(children) = item {
-                        let marker = match start {
-                            Some(_) => format!("{number}. "),
-                            None => "• ".to_string(),
-                        };
-                        number += 1;
-                        // Wide enough for the marker at this digit count, so a
-                        // 3-digit ordered list never wraps its own number.
-                        let marker_w = marker.chars().count() as f32 * 9.0 * s;
-                        let marker_y = self.y;
-                        let marker_layout = self.engine.text_layout(
-                            &marker,
-                            marker_w,
-                            BODY,
-                            SERIF,
-                            color(self.theme.quote),
-                            &[],
-                            LINE,
-                        );
-                        // A browser bullet is not selectable and never copied.
-                        self.text_marker(left, marker_y, marker_layout);
-                        self.indent += marker_w;
-                        for child in children {
-                            self.block(child, depth + 1);
-                        }
-                        self.indent -= marker_w;
-                        if self.y == marker_y {
-                            self.y += BODY * LINE * s;
-                        }
+                for (i, item) in items.iter().enumerate() {
+                    let Block::ListItem(children) = item else { continue };
+                    if i > 0 {
+                        // `li+li{ margin-top:.3em }`, collapsed with whatever
+                        // margin the previous item ended with.
+                        self.y += self.pending.max(0.3 * BODY * s);
+                        self.pending = 0.0;
+                    }
+                    let marker = match start {
+                        Some(_) => format!("{number}. "),
+                        None => "• ".to_string(),
+                    };
+                    number += 1;
+                    // The marker is laid out first and its real advance is
+                    // the marker box: a guess like 9px per character is
+                    // wrong for every font ("• " is ~10px, not 18px).
+                    let marker_layout = self.engine.text_layout(
+                        &marker,
+                        f32::MAX,
+                        BODY,
+                        SERIF,
+                        color(self.theme.quote),
+                        &[],
+                        LINE,
+                    );
+                    let marker_w = marker_layout.width();
+                    // `ul,ol{ padding-left:1.7em }` with the marker outside:
+                    // right-aligned against the content edge.
+                    let text_x = left + 1.7 * BODY * s;
+                    // A browser bullet is not selectable and never copied.
+                    self.text_marker(text_x - marker_w, self.y, marker_layout);
+                    self.indent = text_x;
+                    let before = self.out.items.len();
+                    for child in children {
+                        self.block(child, depth + 1);
+                    }
+                    self.indent = left;
+                    // An item that painted nothing (empty, an empty
+                    // paragraph, a zero-height block) still occupies one
+                    // marker line. Counting items detects that; comparing the
+                    // cursor y does not, because a child can advance y without
+                    // painting anything.
+                    if self.out.items.len() == before {
+                        self.y += BODY * LINE * s;
                     }
                 }
-                self.y += 4.0 * s;
             }
             Block::ListItem(children) => {
                 for child in children {
@@ -896,38 +1057,34 @@ impl<'a> Cursor<'a> {
             }
             Block::Table(table) => {
                 self.table(table, left, width);
-                self.y += 12.0 * s;
             }
             Block::FootnoteDefinition { name, children } => {
-                let number = self.footnotes.get(name).copied().unwrap_or(1);
-                let h = self.text(
-                    &number.to_string(),
-                    left,
-                    width,
-                    13.0,
-                    SANS,
-                    color(theme.quote),
-                    &[],
-                    1.4,
-                );
+                let number = footnote_number(&self.footnotes, name);
+                // The label is a `<sup>` in a body-context line box: the
+                // line is the body's line height, only the glyphs are raised
+                // and smaller, exactly like the HTML renderer's
+                // `<sup class="footnote-definition-label">`.
+                let label = number.to_string();
+                let styles = [StyleRun::new(0..label.len(), InlineStyle::Superscript)];
+                let h = self.text(&label, left, width, BODY, SANS, color(theme.quote), &styles, LINE);
                 self.y += h;
                 self.indent += 18.0 * s;
                 for child in children {
                     self.block(child, depth + 1);
                 }
                 self.indent -= 18.0 * s;
-                self.y += 6.0 * s;
             }
             Block::HtmlBlock(html) => {
                 let text = crate::sanitize::raw_text(html);
                 if !text.trim().is_empty() {
                     let h = self.text(&text, left, width, BODY, SERIF, color(theme.fg), &[], LINE);
-                    self.y += h + 8.0 * s;
+                    self.y += h;
                 }
             }
             Block::MetadataBlock { .. } => {}
             Block::Rule => {
-                self.y += 12.0 * s;
+                // `hr{ height:1px; margin:2.6em auto }` - the margins are in
+                // the table; the rule itself is a 1px line.
                 self.line(
                     left,
                     self.y,
@@ -936,13 +1093,15 @@ impl<'a> Cursor<'a> {
                     s.max(1.0),
                     [theme.border[0], theme.border[1], theme.border[2], 255],
                 );
-                self.y += 14.0 * s;
             }
             Block::DisplayMath(text) => {
                 let h = self.placeholder(&format!("math: {}", first_line(text)), left, width, 72.0 * s);
-                self.y += h + 10.0 * s;
+                self.y += h;
             }
         }
+        // Collapse this block's bottom margin with anything its children left.
+        self.pending = self.pending.max(mb);
+        start
     }
 
     /// A paragraph or tight-list content: text runs with any image or task
@@ -1057,8 +1216,9 @@ impl<'a> Cursor<'a> {
                 line,
             )
         };
-        // `p { margin: 0 0 1.05em }`
-        self.y += h + 1.05 * BODY * self.scale;
+        // The paragraph margin belongs to the block (see `css_margins`), not
+        // to each run: a paragraph split around an image still gets one.
+        self.y += h;
     }
 
     /// Place one image, scaled to the column. Undecodable or remote images
@@ -1092,11 +1252,20 @@ impl<'a> Cursor<'a> {
         let w = natural_w.min(max_w);
         let h = natural_h * w / natural_w.max(1.0);
         let pixmap = fit_image(pixmap, w, h);
+        // The image is inline on a baseline: the line box keeps the descent
+        // below it, exactly like an <img> in a <p>. The block margin is added
+        // by the block flow, not here.
+        let theme = *self.theme;
+        let probe =
+            self.engine
+                .text_layout("x", 1000.0, BODY, SERIF, color(theme.fg), &[], LINE);
+        let descent = baseline_descent(&probe);
         self.push(Placed::Image(PlacedImage {
             x: self.indent,
             y: self.y,
             w,
             h,
+            descent,
             pixmap,
         }));
         if !alt.text.is_empty() {
@@ -1111,7 +1280,7 @@ impl<'a> Cursor<'a> {
                 h,
             }));
         }
-        self.y += h + 1.05 * BODY * s;
+        self.y += h + descent;
     }
 
     fn heading(&mut self, heading: &Heading, left: f32, width: f32, _depth: usize) {
@@ -1178,23 +1347,28 @@ impl<'a> Cursor<'a> {
             .max(table.rows.iter().map(|r| r.len()).max().unwrap_or(0))
             .max(1);
         let pad = 16.0 * s;
-        // Chromium lays tables out at max-content (they scroll sideways rather
-        // than wrap). Mirror that: natural column widths, shrunk
-        // proportionally only when the table cannot fit.
+        let body_size = 16.5 * 0.86;
+        // `thead th{ font-size:.8em }`
+        let head_size = body_size * 0.8;
+        // `td,th{ max-width:36ch }` with `*{box-sizing:border-box}`: ch is the
+        // advance of "0" in the cell's font (derived, never a hardcoded
+        // pixel width) and the cap covers the 16px side padding too, so the
+        // text itself gets 36ch - 2*pad.
+        let ch_body = self.engine.text_layout("0", 1.0e6, body_size, SANS, color(theme.fg), &[], 1.0).width();
+        let ch_head = self.engine.text_layout("0", 1.0e6, head_size, SANS, color(theme.fg), &[], 1.0).width();
+        let cap_body = (36.0 * ch_body - pad * 2.0).max(0.0);
+        let cap_head = (36.0 * ch_head - pad * 2.0).max(0.0);
+        // Cell text is measured at its max-content width (so a column keeps
+        // its natural share) but never wider than the 36ch cap: measuring at
+        // 1e6 would force one unwrapped line per cell and the shrink
+        // fallback below would then distort every column instead of wrapping.
         let mut natural = vec![0.0f32; columns];
-        for row in std::iter::once(&table.head).chain(table.rows.iter()) {
+        for (i, cell) in table.head.iter().enumerate() {
+            natural[i] = natural[i].max(self.table_cell_width(cell, head_size, cap_head) + pad * 2.0);
+        }
+        for row in &table.rows {
             for (i, cell) in row.iter().enumerate() {
-                let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
-                let layout = self.engine.text_layout(
-                    &flat.text,
-                    1.0e6,
-                    16.5 * 0.86,
-                    SANS,
-                    color(theme.fg),
-                    &flat.styles,
-                    1.68,
-                );
-                natural[i] = natural[i].max(layout.width() + pad * 2.0);
+                natural[i] = natural[i].max(self.table_cell_width(cell, body_size, cap_body) + pad * 2.0);
             }
         }
         let total: f32 = natural.iter().sum();
@@ -1206,42 +1380,77 @@ impl<'a> Cursor<'a> {
                 .map(|w| (w * width / total).max(40.0 * s))
                 .collect()
         };
-        self.table_row(&table.head, left, &widths, pad, true);
+        let table_w: f32 = widths.iter().sum();
+        // `.tw{ width:max-content; max-width:100%; margin:0 auto; border:1px;
+        // border-radius:10px; background:var(--card) }`
+        let x = left + ((width - table_w) / 2.0).max(0.0);
+        let head_h = self.table_row_height(&table.head, &widths, pad, true);
+        let body_hs: Vec<f32> = table
+            .rows
+            .iter()
+            .map(|r| self.table_row_height(r, &widths, pad, false))
+            .collect();
+        // Every row carries a 1px bottom border except the table's last row.
+        let row_count = body_hs.len() + 1;
+        let borders = (row_count - 1) as f32 * s;
+        let inner: f32 = head_h + body_hs.iter().sum::<f32>() + borders;
+        let border_color = [theme.border[0], theme.border[1], theme.border[2], 255];
+        let card = [theme.card[0], theme.card[1], theme.card[2], 255];
+        self.rect(x, self.y, table_w, inner + 2.0 * s, border_color, 10.0 * s);
+        self.rect(x + s, self.y + s, table_w - 2.0 * s, inner, card, 9.0 * s);
+        self.y += s;
+        self.table_row(&table.head, x, &widths, pad, true);
         self.line(
-            left,
+            x,
             self.y,
-            left + width,
+            x + table_w,
             self.y,
             s.max(1.0),
             [theme.tbl_head_line[0], theme.tbl_head_line[1], theme.tbl_head_line[2], 255],
         );
+        self.y += s;
         for (i, row) in table.rows.iter().enumerate() {
-            let h = self.table_row_height(row, &widths, pad);
+            let h = body_hs[i];
             if i % 2 == 1 {
                 self.rect(
-                    left,
+                    x,
                     self.y,
-                    width,
+                    table_w,
                     h,
                     [theme.tbl_alt[0], theme.tbl_alt[1], theme.tbl_alt[2], 255],
                     0.0,
                 );
             }
-            self.table_row(row, left, &widths, pad, false);
+            self.table_row(row, x, &widths, pad, false);
+            if i + 1 < table.rows.len() {
+                self.line(x, self.y, x + table_w, self.y, s.max(1.0), border_color);
+                self.y += s;
+            }
         }
-        self.line(
-            left,
-            self.y,
-            left + width,
-            self.y,
-            s.max(1.0),
-            [theme.border[0], theme.border[1], theme.border[2], 255],
-        );
+        self.y += s;
     }
 
-    fn table_row_height(&mut self, cells: &[Vec<Inline>], widths: &[f32], pad: f32) -> f32 {
+    /// One cell's max-content text width, capped like
+    /// `td,th{ max-width:36ch }`.
+    fn table_cell_width(&mut self, cell: &[Inline], size: f32, cap: f32) -> f32 {
+        let theme = *self.theme;
+        let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
+        let layout = self.engine.text_layout(
+            &flat.text,
+            1.0e6,
+            size,
+            SANS,
+            color(theme.fg),
+            &flat.styles,
+            1.68,
+        );
+        layout.width().min(cap)
+    }
+
+    fn table_row_height(&mut self, cells: &[Vec<Inline>], widths: &[f32], pad: f32, header: bool) -> f32 {
         let theme = *self.theme;
         let s = self.scale;
+        let size = if header { 16.5 * 0.86 * 0.8 } else { 16.5 * 0.86 };
         let mut h: f32 = 26.0 * s;
         for (i, cell) in cells.iter().enumerate() {
             let col_w = widths.get(i).copied().unwrap_or(widths[0]);
@@ -1249,14 +1458,15 @@ impl<'a> Cursor<'a> {
             let layout = self.engine.text_layout(
                 &flat.text,
                 col_w - pad * 2.0,
-                16.5 * 0.86,
+                size,
                 SANS,
                 color(theme.fg),
                 &flat.styles,
                 1.68,
             );
-            // `th,td{ padding:9px 16px }`
-            h = h.max(layout.height() + 18.0 * s);
+            // `th,td{ padding:9px 16px }`; the line box keeps the cell font's
+            // strut even when the only inline is smaller (e.g. code).
+            h = h.max(strut_height(&layout, size * 1.68) + 18.0 * s);
         }
         h
     }
@@ -1300,7 +1510,8 @@ impl<'a> Cursor<'a> {
                 &flat.styles,
                 1.68,
             );
-            let h = layout.height();
+            let size = if header { 16.5 * 0.86 * 0.8 } else { 16.5 * 0.86 };
+            let h = strut_height(&layout, size * 1.68);
             row_h = row_h.max(h + 18.0 * s);
             let y = top + 9.0 * s;
             if non_empty.contains(&i) {
@@ -1316,14 +1527,6 @@ impl<'a> Cursor<'a> {
             }
             x += col_w;
         }
-        self.line(
-            left,
-            top + row_h,
-            left + widths.iter().take(cells.len()).sum::<f32>(),
-            top + row_h,
-            s.max(1.0),
-            [theme.border[0], theme.border[1], theme.border[2], 255],
-        );
         self.y += row_h;
         row_h
     }
@@ -1392,12 +1595,16 @@ fn fit_image(pixmap: Pixmap, target_w: f32, target_h: f32) -> Pixmap {
         return pixmap;
     };
     let resized = image::imageops::resize(&buffer, tw, th, image::imageops::FilterType::Triangle);
-    match tiny_skia::IntSize::from_wh(tw, th)
-        .and_then(|size| Pixmap::from_vec(resized.into_raw(), size))
-    {
-        Some(pixmap) => pixmap,
-        None => Pixmap::new(1, 1).unwrap(),
-    }
+    let resized = tiny_skia::IntSize::from_wh(tw, th)
+        .and_then(|size| Pixmap::from_vec(resized.into_raw(), size));
+    resized_or_original(pixmap, resized)
+}
+
+/// A resize result, or the original image when the resized buffer cannot be
+/// represented. Painting a 1x1 pixel instead would silently erase the
+/// picture; the original is the lossless fallback.
+fn resized_or_original(original: Pixmap, resized: Option<Pixmap>) -> Pixmap {
+    resized.unwrap_or(original)
 }
 
 fn first_line(text: &str) -> String {    let line = text.lines().next().unwrap_or("").trim();
@@ -1643,9 +1850,12 @@ pub fn paint_with_selection(
                 } else {
                     Transform::from_scale(sx, sy)
                 };
+                // floor, like the glyph positions: `as i32` truncates
+                // towards zero, so a scrolled image would jump by a pixel
+                // between -0.9 and -0.1.
                 out.draw_pixmap(
-                    img.x as i32,
-                    (img.y - scroll) as i32,
+                    img.x.floor() as i32,
+                    (img.y - scroll).floor() as i32,
                     img.pixmap.as_ref(),
                     &paint,
                     transform,
@@ -1697,7 +1907,7 @@ fn paint_selection(
         if height <= 0.0 || top + height < 0.0 || top > viewport {
             continue;
         }
-        let mut span: Option<(f32, f32)> = None;
+        let mut span: Option<(f32, f32, std::ops::Range<usize>)> = None;
         // Runs are laid left to right; the pen is the layout-space x of the
         // next cluster (shaped glyph x is only cluster-relative).
         let mut run_offset = line.metrics().offset + line.metrics().inline_min_coord;
@@ -1710,23 +1920,49 @@ fn paint_selection(
                 let range = cluster.text_range();
                 let (start, end) = (text.range.start + range.start, text.range.start + range.end);
                 if start < selection.end && end > selection.start && end > start {
-                    match &mut span {
-                        Some((_, e)) if (x0 - *e).abs() < 0.5 => *e = x1,
-                        Some((s, e)) => {
-                            fill_span(out, &paint, text.x + *s, text.x + *e, top, height);
-                            *s = x0;
-                            *e = x1;
-                        }
-                        None => span = Some((x0, x1)),
+                    if let Some((s, e)) = merge_span(&mut span, x0, x1, start..end) {
+                        fill_span(out, &paint, text.x + s, text.x + e, top, height);
                     }
-                } else if let Some((s, e)) = span.take() {
+                } else if let Some((s, e, _)) = span.take() {
                     fill_span(out, &paint, text.x + s, text.x + e, top, height);
                 }
             }
             run_offset += run.advance();
         }
-        if let Some((s, e)) = span.take() {
+        if let Some((s, e, _)) = span.take() {
             fill_span(out, &paint, text.x + s, text.x + e, top, height);
+        }
+    }
+}
+
+/// Extend the open selection span with one selected cluster. A cluster
+/// joins only when it is contiguous in the text index - visual order can run
+/// backwards inside an RTL run - never merely because its pixels are within
+/// some tuned gap. Returns the span that was completed, if any.
+fn merge_span(
+    span: &mut Option<(f32, f32, std::ops::Range<usize>)>,
+    x0: f32,
+    x1: f32,
+    range: std::ops::Range<usize>,
+) -> Option<(f32, f32)> {
+    match span {
+        Some((l, r, logical)) if range.start == logical.end || range.end == logical.start => {
+            *l = l.min(x0);
+            *r = r.max(x1);
+            logical.start = logical.start.min(range.start);
+            logical.end = logical.end.max(range.end);
+            None
+        }
+        Some((l, r, logical)) => {
+            let done = (*l, *r);
+            *l = x0;
+            *r = x1;
+            *logical = range;
+            Some(done)
+        }
+        None => {
+            *span = Some((x0, x1, range));
+            None
         }
     }
 }
@@ -1857,6 +2093,10 @@ pub struct NativeView {
     pub engine: Engine,
     /// Text selection in `LaidOut.text` byte offsets.
     pub selection: Option<Selection>,
+    /// Last I/O error (a dropped file that could not be read, a failed
+    /// clipboard copy). The window has no status bar, so the event loop logs
+    /// it; tests read it here. `None` means the last action succeeded.
+    pub last_error: Option<String>,
     laid: Option<LaidOut>,
     cache: GlyphCache,
 }
@@ -1875,9 +2115,53 @@ impl NativeView {
             base: None,
             engine: Engine::new(),
             selection: None,
+            last_error: None,
             laid: None,
             cache: GlyphCache::new(),
         }
+    }
+
+    /// Open a dropped file. The document is replaced only when the file was
+    /// read: a failed drop leaves the current document untouched and records
+    /// the error instead of silently pretending it opened.
+    pub fn open_path(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                let err = format!("{}: {e}", path.display());
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.base = path.parent().map(|p| p.to_string_lossy().into_owned());
+        if let Some(base) = &self.base {
+            crate::grant_open_root(base);
+        }
+        self.set_document(&text, name);
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Copy the selection, keeping a clipboard error instead of dropping it
+    /// (`None`: there was nothing selected). The caller logs the error.
+    pub fn copy_selection(&mut self) -> Option<Result<(), String>> {
+        self.copy_selection_with(crate::copy_to_clipboard)
+    }
+
+    /// `copy_selection` with the clipboard operation injected, so the error
+    /// path is testable without owning the real clipboard.
+    fn copy_selection_with(
+        &mut self,
+        copy: impl Fn(&str) -> Result<(), String>,
+    ) -> Option<Result<(), String>> {
+        let text = self.selection_text()?;
+        let result = copy(&text);
+        self.last_error = result.as_ref().err().cloned();
+        Some(result)
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -1910,6 +2194,12 @@ impl NativeView {
         self.scroll = (self.scroll - delta).clamp(0.0, (self.content_height - self.height as f32).max(0.0));
     }
 
+    /// Jump to the document end, using the real content height clamp.
+    pub fn scroll_bottom(&mut self) {
+        self.layout();
+        self.scroll = (self.content_height - self.height as f32).max(0.0);
+    }
+
     /// The text offset (in `LaidOut.text`) nearest to a page-space point.
     /// Clicks in the margin between blocks snap to the closest text run, and
     /// a point inside a run snaps to the nearest grapheme edge.
@@ -1938,6 +2228,18 @@ impl NativeView {
         }
         match winner? {
             Placed::Text(t) => {
+                // A paint-only run (a list marker, an empty table cell) has
+                // an empty index range but a non-empty layout. Its clusters
+                // describe glyphs that own no text, so adding a cluster
+                // offset would place the caret inside the item that follows
+                // (or past the end of the index): the caret belongs at the
+                // run's boundary.
+                if t.range.is_empty() {
+                    // A marker at the document end sits on the separator the
+                    // index trims, so its recorded start can be past the end;
+                    // a caret never is.
+                    return Some(t.range.start.min(laid.text.len()));
+                }
                 // No upper clamp: `Cluster::from_point` already snaps past
                 // the line end, and `Layout::width()` excludes the line's
                 // alignment offset, so clamping to it breaks right-aligned
@@ -1945,8 +2247,6 @@ impl NativeView {
                 let lx = (x - t.x).max(0.0);
                 let ly = (y - t.y).clamp(0.0, (t.layout.height() - 0.01).max(0.0));
                 let Some((cluster, side)) = Cluster::from_point(&t.layout, lx, ly) else {
-                    // An empty run (e.g. an empty table cell): the caret
-                    // belongs at its boundary rather than nowhere.
                     return Some(t.range.start);
                 };
                 let range = cluster.text_range();
@@ -2012,34 +2312,64 @@ impl NativeView {
             return;
         }
         let s = self.scale;
-        // `.page{ max-width:860px; padding:40px 36px 96px }` → 788px column.
-        let column = (860.0 - 72.0) * s;
-        let margin = ((self.width as f32 - column) / 2.0).max(24.0 * s);
+        // `.page{ max-width:860px; margin:0 auto; padding:40px 36px 96px }`:
+        // the auto margins centre the page horizontally, the padding is
+        // inside it and is NOT a centring offset. At 1100px the text column
+        // starts at 120 (centring) + 36 (padding) = 156px, but the top of the
+        // content is 40px, not 156.
+        let page = (PAGE_MAX_WIDTH * s).min(self.width as f32);
+        let pad_x = PAGE_PAD_X * s;
+        let pad_top = PAGE_PAD_TOP * s;
+        let pad_bottom = PAGE_PAD_BOTTOM * s;
+        let center = ((self.width as f32 - page) / 2.0).max(0.0);
+        let column = (page - pad_x * 2.0).max(80.0 * s);
         let mut engine = std::mem::replace(&mut self.engine, Engine::new());
         let laid = engine.layout(
             &self.document,
-            self.width as f32 - margin * 2.0,
+            column,
             self.scale,
             self.base.as_deref(),
             &self.theme,
         );
         self.engine = engine;
-        self.content_height = laid.height + margin;
-        // Shift every item by the reading margin.
+        // Offset the content by the page's padding: pad_x horizontally,
+        // pad_top vertically.
         let mut laid = laid;
+        let offset_x = center + pad_x;
         for item in &mut laid.items {
             match item {
-                Placed::Text(t) => t.x += margin,
-                Placed::Rect(r) => r.x += margin,
-                Placed::Image(i) => i.x += margin,
-                Placed::IndexOnly(i) => i.x += margin,
+                Placed::Text(t) => {
+                    t.x += offset_x;
+                    t.y += pad_top;
+                }
+                Placed::Rect(r) => {
+                    r.x += offset_x;
+                    r.y += pad_top;
+                }
+                Placed::Image(i) => {
+                    i.x += offset_x;
+                    i.y += pad_top;
+                }
+                Placed::IndexOnly(i) => {
+                    i.x += offset_x;
+                    i.y += pad_top;
+                }
                 Placed::Line(l) => {
-                    l.x1 += margin;
-                    l.x2 += margin;
+                    l.x1 += offset_x;
+                    l.x2 += offset_x;
+                    l.y1 += pad_top;
+                    l.y2 += pad_top;
                 }
             }
         }
-        laid.height += margin;
+        for b in &mut laid.blocks {
+            b.y0 += pad_top;
+            b.y1 += pad_top;
+        }
+        laid.height += pad_top;
+        // Content height is the page box: top padding, content, bottom
+        // padding. Computed once, after every offset.
+        self.content_height = laid.height + pad_bottom;
         self.laid = Some(laid);
     }
 
@@ -2173,8 +2503,13 @@ pub fn run(
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
                     let dy = match delta {
-                        tao::event::MouseScrollDelta::LineDelta(_, y) => y * 48.0 * view.scale,
+                        tao::event::MouseScrollDelta::LineDelta(_, y) => {
+                            y * SCROLL_STEP * view.scale
+                        }
                         tao::event::MouseScrollDelta::PixelDelta(p) => p.y as f32,
+                        // `MouseScrollDelta` is #[non_exhaustive] in tao, so
+                        // the wildcard is required by the compiler even
+                        // though there are two variants today.
                         _ => 0.0,
                     };
                     view.scroll_by(dy);
@@ -2195,15 +2530,15 @@ pub fn run(
                                     return;
                                 }
                                 Key::Character(c) if c.eq_ignore_ascii_case("c") => {
-                                    if let Some(text) = view.selection_text() {
-                                        let _ = crate::copy_to_clipboard(&text);
+                                    if let Some(Err(err)) = view.copy_selection() {
+                                        eprintln!("mdview: copy failed: {err}");
                                     }
                                     return;
                                 }
                                 _ => {}
                             }
                         }
-                        let step = 48.0 * view.scale;
+                        let step = SCROLL_STEP * view.scale;
                         let page = view.height as f32 * 0.9;
                         match event.physical_key {
                             KeyCode::ArrowDown => view.scroll_by(-step),
@@ -2211,7 +2546,7 @@ pub fn run(
                             KeyCode::PageDown | KeyCode::Space => view.scroll_by(-page),
                             KeyCode::PageUp => view.scroll_by(page),
                             KeyCode::Home => view.scroll_top(),
-                            KeyCode::End => view.scroll_by(-f32::MAX / 4.0),
+                            KeyCode::End => view.scroll_bottom(),
                             KeyCode::Escape => {
                                 // Escape clears a selection first, then exits.
                                 if view.selection.is_some() {
@@ -2225,23 +2560,17 @@ pub fn run(
                         window.request_redraw();
                     }
                 }
-                WindowEvent::DroppedFile(path) => {
-                    if let Ok(text) = std::fs::read_to_string(&path) {
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        view.base = path
-                            .parent()
-                            .map(|p| p.to_string_lossy().into_owned());
-                        if let Some(base) = &view.base {
-                            crate::grant_open_root(base);
-                        }
-                        view.set_document(&text, name.clone());
-                        window.set_title(&format!("mdview — {name}"));
+                WindowEvent::DroppedFile(path) => match view.open_path(&path) {
+                    Ok(()) => {
+                        window.set_title(&format!("mdview — {}", view.name));
                         window.request_redraw();
                     }
-                }
+                    Err(err) => {
+                        // The document is unchanged; say so instead of
+                        // silently ignoring the drop.
+                        eprintln!("mdview: could not open dropped file: {err}");
+                    }
+                },
                 _ => {}
             },
             Event::RedrawRequested(_) => {
@@ -3277,5 +3606,485 @@ mod tests {
         if let Some(original) = original {
             let _ = crate::copy_to_clipboard(&original);
         }
+    }
+
+    /* ----------------------- page box and margins ----------------------- */
+
+    #[test]
+    fn page_padding_is_separate_from_horizontal_centring() {
+        // `.page{max-width:860px;margin:0 auto;padding:40px 36px 96px}`: the
+        // centring offset is not vertical padding. At 1100px the column starts
+        // at 120+36=156px horizontally, but the content starts at 40px, and
+        // the page is 40+content+96 tall.
+        for (width, height, scale) in [
+            (1100u32, 750u32, 1.0f32),
+            (860, 750, 1.0),
+            (700, 750, 1.0),
+            (480, 750, 1.0),
+            // Every part of the page box scales with the DPI factor.
+            (2200, 1500, 2.0),
+        ] {
+            let mut view = NativeView::new(FIXTURE, String::new(), (250, 247, 241, 255));
+            view.resize(width, height);
+            view.set_scale(scale);
+            view.layout();
+            let laid = view.laid.as_ref().unwrap();
+            let s = view.scale;
+            assert!(
+                (laid.blocks[0].y0 - PAGE_PAD_TOP * s).abs() <= 1.0,
+                "width {width}: first block at {} not {}",
+                laid.blocks[0].y0,
+                PAGE_PAD_TOP * s
+            );
+            let bottom = laid
+                .items
+                .iter()
+                .map(|i| item_extent(i).1)
+                .fold(f32::MIN, f32::max);
+            assert!(
+                (bottom + PAGE_PAD_BOTTOM * s - view.content_height).abs() <= 1.0,
+                "width {width}: content height {} != last item {bottom} + {}",
+                view.content_height,
+                PAGE_PAD_BOTTOM * s
+            );
+            let page = (PAGE_MAX_WIDTH * s).min(width as f32);
+            let center = ((width as f32 - page) / 2.0).max(0.0);
+            let first_text_x = laid
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Text(t) => Some(t.x),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(
+                (first_text_x - (center + PAGE_PAD_X * s)).abs() <= 1.0,
+                "width {width}: text x {first_text_x} != {}",
+                center + PAGE_PAD_X * s
+            );
+            if width == 1100 {
+                // The concrete numbers from the stylesheet at the default
+                // window: 120 centring + 36 padding.
+                assert!((first_text_x - 156.0).abs() <= 1.0, "text x {first_text_x}");
+            }
+        }
+    }
+
+    #[test]
+    fn block_margins_come_from_the_stylesheet() {
+        let theme = Theme::light();
+        let layout =
+            |md: &str| Engine::new().layout(&Document::parse(md), 600.0, 1.0, None, &theme);
+        let gap = |laid: &LaidOut, i: usize| laid.blocks[i].y0 - laid.blocks[i - 1].y1;
+
+        // hr{ margin:2.6em auto } on both sides, not a hand-tuned 12+14.
+        let laid = layout("a\n\n---\n\nb\n");
+        assert!((gap(&laid, 1) - 2.6 * BODY).abs() < 1.0, "hr top {}", gap(&laid, 1));
+        assert!((gap(&laid, 2) - 2.6 * BODY).abs() < 1.0, "hr bottom {}", gap(&laid, 2));
+
+        // `.markdown-body>*:first-child{ margin-top:0 }` applies to an hr too.
+        let laid = layout("---\n\nb\n");
+        assert!(laid.blocks[0].y0 <= 0.5, "first hr starts at {}", laid.blocks[0].y0);
+
+        // Adjacent margins collapse: max(1.05em, 1.6*33px), not their sum.
+        let laid = layout("a\n\n# H\n");
+        assert!(
+            (gap(&laid, 1) - 1.6 * 33.0).abs() < 1.0,
+            "heading gap {} (margins added instead of collapsed)",
+            gap(&laid, 1)
+        );
+
+        // `.markdown-body>*:last-child{ margin-bottom:0 }`: the document ends
+        // at the last painted box, with no trailing margin.
+        let laid = layout("a\n\nb\n");
+        assert!(
+            (laid.height - laid.blocks[1].y1).abs() < 0.6,
+            "trailing margin kept: height {} vs last block {}",
+            laid.height,
+            laid.blocks[1].y1
+        );
+
+        // .tw{ margin:0 auto 1.4em }
+        let laid = layout("a\n\n| x |\n|---|\n| y |\n\nb\n");
+        assert!((gap(&laid, 2) - 1.4 * BODY).abs() < 1.0, "table gap {}", gap(&laid, 2));
+
+        // blockquote{ margin:0 0 1.4em; padding-left:1.1em } at its own
+        // 1.05em font size, not the body's.
+        let laid = layout("a\n\n> q\n\nb\n");
+        assert!(
+            (gap(&laid, 2) - 1.4 * BODY * 1.05).abs() < 1.0,
+            "quote gap {}",
+            gap(&laid, 2)
+        );
+        let quote_x = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Text(t) if laid.text.get(t.range.clone()) == Some("q") => Some(t.x),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            (quote_x - (2.0 + 1.1 * BODY * 1.05)).abs() < 0.5,
+            "quote padding at {quote_x}"
+        );
+    }
+
+    /* ------------------------------ lists ------------------------------ */
+
+    #[test]
+    fn empty_list_items_still_occupy_a_marker_line() {
+        // An item that painted nothing still reserves one marker line. The
+        // decision is the painted-item count, not the cursor y: a child can
+        // move the cursor without painting anything, and float equality is a
+        // brittle proxy for "the item is empty".
+        let two_items = |first: Vec<Block>| Document {
+            blocks: vec![Block::List {
+                start: None,
+                items: vec![
+                    Block::ListItem(first),
+                    Block::ListItem(vec![Block::Inline(vec![Inline::Text("two".into())])]),
+                ],
+            }],
+            spans: Vec::new(),
+            text: String::new(),
+        };
+        let cases = [
+            ("empty item", vec![]),
+            ("empty paragraph", vec![Block::Paragraph(vec![Inline::Text(" ".into())])]),
+            ("zero-height block", vec![Block::HtmlBlock(String::new())]),
+        ];
+        for (label, first) in cases {
+            let laid = Engine::new().layout(&two_items(first), 600.0, 1.0, None, &Theme::light());
+            let tops: Vec<f32> = laid
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Placed::Text(t) if t.range.is_empty() && t.layout.text_len() > 0 => Some(t.y),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(tops.len(), 2, "{label}: markers {tops:?}");
+            let gap = tops[1] - tops[0];
+            assert!(
+                gap >= BODY * LINE - 0.01,
+                "{label}: items {gap}px apart, less than one {}-px line",
+                BODY * LINE
+            );
+        }
+    }
+
+    #[test]
+    fn list_markers_are_measured_and_never_wrap() {
+        // One list numbered 1..=9999: every marker must fit on one line, and
+        // the item text must start at the marker's right edge - no guessed
+        // 9px-per-character gap, no marker wrapped inside its own column.
+        let mut md = String::new();
+        for n in 1..=9999 {
+            md.push_str(&format!("{n}. item\n"));
+        }
+        let document = Document::parse(&md);
+        let laid = Engine::new().layout(&document, 788.0, 1.0, None, &Theme::light());
+        let texts: Vec<&PlacedText> = laid
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Placed::Text(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        let mut checked = 0;
+        for pair in texts.windows(2) {
+            let (marker, body) = (&pair[0], &pair[1]);
+            if !marker.range.is_empty() {
+                continue;
+            }
+            assert_eq!(
+                marker.layout.lines().count(),
+                1,
+                "marker at x={} wrapped",
+                marker.x
+            );
+            let right = marker.x + marker.layout.width();
+            assert!(
+                body.x >= right - 0.01,
+                "item text at {} overlaps the marker ending at {right}",
+                body.x
+            );
+            assert!(
+                body.x - right <= 1.0,
+                "{}px guessed gap between marker and item text",
+                body.x - right
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 9999, "not every ordered item was checked");
+    }
+
+    #[test]
+    fn clicking_a_marker_places_the_caret_at_the_item_start() {
+        // A marker is paint-only: its range is empty but its layout is not.
+        // A cluster offset from that layout would land inside the item's text
+        // (or past the end of the index for an empty item at the end).
+        let mut view = NativeView::new("- one\n- \n- three\n", String::new(), (250, 247, 241, 255));
+        view.resize(800, 600);
+        view.layout();
+        let markers = marker_clicks(&view);
+        assert_eq!(markers.len(), 3, "{markers:?}");
+        let first_indexed = view
+            .laid
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Text(t) if !t.range.is_empty() => Some(t.range.start),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(markers[0].2, first_indexed, "the first marker precedes the item text");
+        let len = view.laid.as_ref().unwrap().text.len();
+        for (x, y, boundary) in markers {
+            let hit = view.position_at(x, y).expect("a click on the marker hits");
+            assert_eq!(hit, boundary, "marker click landed inside the item text");
+            assert!(hit < len);
+        }
+
+        // An empty item at the very end: the marker sits on the separator
+        // the index trims, and a caret must never land past the text.
+        let mut view = NativeView::new("- one\n- \n", String::new(), (250, 247, 241, 255));
+        view.resize(800, 600);
+        view.layout();
+        let markers = marker_clicks(&view);
+        let (x, y, boundary) = *markers.last().unwrap();
+        let len = view.laid.as_ref().unwrap().text.len();
+        assert!(boundary > len, "the final marker really is past the trimmed index");
+        assert_eq!(view.position_at(x, y), Some(len), "caret past the index end");
+    }
+
+    /// (centre x, centre y, index boundary) of every paint-only marker.
+    fn marker_clicks(view: &NativeView) -> Vec<(f32, f32, usize)> {
+        view.laid
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Placed::Text(t) if t.range.is_empty() && t.layout.text_len() > 0 => Some((
+                    t.x + (t.extent.0 + t.extent.1) / 2.0,
+                    t.y + t.layout.height() / 2.0,
+                    t.range.start,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /* ------------------------------ tables ----------------------------- */
+
+    #[test]
+    fn table_cells_wrap_at_the_36ch_cap() {
+        // `td,th{ max-width:36ch }`: a long cell wraps instead of forcing the
+        // whole table to one unwrapped line per cell.
+        let long = "word ".repeat(40); // 200 characters
+        let document = Document::parse(&format!("| h |\n|---|\n| {long} |\n"));
+        let theme = Theme::light();
+        let laid = Engine::new().layout(&document, 788.0, 1.0, None, &theme);
+        let ch = Engine::new()
+            .text_layout("0", 1.0e6, 16.5 * 0.86, SANS, color(theme.fg), &[], 1.0)
+            .width();
+        // `*{box-sizing:border-box}`: 36ch covers the 16px side padding.
+        let cap = 36.0 * ch - 16.0 * 2.0;
+        let body = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Text(t) if t.layout.text_len() > 100 => Some(t),
+                _ => None,
+            })
+            .expect("the long cell is laid out");
+        assert!(
+            body.layout.lines().count() > 1,
+            "the 200-char cell stayed on one line"
+        );
+        assert!(
+            body.layout.width() <= cap + 0.5,
+            "cell laid out at {} > 36ch border-box cap {cap}",
+            body.layout.width()
+        );
+    }
+
+    #[test]
+    fn blockquote_kind_is_not_styled_yet() {
+        // The model carries BlockQuoteKind and the HTML backend emits
+        // markdown-alert-* classes, but the app stylesheet has no rule for
+        // them. Pin that decision: every alert kind renders exactly like a
+        // plain quote. Styling alerts means styling BOTH renderers, and this
+        // test then has to change with them.
+        let theme = Theme::light();
+        let render = |md: &str| {
+            let laid = Engine::new().layout(&Document::parse(md), 600.0, 1.0, None, &theme);
+            let mut pixmap = Pixmap::new(600, (laid.height.ceil() as u32 + 2).min(1000)).unwrap();
+            paint(&mut pixmap, &laid, &theme, 0.0, &mut GlyphCache::new());
+            (laid.height, laid.text, pixmap.data().to_vec())
+        };
+        let plain = render("> quoted text\n");
+        for kind in ["NOTE", "TIP", "IMPORTANT", "WARNING", "CAUTION"] {
+            let alert = render(&format!("> [!{kind}]\n> quoted text\n"));
+            assert_eq!(alert.0, plain.0, "{kind}: height");
+            assert_eq!(alert.1, plain.1, "{kind}: index text");
+            assert_eq!(alert.2, plain.2, "{kind}: pixels");
+        }
+    }
+
+    /* ------------------------------ theme ------------------------------ */
+
+    #[test]
+    fn theme_darkness_is_wcag_luminance_not_the_red_channel() {
+        // Every case makes the red-channel test and WCAG luminance disagree.
+        let cases = [
+            ((0u8, 255u8, 0u8), false), // pure green: red 0, but very light
+            ((0, 255, 255), false),
+            ((200, 0, 0), true), // red 200 says light, but it is dark
+            ((180, 40, 20), true),
+        ];
+        for (rgb, dark) in cases {
+            assert_eq!(Theme::is_dark([rgb.0, rgb.1, rgb.2]), dark, "{rgb:?}");
+            let theme = Theme::from_background((rgb.0, rgb.1, rgb.2, 255));
+            let expected = if dark { Theme::dark() } else { Theme::light() };
+            assert_eq!(theme.bg, expected.bg, "{rgb:?}: wrong palette");
+            assert_eq!(theme.selection_color(), expected.accent_soft, "{rgb:?}");
+        }
+        // The stylesheet's exact --accent-soft values, per theme.
+        assert_eq!(Theme::light().selection_color(), [226, 232, 218, 255]);
+        assert_eq!(Theme::dark().selection_color(), [200, 160, 106, 41]);
+    }
+
+    /* ---------------------- selection span merging ---------------------- */
+
+    #[test]
+    fn selection_spans_merge_by_index_contiguity_not_pixel_gap() {
+        let mut span = None;
+        assert_eq!(merge_span(&mut span, 0.0, 10.0, 0..2), None);
+        // Contiguous in the index even with a visible pixel gap: one span.
+        assert_eq!(merge_span(&mut span, 11.0, 20.0, 2..4), None);
+        assert_eq!(span, Some((0.0, 20.0, 0..4)));
+        // 0.2px away but a hole in the index: must NOT merge (the old
+        // pixel-gap rule did).
+        assert_eq!(merge_span(&mut span, 20.2, 30.0, 5..7), Some((0.0, 20.0)));
+        assert_eq!(span, Some((20.2, 30.0, 5..7)));
+        // RTL visual order runs backwards in the index: still contiguous.
+        let mut rtl = Some((10.0, 20.0, 6..7));
+        assert_eq!(merge_span(&mut rtl, 0.0, 10.0, 5..6), None);
+        assert_eq!(rtl, Some((0.0, 20.0, 5..7)));
+    }
+
+    /* --------------------------- small fixes --------------------------- */
+
+    #[test]
+    fn end_scrolls_to_the_real_content_height() {
+        let mut view = NativeView::new(&"word ".repeat(400), String::new(), (250, 247, 241, 255));
+        view.resize(800, 400);
+        view.scroll_bottom();
+        let want = (view.content_height - 400.0).max(0.0);
+        assert!(want > 0.0, "fixture must be taller than the viewport");
+        assert!((view.scroll - want).abs() < 0.01, "{} vs {want}", view.scroll);
+        view.scroll_top();
+        assert_eq!(view.scroll, 0.0);
+    }
+
+    #[test]
+    fn a_failed_resize_keeps_the_original_image() {
+        // The fallback must be lossless: a 1x1 pixel would erase the image.
+        let original = Pixmap::new(4, 3).unwrap();
+        let kept = resized_or_original(original, None);
+        assert_eq!(
+            (kept.width(), kept.height()),
+            (4, 3),
+            "a failed resize replaced the image with a pixel"
+        );
+    }
+
+    #[test]
+    fn scrolled_images_are_floored_not_truncated() {
+        // `as i32` truncates towards zero: at y-scroll = -0.5 it draws at 0,
+        // one pixel below where the glyphs would. floor keeps them together.
+        let theme = Theme::light();
+        let mut sprite = Pixmap::new(1, 2).unwrap();
+        sprite.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        sprite.data_mut()[4..8].copy_from_slice(&[0, 255, 0, 255]);
+        let mut laid = LaidOut::default();
+        laid.items.push(Placed::Image(PlacedImage {
+            x: 0.0,
+            y: 99.5,
+            w: 1.0,
+            h: 2.0,
+            descent: 0.0,
+            pixmap: sprite,
+        }));
+        let mut out = Pixmap::new(1, 2).unwrap();
+        paint(&mut out, &laid, &theme, 100.0, &mut GlyphCache::new());
+        assert_eq!(
+            &out.data()[0..4],
+            &[0, 255, 0, 255],
+            "truncation painted the clipped top row at y=0"
+        );
+    }
+
+    #[test]
+    fn unknown_footnote_names_do_not_collide_with_number_one() {
+        let mut map = std::collections::HashMap::new();
+        map.insert("real".to_string(), 1usize);
+        map.insert("second".to_string(), 2usize);
+        assert_eq!(footnote_number(&map, "real"), 1);
+        // The old fallback was 1, the same label as the first real footnote.
+        assert_eq!(footnote_number(&map, "unknown"), 3);
+        // The inline path uses the same rule.
+        let flat = FlatInline::from_inlines(
+            &[Inline::FootnoteReference("unknown".into())],
+            accent(Theme::light()),
+            &map,
+        );
+        assert_eq!(flat.text, "3");
+    }
+
+    #[test]
+    fn a_failed_drop_leaves_the_document_unchanged() {
+        let mut view = NativeView::new("# Kept\n", "kept.md".into(), (250, 247, 241, 255));
+        let before = view.document.text.clone();
+        let err = view
+            .open_path(std::path::Path::new("C:/definitely/not/here/nope.md"))
+            .unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(view.name, "kept.md");
+        assert_eq!(view.document.text, before, "the document changed on a failed read");
+        assert_eq!(view.last_error.as_deref(), Some(err.as_str()));
+        // A readable drop replaces the document and clears the error. (Under
+        // target/, not the shared temp dir: a successful drop grants its
+        // folder as an open root, which would race the image-confinement test.)
+        std::fs::create_dir_all("target").unwrap();
+        let path = std::path::Path::new("target")
+            .join(format!("mdview-drop-{}.md", std::process::id()));
+        std::fs::write(&path, "# New\n").unwrap();
+        view.open_path(&path).unwrap();
+        assert_eq!(view.name, path.file_name().unwrap().to_string_lossy());
+        assert!(view.document.text.contains("New"));
+        assert_eq!(view.last_error, None);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn copy_selection_keeps_a_clipboard_error() {
+        let mut view = NativeView::new("hello\n", String::new(), (250, 247, 241, 255));
+        view.resize(800, 600);
+        view.select_all();
+        let result = view
+            .copy_selection_with(|_| Err("clipboard is busy".into()))
+            .expect("a selection exists");
+        assert_eq!(result, Err("clipboard is busy".to_string()));
+        assert_eq!(view.last_error.as_deref(), Some("clipboard is busy"));
+        // Nothing selected: nothing to copy, and no stale error invented.
+        view.clear_selection();
+        assert!(view.copy_selection_with(|_| Ok(())).is_none());
     }
 }

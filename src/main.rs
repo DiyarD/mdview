@@ -47,20 +47,42 @@ enum UserEvent {
 }
 
 /// Open a URL/path in the system default handler (browser / media player).
-/// CREATE_NO_WINDOW: cmd.exe is a console app — without this every click
-/// flashes a terminal.
-fn open_external(target: &str) {
+/// ShellExecuteW takes the target as one opaque string: unlike `cmd /c start`,
+/// nothing re-parses quotes or `&`, so document content can never inject a
+/// command. Windows shows no console window for the shell itself.
+fn open_external(target: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let _ = std::process::Command::new("cmd")
-            .args(["/c", "start", "", target])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let file = wide(target);
+        let op = wide("open");
+        // ShellExecuteW's HINSTANCE is only a success code: > 32 means the
+        // handler was launched, anything else is a documented error code.
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        } as isize;
+        if rc <= 32 {
+            return Err(format!("could not open {target}: ShellExecuteW error {rc}"));
+        }
+        Ok(())
     }
     #[cfg(not(target_os = "windows"))]
-    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    {
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("could not open {target}: {e}"))?;
+        Ok(())
+    }
 }
 
 fn is_http_url(s: &str) -> bool {
@@ -232,14 +254,18 @@ fn main() {
                         if is_launchable_path(&path) {
                             return false;
                         }
-                        open_external(&path);
+                        if let Err(e) = open_external(&path) {
+                            eprintln!("mdview: {e}");
+                        }
                     }
                 }
                 return false;
             }
             // Keep the viewer a viewer: external links open in the real browser.
             if is_http_url(&url) {
-                open_external(&url);
+                if let Err(e) = open_external(&url) {
+                    eprintln!("mdview: {e}");
+                }
                 return false;
             }
             true
@@ -269,13 +295,17 @@ fn main() {
                         if is_launchable_path(&path) {
                             return NewWindowResponse::Deny;
                         }
-                        open_external(&path);
+                        if let Err(e) = open_external(&path) {
+                            eprintln!("mdview: {e}");
+                        }
                     }
                 }
                 return NewWindowResponse::Deny;
             }
             if is_http_url(&url) {
-                open_external(&url);
+                if let Err(e) = open_external(&url) {
+                    eprintln!("mdview: {e}");
+                }
             }
             NewWindowResponse::Deny
         })
@@ -457,6 +487,51 @@ pub(crate) fn block_spans(md: &str) -> Vec<BlockSpan> {
 
 /// Reference writer: the pre-model event-stream path, kept only so the parity
 /// test can prove the model's HTML backend is byte-identical.
+/// pulldown's HTML writer is invoked per top-level block here, so its footnote
+/// counter restarts in every block: two different footnotes end up labelled
+/// "1". Browsers number footnotes across the whole document (the copy-parity
+/// tool measures exactly that), so the reference output is renumbered before it
+/// is used as an oracle. Test-only correction of the oracle, not of the model.
+#[cfg(test)]
+fn renumber_footnotes(html: &str) -> String {
+    const REF: &str = "footnote-reference\"><a href=\"#";
+    const DEF: &str = "footnote-definition\" id=\"";
+    let mut numbers: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    loop {
+        let next = match (rest.find(REF), rest.find(DEF)) {
+            (Some(a), Some(b)) => Some(if a < b { (true, a) } else { (false, b) }),
+            (Some(a), None) => Some((true, a)),
+            (None, Some(b)) => Some((false, b)),
+            (None, None) => None,
+        };
+        let Some((is_ref, at)) = next else { break };
+        let marker = if is_ref { REF } else { DEF };
+        let name_at = at + marker.len();
+        let Some(name_len) = rest[name_at..].find('"') else { break };
+        let name = rest[name_at..name_at + name_len].to_string();
+        let after_name = name_at + name_len;
+        let num_marker = if is_ref {
+            "\">"
+        } else {
+            "\"><sup class=\"footnote-definition-label\">"
+        };
+        let Some(m) = rest[after_name..].find(num_marker) else { break };
+        let num_at = after_name + m + num_marker.len();
+        let Some(num_len) = rest[num_at..].find('<') else { break };
+        out.push_str(&rest[..name_at]);
+        out.push_str(&name);
+        out.push_str(&rest[after_name..num_at]);
+        let next_number = numbers.len() + 1;
+        let number = *numbers.entry(name).or_insert(next_number);
+        out.push_str(&number.to_string());
+        rest = &rest[num_at + num_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 fn render_markdown_reference(md: &str, base: Option<&str>) -> String {
     use pulldown_cmark::{html, Parser};
@@ -548,6 +623,7 @@ fn render_markdown_reference(md: &str, base: Option<&str>) -> String {
         }
     }
     flush(&mut out, &mut buf, &mut blk_index, false);
+    let out = renumber_footnotes(&out);
     let out = resolve_media_urls(out, base);
     let out = upgrade_image_links(out);
     let out = ensure_video_controls(out);
@@ -664,9 +740,13 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
+        // Byte-wise: `%` is ASCII, but the bytes after it may be the start of a
+        // multi-byte character. Slicing the &str here would panic on a char
+        // boundary; two ASCII hex digits is the only valid escape.
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            let (hi, lo) = (hex_digit(b[i + 1]), hex_digit(b[i + 2]));
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push(hi * 16 + lo);
                 i += 3;
                 continue;
             }
@@ -675,6 +755,15 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Local filesystem URL in the form WebView2 can actually FETCH as a
@@ -758,9 +847,11 @@ pub(crate) fn resolve_media_ref(raw: &str, base: Option<&str>) -> String {
 /// Resolve a relative ref against a document's directory, falling back to a
 /// few parent directories when the ref isn't next to the document. Papers are
 /// routinely laid out as `paper/paper.md` + `figures/fig1.png`, so the figures
-/// live one level up rather than beside the .md — the most common way a
-/// correct-by-sympathy document still shows broken images. The exact join is
-/// always tried first, so a correct document is never affected.
+/// live one level up rather than beside the .md. The exact join is always
+/// tried first, so a correct document is never affected. A parent candidate
+/// is used only when it is already inside a granted open root: resolution
+/// never widens access, so the media server's confinement policy (see
+/// `OPEN_ROOTS`) stays the single authority on what may be read.
 fn resolve_file_ref(base_dir: &Path, rel: &str) -> String {
     let direct = normalize_path(&base_dir.join(rel));
     if direct.is_file() {
@@ -774,7 +865,7 @@ fn resolve_file_ref(base_dir: &Path, rel: &str) -> String {
         }
         up = parent;
         let cand = normalize_path(&up.join(rel));
-        if cand.is_file() {
+        if cand.is_file() && path_is_within_open_roots(&cand.to_string_lossy()) {
             return cand.to_string_lossy().into_owned();
         }
     }
@@ -973,18 +1064,16 @@ fn is_mdview_serve(s: &str) -> bool {
 
 /* ===== Remote images: fetched by the app over rustls =====
    Remote <img> targets are rewritten to http://mdview.localhost/fetch?url=…
-   and WebView2 only ever sees that URL (no double loading). The default build
-   fetches with ureq/rustls, verifies the response really is an image, and
-   streams it back. The old Chrome TLS impersonation (wreq/BoringSSL) cost
-   clang + NASM at build time and only bought the Cloudflare-gated subset, so
-   it now lives behind the off-by-default `tls-emulation` feature (§12). */
+   and WebView2 only ever sees that URL (no double loading). The app fetches
+   with ureq/rustls, verifies the response really is an image, and streams it
+   back under a hard size cap. The Chrome-TLS impersonation path (wreq/
+   BoringSSL) was deleted: it cost clang + NASM at build time and only bought
+   the Cloudflare-gated image subset, which §12 accepts losing. */
 
 /// A realistic browser UA. Hosts that key on UA for images behave normally;
 /// what is lost is the TLS-fingerprint-gated subset, which the product accepts.
-#[cfg(not(feature = "tls-emulation"))]
 const IMAGE_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
 
-#[cfg(not(feature = "tls-emulation"))]
 fn http_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
@@ -993,13 +1082,11 @@ fn http_agent(timeout: Duration) -> ureq::Agent {
         .new_agent()
 }
 
-#[cfg(not(feature = "tls-emulation"))]
 fn image_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| http_agent(Duration::from_secs(30)))
 }
 
-#[cfg(not(feature = "tls-emulation"))]
 fn probe_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| http_agent(Duration::from_secs(4)))
@@ -1008,8 +1095,11 @@ fn probe_agent() -> &'static ureq::Agent {
 /// Fetch a remote image. The response headers are checked before the body is
 /// read, and the body is read with a hard cap, so a non-image or an oversized
 /// response costs no download. Any failure is an error, never a partial file.
-#[cfg(not(feature = "tls-emulation"))]
 fn fetch_remote_image(url: &str) -> Result<(String, Vec<u8>), String> {
+    fetch_remote_image_capped(url, MAX_MEDIA_BYTES as usize)
+}
+
+fn fetch_remote_image_capped(url: &str, max: usize) -> Result<(String, Vec<u8>), String> {
     let mut resp = image_agent()
         .get(url)
         .header("User-Agent", IMAGE_UA)
@@ -1035,16 +1125,11 @@ fn fetch_remote_image(url: &str) -> Result<(String, Vec<u8>), String> {
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
     {
-        if len > MAX_MEDIA_BYTES {
+        if len > max as u64 {
             return Err(format!("too large: {len} bytes"));
         }
     }
-    let bytes = resp
-        .body_mut()
-        .with_config()
-        .limit(MAX_MEDIA_BYTES)
-        .read_to_vec()
-        .map_err(|e| format!("read failed: {e}"))?;
+    let bytes = read_capped(resp.body_mut().as_reader(), max)?;
     if bytes.is_empty() {
         return Err("empty image".into());
     }
@@ -1052,10 +1137,6 @@ fn fetch_remote_image(url: &str) -> Result<(String, Vec<u8>), String> {
     Ok((mime, bytes))
 }
 
-#[cfg(feature = "tls-emulation")]
-fn fetch_remote_image(url: &str) -> Result<(String, Vec<u8>), String> {
-    impersonate::fetch_remote_image(url)
-}
 
 /// Create a fetch URL for the protocol handler.
 fn to_fetch_url(url: &str) -> String {
@@ -1097,7 +1178,6 @@ fn probe_remote_link(url: &str) -> Option<String> {
     probe_content_type(url)
 }
 
-#[cfg(not(feature = "tls-emulation"))]
 fn probe_content_type(url: &str) -> Option<String> {
     let resp = probe_agent()
         .head(url)
@@ -1121,143 +1201,7 @@ fn probe_content_type(url: &str) -> Option<String> {
     }
 }
 
-#[cfg(feature = "tls-emulation")]
-fn probe_content_type(url: &str) -> Option<String> {
-    impersonate::probe_content_type(url)
-}
 
-/// The opt-in Chrome TLS/HTTP2 impersonation path (feature `tls-emulation`).
-/// It is the pre-Phase-1 implementation, kept verbatim so the Cloudflare-gated
-/// image subset can be restored without rediscovering the redirect/limit
-/// handling. Never compiled into the shipping build.
-#[cfg(feature = "tls-emulation")]
-mod impersonate {
-    use super::*;
-
-    fn runtime() -> &'static tokio::runtime::Runtime {
-        static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-        RT.get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("remote fetch tokio runtime must build")
-        })
-    }
-
-    fn client(timeout: Duration) -> Result<wreq::Client, String> {
-        wreq::Client::builder()
-            .emulation(wreq_util::Emulation::Chrome147)
-            .timeout(timeout)
-            .build()
-            .map_err(|e| format!("client build error: {e}"))
-    }
-
-    fn image_client() -> Result<&'static wreq::Client, String> {
-        static C: OnceLock<wreq::Client> = OnceLock::new();
-        if let Some(c) = C.get() {
-            return Ok(c);
-        }
-        let c = client(Duration::from_secs(30))?;
-        Ok(C.get_or_init(|| c))
-    }
-
-    fn probe_client() -> Result<&'static wreq::Client, String> {
-        static C: OnceLock<wreq::Client> = OnceLock::new();
-        if let Some(c) = C.get() {
-            return Ok(c);
-        }
-        let c = client(Duration::from_secs(4))?;
-        Ok(C.get_or_init(|| c))
-    }
-
-    /// Up to five redirect hops, each joined against the previous URL
-    /// (relative Location headers included): wreq does not follow redirects
-    /// by itself, and image CDNs love them.
-    async fn send_with_redirects(
-        client: &wreq::Client,
-        url: &str,
-        head: bool,
-    ) -> Result<wreq::Response, String> {
-        let mut current = url.to_string();
-        for _ in 0..6 {
-            let resp = if head {
-                client.head(&current).send().await
-            } else {
-                client.get(&current).send().await
-            }
-            .map_err(|e| format!("request failed: {e}"))?;
-            let status = resp.status();
-            if status.as_u16() >= 300 && status.as_u16() < 400 {
-                let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) else {
-                    return Ok(resp);
-                };
-                current = url::Url::parse(&current)
-                    .and_then(|base| base.join(loc))
-                    .map(|u| u.to_string())
-                    .map_err(|e| format!("redirect join failed: {e}"))?;
-                continue;
-            }
-            return Ok(resp);
-        }
-        Err("too many redirects".to_string())
-    }
-
-    fn content_type(resp: &wreq::Response) -> String {
-        resp.headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase()
-    }
-
-    pub fn fetch_remote_image(url: &str) -> Result<(String, Vec<u8>), String> {
-        let client = image_client()?;
-        runtime().block_on(async move {
-            let resp = send_with_redirects(client, url, false).await?;
-            let status = resp.status();
-            if !status.is_success() {
-                return Err(format!("HTTP {status}"));
-            }
-            let ctype = content_type(&resp);
-            if !ctype.starts_with("image/") {
-                return Err(format!("not an image: {ctype}"));
-            }
-            if let Some(len) = resp
-                .headers()
-                .get("content-length")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                if len > MAX_MEDIA_BYTES {
-                    return Err(format!("too large: {len} bytes"));
-                }
-            }
-            let bytes = resp.bytes().await.map_err(|e| format!("read failed: {e}"))?;
-            if bytes.len() as u64 > MAX_MEDIA_BYTES {
-                return Err(format!("too large: {} bytes", bytes.len()));
-            }
-            let mime = ctype.split(';').next().unwrap_or(&ctype).trim().to_string();
-            Ok((mime, bytes.to_vec()))
-        })
-    }
-
-    pub fn probe_content_type(url: &str) -> Option<String> {
-        let client = probe_client().ok()?;
-        runtime().block_on(async move {
-            let resp = send_with_redirects(client, url, true).await.ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            let ctype = content_type(&resp);
-            if ctype.starts_with("image/") {
-                Some(ctype.split(';').next().unwrap_or("").trim().to_string())
-            } else {
-                None
-            }
-        })
-    }
-}
 
 /// Markdown links whose target *is* an image must render as one (extension
 /// counts for `.png`-style URLs; otherwise a HEAD content-type probe decides).
@@ -1675,12 +1619,19 @@ fn serve_app_asset(uri: &str) -> Option<http::Response<Cow<'static, [u8]>>> {
 }
 
 /// Serve local media from a /local/ URL (http://mdview.localhost form):
-/// images/video/audio only, size-capped.
+/// images/video/audio only, size-capped, and confined to granted open roots
+/// exactly like the navigation handler, `open_path` and the native renderer.
 fn serve_local_media(uri: &str) -> http::Response<Cow<'static, [u8]>> {
     let fail = || media_response(404, "text/plain", b"not found".to_vec());
     let Some(path) = decode_local_media_url(uri) else {
         return fail();
     };
+    // Document content must never make the app read media outside a folder
+    // the user actually opened. A crafted `file:///...` or mdview.localhost
+    // URL is just as untrusted as any other markdown link.
+    if !path_is_within_open_roots(&path) {
+        return fail();
+    }
     let ctype = match media_content_type(&ext_of(&path)) {
         Some(c) => c,
         None => return fail(),
@@ -1809,7 +1760,7 @@ fn handle_ipc(body: &str, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) {
                         if is_launchable_path(&path) {
                             return Err("blocked: document links cannot launch programs".into());
                         }
-                        open_external(&path);
+                        open_external(&path)?;
                         Ok("{\"opened\":true}".to_string())
                     }
                 })();
@@ -2062,13 +2013,36 @@ fn send_ipc_result(
 }
 
 /// Directories the user has actually opened content from. A local link inside
-/// a document may only reach into these roots (or their three parent levels,
-/// mirroring `resolve_file_ref`), so document content can never make the app
-/// read or launch an arbitrary file elsewhere on disk. Grants come exclusively
-/// from user-initiated opens: argv, OS drag-drop, the file picker, a pasted
-/// path that the page asked us to read, and every tab Rust opens itself.
+/// a document may only reach into these roots, so document content can never
+/// make the app read or launch an arbitrary file elsewhere on disk. Grants
+/// come exclusively from user-initiated opens: argv, OS drag-drop, the file
+/// picker, a pasted path that the page asked us to read, and every tab Rust
+/// opens itself. `resolve_file_ref`'s parent-directory fallback obeys the same
+/// roots, so resolution can never propose a path this policy would reject.
+#[cfg(not(test))]
 static OPEN_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// Tests are independent scenarios running in parallel in one process, so a
+/// grant in one must never leak into another (that made "outside the roots"
+/// assertions depend on scheduling). Each test thread gets its own roots;
+/// production keeps the single process-wide set above.
+#[cfg(test)]
+thread_local! {
+    static OPEN_ROOTS: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::new(Vec::new());
+}
 const MAX_OPEN_ROOTS: usize = 32;
+
+/// Run `f` on the current root set: process-global in production, per-thread
+/// under `cfg(test)`.
+fn with_open_roots<R>(f: impl FnOnce(&mut Vec<PathBuf>) -> R) -> Option<R> {
+    #[cfg(test)]
+    {
+        Some(OPEN_ROOTS.with(|r| f(&mut r.borrow_mut())))
+    }
+    #[cfg(not(test))]
+    {
+        OPEN_ROOTS.lock().ok().map(|mut r| f(&mut r))
+    }
+}
 
 /// Record the directory a user just opened something from. Only that
 /// directory is granted: links may reach files the document's author could
@@ -2081,14 +2055,15 @@ fn grant_open_root(path_or_dir: &str) {
     let p = Path::new(path_or_dir.trim());
     let dir = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| normalize_path(dir));
-    let Ok(mut roots) = OPEN_ROOTS.lock() else { return };
-    if dir.as_os_str().is_empty() || roots.iter().any(|r| r == &dir) {
-        return;
-    }
-    roots.push(dir);
-    if roots.len() > MAX_OPEN_ROOTS {
-        roots.remove(0);
-    }
+    let _ = with_open_roots(|roots| {
+        if dir.as_os_str().is_empty() || roots.iter().any(|r| r == &dir) {
+            return;
+        }
+        roots.push(dir);
+        if roots.len() > MAX_OPEN_ROOTS {
+            roots.remove(0);
+        }
+    });
 }
 
 /// Comparison key for a path. Windows paths are case-insensitive and accept
@@ -2111,11 +2086,29 @@ fn path_is_within_open_roots(target: &str) -> bool {
     let raw = Path::new(target.trim());
     let target = std::fs::canonicalize(raw).unwrap_or_else(|_| normalize_path(raw));
     let t = path_key(&target);
-    let Ok(roots) = OPEN_ROOTS.lock() else { return false };
-    roots.iter().any(|root| {
-        let r = path_key(root);
-        t == r || t.starts_with(&format!("{r}/"))
+    with_open_roots(|roots| {
+        roots.iter().any(|root| {
+            let r = path_key(root);
+            t == r || t.starts_with(&format!("{r}/"))
+        })
     })
+    .unwrap_or(false)
+}
+
+/// Read at most `max` bytes from a stream. One extra byte is read so an
+/// oversized body is detected rather than silently truncated, and the stream
+/// is never drained past that byte.
+fn read_capped<R: Read>(mut reader: R, max: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take(max as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {e}"))?;
+    if buf.len() > max {
+        return Err(format!("too large (> {} MB)", max / 1024 / 1024));
+    }
+    Ok(buf)
 }
 
 fn read_file_limited(path: &str, max: usize) -> Result<String, String> {
@@ -2125,14 +2118,20 @@ fn read_file_limited(path: &str, max: usize) -> Result<String, String> {
     if !meta.is_file() {
         return Err("not a file".into());
     }
-    if meta.len() > max as u64 + 1024 {
+    // Exactly `max` is the limit: anything larger is an error, never a
+    // silently truncated document.
+    if meta.len() > max as u64 {
         return Err(format!("file too large (> {} MB)", max / 1024 / 1024));
     }
     let f = std::fs::File::open(&p).map_err(|e| format!("cannot open: {e}"))?;
     let mut buf = Vec::new();
-    f.take(max as u64)
+    // max+1 catches a file that grew between the stat and the read.
+    f.take(max as u64 + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("cannot read: {e}"))?;
+    if buf.len() > max {
+        return Err(format!("file too large (> {} MB)", max / 1024 / 1024));
+    }
     // Binary guard: NUL byte in first 8KB => almost certainly not markdown.
     if buf.iter().take(8192).any(|&b| b == 0) {
         return Err("binary file — not markdown".into());
@@ -2156,21 +2155,17 @@ fn fetch_url_text(url: &str) -> Result<String, String> {
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok())
     {
-        if len > MAX_FETCH_BYTES + 1024 {
+        if len > MAX_FETCH_BYTES {
             return Err(format!("URL too large (> {} MB)", MAX_FETCH_BYTES / 1024 / 1024));
         }
     }
-    let body = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| format!("read failed: {e}"))?;
-    if body.len() > MAX_FETCH_BYTES {
-        return Err(format!("URL too large (> {} MB)", MAX_FETCH_BYTES / 1024 / 1024));
-    }
-    if body.as_bytes().iter().take(8192).any(|&b| b == 0) {
+    // content-length is optional and attacker-controlled, so the real bound
+    // is enforced while streaming: at most MAX+1 bytes are read.
+    let body = read_capped(resp.body_mut().as_reader(), MAX_FETCH_BYTES)?;
+    if body.iter().take(8192).any(|&b| b == 0) {
         return Err("URL did not return text".into());
     }
-    Ok(body)
+    String::from_utf8(body).map_err(|_| "URL did not return text (invalid UTF-8)".into())
 }
 
 /* ================= startup docs / open args ================= */
@@ -2296,7 +2291,7 @@ fn clipboard_text() -> Result<String, String> {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     };
-    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     const CF_UNICODETEXT: u32 = 13; // CF_UNICODETEXT
     const CF_TEXT: u32 = 1; // CF_TEXT
     unsafe {
@@ -2314,18 +2309,21 @@ fn clipboard_text() -> Result<String, String> {
                 if p.is_null() {
                     return Err("clipboard data unavailable".into());
                 }
-                // Bounded scan: a hostile or corrupt clipboard must not hang us.
-                let mut len = 0usize;
-                while *p.add(len) != 0 {
-                    len += 1;
-                    if len > MAX_CHARS {
-                        let _ = GlobalUnlock(h);
-                        return Err("clipboard text too large".into());
-                    }
-                }
-                let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+                // The allocation size is the only real bound: NUL termination
+                // is a convention another process may violate, and MAX_CHARS
+                // says nothing about what was actually allocated. Build a
+                // slice of the block (never past it) and scan that.
+                let total_units = GlobalSize(h) / std::mem::size_of::<u16>();
+                let scan_units = total_units.min(MAX_CHARS + 1);
+                let block = std::slice::from_raw_parts(p, scan_units);
+                let res = match block.iter().position(|&c| c == 0) {
+                    Some(len) if len <= MAX_CHARS => Ok(String::from_utf16_lossy(&block[..len])),
+                    Some(_) => Err("clipboard text too large".into()),
+                    None if total_units > MAX_CHARS => Err("clipboard text too large".into()),
+                    None => Err("clipboard text is not NUL-terminated".into()),
+                };
                 let _ = GlobalUnlock(h);
-                Ok(s)
+                res
             } else if IsClipboardFormatAvailable(CF_TEXT) != 0 {
                 let h = GetClipboardData(CF_TEXT);
                 if h.is_null() {
@@ -2335,17 +2333,19 @@ fn clipboard_text() -> Result<String, String> {
                 if p.is_null() {
                     return Err("clipboard data unavailable".into());
                 }
-                let mut len = 0usize;
-                while *p.add(len) != 0 {
-                    len += 1;
-                    if len > MAX_MD_BYTES {
-                        let _ = GlobalUnlock(h);
-                        return Err("clipboard text too large".into());
+                let total_bytes = GlobalSize(h);
+                let scan_bytes = total_bytes.min(MAX_MD_BYTES + 1);
+                let block = std::slice::from_raw_parts(p, scan_bytes);
+                let res = match block.iter().position(|&c| c == 0) {
+                    Some(len) if len <= MAX_MD_BYTES => {
+                        Ok(String::from_utf8_lossy(&block[..len]).into_owned())
                     }
-                }
-                let s = String::from_utf8_lossy(std::slice::from_raw_parts(p, len)).into_owned();
+                    Some(_) => Err("clipboard text too large".into()),
+                    None if total_bytes > MAX_MD_BYTES => Err("clipboard text too large".into()),
+                    None => Err("clipboard text is not NUL-terminated".into()),
+                };
                 let _ = GlobalUnlock(h);
-                Ok(s)
+                res
             } else {
                 Err("no text in the clipboard".into())
             }
@@ -2658,16 +2658,24 @@ mod tests {
         assert!(ipc_authorized(&json!({ "cmd": "read_file", "token": ipc_token() })));
     }
 
+    /// A scratch directory for a root-confinement scenario.
+    fn test_scratch(tag: &str) -> PathBuf {
+        // Under `--test-threads=1` every test shares one thread-local root
+        // set, so start each scenario from no grants. Parallel tests each own
+        // their thread-local set and this is a no-op for them.
+        OPEN_ROOTS.with(|r| r.borrow_mut().clear());
+        let d = std::env::current_dir()
+            .unwrap()
+            .join("target")
+            .join(format!("mdview-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
     #[test]
     fn local_links_are_confined_to_opened_folders() {
-        let dir = std::env::temp_dir().join(format!(
-            "mdview-roots-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let dir = test_scratch("roots");
         std::fs::create_dir_all(dir.join("paper")).unwrap();
         std::fs::create_dir_all(dir.join("figures")).unwrap();
         let doc = dir.join("paper").join("paper.md");
@@ -2835,42 +2843,51 @@ mod tests {
     }
 
     #[test]
-    fn parent_relative_ref_is_normalized_not_rejected() {
-        // `../images/x.png` is ubiquitous in papers. It must resolve to a
-        // clean path the media handler will actually serve, not be rejected
-        // as a traversal attempt.
-        let root = std::env::temp_dir().join(format!("mdview-updot-{}", std::process::id()));
+    fn parent_relative_ref_is_normalized_and_confined() {
+        // `../images/x.png` is ubiquitous in papers. Resolution must produce a
+        // clean path (no `..`) and serving must stay confined to granted
+        // roots: the document's own folder is granted, its parent is not.
+        let root = test_scratch("updot");
         let doc = root.join("doc");
         let figs = root.join("figures");
         std::fs::create_dir_all(&doc).unwrap();
         std::fs::create_dir_all(&figs).unwrap();
         std::fs::write(figs.join("f.png"), b"x").unwrap();
-        let got = resolve_media_ref("../figures/f.png", Some(&doc.to_string_lossy()));
+        let doc_s = doc.to_string_lossy().to_string();
+        grant_open_root(&doc_s);
+        let got = resolve_media_ref("../figures/f.png", Some(&doc_s));
         assert!(!got.contains(".."), "unnormalized: {got}");
         assert!(!got.contains("%2E%2E"), "encoded traversal: {got}");
-        assert!(decode_local_media_url(&got).is_some(), "would be rejected: {got}");
+        let path = decode_local_media_url(&got).expect("decodable");
+        assert!(!path_is_within_open_roots(&path), "parent must not inherit the document grant");
+        assert_eq!(serve_local_media(&got).status(), http::StatusCode::NOT_FOUND);
+        // Explicitly granting the parent (a user open there) makes it readable.
+        grant_open_root(&root.to_string_lossy());
+        assert_eq!(serve_local_media(&got).status(), http::StatusCode::OK);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn figures_dir_may_sit_beside_the_paper_dir() {
         // Real layout: project/paper/paper.md + project/figures/fig1.png
-        let root = std::env::temp_dir().join(format!("mdview-figs-{}", std::process::id()));
+        let root = test_scratch("figs");
         let paper = root.join("paper");
         let figs = root.join("figures");
         std::fs::create_dir_all(&paper).unwrap();
         std::fs::create_dir_all(&figs).unwrap();
         std::fs::write(figs.join("fig1.png"), b"x").unwrap();
         let base = paper.to_string_lossy().to_string();
-        // paper/figures/fig1.png is missing, ../figures/fig1.png exists -> use it.
+        // paper/figures/fig1.png is missing. Without a grant for the parent,
+        // resolution stays beside the document instead of reaching upward.
         let got = resolve_media_ref("figures/fig1.png", Some(&base));
-        assert!(
-            got.contains("mdview.localhost/asset") || got.contains("mdview.localhost/local"),
-            "unexpected scheme: {got}"
-        );
-        assert!(got.to_lowercase().contains("figures/fig1.png"), "{got}");
-        // It must point at the real file (the parent one), not paper/figures.
-        assert!(!got.contains("paper/figures"), "{got}");
+        assert!(got.to_lowercase().contains("/paper/figures/fig1.png"), "{got}");
+        // Once the user has opened content in the parent folder, the same ref
+        // resolves to the real file, and the media server can serve it.
+        grant_open_root(&root.to_string_lossy());
+        let got = resolve_media_ref("figures/fig1.png", Some(&base));
+        assert!(got.to_lowercase().contains("/figures/fig1.png"), "{got}");
+        assert!(!got.to_lowercase().contains("/paper/figures"), "{got}");
+        assert_eq!(serve_local_media(&got).status(), http::StatusCode::OK);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3451,6 +3468,21 @@ mod tests {
     }
 
     #[test]
+    fn footnote_numbers_are_document_wide_in_both_renderers() {
+        // The reference writer runs per block, so its footnote counter
+        // restarted and two different footnotes were both labelled "1".
+        // Browsers number across the document; both sides must agree.
+        let md = "Ref[^a] and again[^a] and other[^b].\n\n[^a]: first\n\n    second para\n\n[^b]: second\n";
+        for html in [render_markdown_reference(md, None), render_markdown_to_html(md, None)] {
+            assert_eq!(html.matches("href=\"#a\">1<").count(), 2, "{html}");
+            assert_eq!(html.matches("href=\"#b\">2<").count(), 1, "{html}");
+            assert_eq!(html.matches("id=\"a\"><sup class=\"footnote-definition-label\">1<").count(), 1, "{html}");
+            assert_eq!(html.matches("id=\"b\"><sup class=\"footnote-definition-label\">2<").count(), 1, "{html}");
+            assert!(!html.contains("id=\"b\"><sup class=\"footnote-definition-label\">1<"), "{html}");
+        }
+    }
+
+    #[test]
     fn model_html_matches_the_event_writer_byte_for_byte() {
         // Phase 3 exit criterion: the typed model's HTML backend must be
         // indistinguishable from the old event-stream writer on every fixture.
@@ -3466,10 +3498,23 @@ mod tests {
                     .zip(new.bytes())
                     .position(|(a, b)| a != b)
                     .unwrap_or(old.len().min(new.len()));
+                // Snap to char boundaries: the corpus contains multi-byte
+                // text and slicing mid-char would panic instead of reporting.
+                let window = |s: &str| {
+                    let mut start = at.saturating_sub(40).min(s.len());
+                    while !s.is_char_boundary(start) {
+                        start -= 1;
+                    }
+                    let mut end = (at + 80).min(s.len());
+                    while !s.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    s[start..end].to_string()
+                };
                 failures.push(format!(
                     "{name}: first difference at byte {at}\n old: {:?}\n new: {:?}",
-                    &old[at.saturating_sub(40)..(at + 80).min(old.len())],
-                    &new[at.saturating_sub(40)..(at + 80).min(new.len())],
+                    window(&old),
+                    window(&new),
                 ));
             }
         }
@@ -3555,14 +3600,17 @@ mod tests {
         assert_eq!(r.status(), http::StatusCode::NOT_FOUND);
         let r = serve_local_media("mdview://local/C:/definitely/not/here.png");
         assert_eq!(r.status(), http::StatusCode::NOT_FOUND);
-        // Serves a real temp png with the right type.
-        let dir = std::env::temp_dir().join(format!("mdview-media-{}", std::process::id()));
+        // Serves a real temp png with the right type, once its folder is open.
+        let dir = test_scratch("media");
         let _ = std::fs::create_dir_all(&dir);
         let p = dir.join("a.png");
         std::fs::write(&p, vec![137u8, 80, 78, 71]).unwrap();
         let uri = to_local_url(&p.to_string_lossy());
         // URL must be the WebView2-fetchable http form...
         assert!(uri.starts_with("http://mdview.localhost/local/"), "{uri}");
+        // A path outside every granted root is refused before it is read.
+        assert_eq!(serve_local_media(&uri).status(), http::StatusCode::NOT_FOUND);
+        grant_open_root(&dir.to_string_lossy());
         let r = serve_local_media(&uri);
         assert_eq!(r.status(), http::StatusCode::OK);
         assert_eq!(r.headers()["Content-Type"], "image/png");
@@ -3580,6 +3628,156 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         // Percent roundtrip incl. spaces.
         assert_eq!(percent_decode(&percent_encode_path("C:\\my dir\\a b.png")), "C:\\my dir\\a b.png");
+    }
+
+    #[test]
+    fn file_url_media_is_confined_like_the_native_path() {
+        // A document containing `![x](file:///...)` is untrusted content: the
+        // resolved URL may only serve files under a granted root.
+        let root = test_scratch("fileurl");
+        let open = root.join("open");
+        let secret = root.join("secret");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+        let ok_png = open.join("ok.png");
+        let secret_png = secret.join("secret.png");
+        std::fs::write(&ok_png, b"png").unwrap();
+        std::fs::write(&secret_png, b"png").unwrap();
+        let file_url = |p: &std::path::Path| {
+            format!("file:///{}", p.to_string_lossy().replace('\\', "/"))
+        };
+        let outside = resolve_media_ref(&file_url(&secret_png), None);
+        assert_eq!(serve_local_media(&outside).status(), http::StatusCode::NOT_FOUND);
+        grant_open_root(&open.to_string_lossy());
+        let inside = resolve_media_ref(&file_url(&ok_png), None);
+        assert_eq!(serve_local_media(&inside).status(), http::StatusCode::OK);
+        // Granting one folder must not open its sibling.
+        assert_eq!(serve_local_media(&outside).status(), http::StatusCode::NOT_FOUND);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One-shot HTTP/1.1 server with a close-delimited body (no
+    /// content-length), so the client gets no size hint at all.
+    fn serve_once(body: Vec<u8>, content_type: &str) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let ct = content_type.to_string();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let header =
+                format!("HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nConnection: close\r\n\r\n");
+            if s.write_all(header.as_bytes()).is_err() {
+                return;
+            }
+            for chunk in body.chunks(64 * 1024) {
+                if s.write_all(chunk).is_err() {
+                    return;
+                }
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    #[test]
+    fn percent_decode_rejects_malformed_escapes_without_panicking() {
+        assert_eq!(percent_decode("%41"), "A");
+        assert_eq!(percent_decode("%日"), "%日");
+        assert_eq!(percent_decode("%é"), "%é");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%4"), "%4");
+        // Property-style: every short mix of '%', hex digits and multi-byte
+        // characters decodes to valid UTF-8 without panicking.
+        let alphabet = ['%', '4', '1', 'z', '日', 'é'];
+        for a in alphabet {
+            for b in alphabet {
+                for c in alphabet {
+                    let s: String = [a, b, c].iter().collect();
+                    let out = percent_decode(&s);
+                    assert!(std::str::from_utf8(out.as_bytes()).is_ok(), "{s:?} -> {out:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn file_one_byte_over_the_limit_is_an_error_not_a_truncated_document() {
+        let dir = std::env::temp_dir().join(format!("mdview-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("big.md");
+        std::fs::write(&p, vec![b'a'; MAX_MD_BYTES + 1]).unwrap();
+        let err = read_file_limited(&p.to_string_lossy(), MAX_MD_BYTES)
+            .expect_err("MAX+1 must be rejected");
+        assert!(err.contains("too large"), "{err}");
+        std::fs::write(&p, vec![b'a'; MAX_MD_BYTES]).unwrap();
+        let text = read_file_limited(&p.to_string_lossy(), MAX_MD_BYTES)
+            .expect("exactly MAX is still allowed");
+        assert_eq!(text.len(), MAX_MD_BYTES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_url_text_caps_a_streamed_body_without_content_length() {
+        // 12MB, no content-length. The old buffered read only stopped at
+        // ureq's 10MB default and reported a read error; the streaming cap
+        // must stop at MAX+1 and report the size limit itself.
+        let url = serve_once(vec![b'a'; MAX_FETCH_BYTES * 4], "text/plain");
+        let err = fetch_url_text(&url).expect_err("oversized stream must be rejected");
+        assert!(err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn fetch_url_text_accepts_a_body_exactly_at_the_cap() {
+        let url = serve_once(vec![b'a'; MAX_FETCH_BYTES], "text/plain");
+        let text = fetch_url_text(&url).expect("exactly MAX must be accepted");
+        assert_eq!(text.len(), MAX_FETCH_BYTES);
+    }
+
+    #[test]
+    fn remote_image_cap_applies_while_streaming() {
+        // 65 bytes with no content-length: a buffered reader that compares
+        // against the 100MB constant afterwards would accept this.
+        let url = serve_once(vec![7u8; 65], "image/png");
+        let err = fetch_remote_image_capped(&url, 64).expect_err("65 > 64 must be rejected");
+        assert!(err.contains("too large"), "{err}");
+        let url = serve_once(vec![7u8; 64], "image/png");
+        let (ctype, bytes) = fetch_remote_image_capped(&url, 64).expect("exactly 64 is allowed");
+        assert_eq!(ctype, "image/png");
+        assert_eq!(bytes.len(), 64);
+    }
+
+    #[test]
+    fn open_external_never_executes_injected_commands() {
+        // A simple relative name: the injected command must not need quoting,
+        // since Rust's `\"` escaping is exactly what cmd re-parses.
+        let marker = format!("mdview-pwned-{}.txt", std::process::id());
+        let marker_path = std::env::current_dir().unwrap().join(&marker);
+        let _ = std::fs::remove_file(&marker_path);
+        // Under `cmd /c start "" "<target>"` the embedded quote closes the
+        // argument and `&` starts a new command (the `"&calc&"` injection
+        // class). ShellExecuteW receives the whole string as one opaque,
+        // nonexistent file name instead.
+        let target = format!("cmd /c exit\" & cd>{marker} & \"x");
+        let _ = open_external(&target);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!marker_path.exists(), "shell metacharacters in a target were executed");
+        let _ = std::fs::remove_file(&marker_path);
+    }
+
+    #[test]
+    fn open_external_reports_a_failed_launch() {
+        let err = open_external("C:\\definitely\\not\\here\\nope.txt")
+            .expect_err("a nonexistent target must be an error");
+        assert!(err.contains("could not open"), "{err}");
     }
 }
 

@@ -171,15 +171,20 @@ impl Document {
         let mut out = String::new();
         let mut drained = Vec::new();
         let mut index = 0;
+        // One writer for the whole document: footnote numbering is
+        // document-wide (a per-block writer would restart at 1 and label two
+        // different footnotes "1").
+        let mut writer = HtmlWriter::new(&mut out);
         while let Some(block) = blocks.pop() {
-            out.push_str("<div class=\"md-block\" data-blk=\"");
-            out.push_str(&index.to_string());
-            out.push_str("\">");
-            {
-                let mut writer = HtmlWriter::new(&mut out);
-                writer.block(&block);
-            }
-            out.push_str("</div>\n");
+            writer.write("<div class=\"md-block\" data-blk=\"");
+            writer.write(&index.to_string());
+            writer.write("\">");
+            // The old code wrote the wrapper directly into the string and then
+            // created a fresh writer, so the block itself starts from a clean
+            // state; reset after the wrapper to keep that exact output.
+            writer.begin_block();
+            writer.block(&block);
+            writer.write("</div>\n");
             let mut one = vec![block];
             drain_model(&mut one, &mut drained);
             index += 1;
@@ -975,6 +980,15 @@ impl<'a> HtmlWriter<'a> {
             table_cell_index: 0,
             numbers: HashMap::new(),
         }
+    }
+
+    /// Reset the state that belongs to one top-level block, keeping the
+    /// document-wide footnote numbers.
+    fn begin_block(&mut self) {
+        self.end_newline = true;
+        self.table_state = TableState::Head;
+        self.table_alignments.clear();
+        self.table_cell_index = 0;
     }
 
     fn write(&mut self, s: &str) {
