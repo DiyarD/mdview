@@ -1024,6 +1024,91 @@ fn cell_display(flat: &FlatInline, header: bool) -> (String, Vec<StyleRun>) {
     (text, styles)
 }
 
+/// One annotation's stored anchor: the quoted text, its surrounding context
+/// and where it used to be. The same shape the WebView stores, so both
+/// renderers resolve an annotation to the same range. Resolved against the
+/// current index whenever the layout changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnnotationAnchor {
+    pub exact: String,
+    pub prefix: String,
+    pub suffix: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// An annotation resolved to the current text, ready to paint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaintedAnnotation {
+    pub range: std::ops::Range<usize>,
+    pub color: [u8; 4],
+}
+
+fn common_prefix_chars(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+}
+
+fn common_suffix_chars(a: &str, b: &str) -> usize {
+    a.chars()
+        .rev()
+        .zip(b.chars().rev())
+        .take_while(|(x, y)| x == y)
+        .count()
+}
+
+/// Resolve a stored anchor against `text`, exactly as the WebView's
+/// `resolveAnchor` does: the stored offsets win when the quote is still
+/// there; a unique quote is found anywhere; a duplicated one is decided by
+/// its context (common prefix/suffix, a strictly better candidate with at
+/// least 8 context chars wins) and refused on a tie.
+pub fn resolve_anchor(text: &str, a: &AnnotationAnchor) -> Option<std::ops::Range<usize>> {
+    if a.exact.trim().is_empty() {
+        return None;
+    }
+    let exact = a.exact.as_str();
+    if a.start < a.end && a.end <= text.len() && text.get(a.start..a.end) == Some(exact) {
+        return Some(a.start..a.end);
+    }
+    let candidates: Vec<usize> = text.match_indices(exact).map(|(i, _)| i).collect();
+    match candidates.len() {
+        0 => None,
+        1 => Some(candidates[0]..candidates[0] + exact.len()),
+        _ => {
+            // Context can only disambiguate a duplicated quote; a tie refuses.
+            let pre_len = a.prefix.chars().count();
+            let suf_len = a.suffix.chars().count();
+            let mut best: Option<(usize, usize, usize, usize)> = None;
+            let (mut best_score, mut second) = (0usize, 0usize);
+            for &c in &candidates {
+                let pre_start = text[..c]
+                    .char_indices()
+                    .rev()
+                    .take(pre_len)
+                    .last()
+                    .map_or(0, |(i, _)| i);
+                let after = c + exact.len();
+                let suf_end = text[after..]
+                    .char_indices()
+                    .take(suf_len)
+                    .last()
+                    .map_or(after, |(i, ch)| after + i + ch.len_utf8());
+                let p = common_suffix_chars(&text[pre_start..c], &a.prefix);
+                let s = common_prefix_chars(&text[after..suf_end], &a.suffix);
+                let score = p * 2 + s * 2;
+                if best.is_none() || score > best_score {
+                    second = best_score;
+                    best_score = score;
+                    best = Some((score, p, s, c));
+                } else if score > second {
+                    second = score;
+                }
+            }
+            let (score, p, s, c) = best?;
+            (second < score && p + s >= 8).then(|| c..c + exact.len())
+        }
+    }
+}
+
 /// A markdown table column's CSS `text-align` as a parley line alignment.
 ///
 /// CSS is physical: `text-align: right` puts the line at the right edge even
@@ -2084,7 +2169,7 @@ pub fn paint(
     scroll: f32,
     cache: &mut GlyphCache,
 ) -> PaintStats {
-    paint_highlights(out, laid, theme, scroll, cache, None, &[], None)
+    paint_highlights(out, laid, theme, scroll, cache, None, &[], None, &[])
 }
 
 /// `paint`, plus optional selection and find highlights painted behind the
@@ -2098,7 +2183,7 @@ pub fn paint_with_selection(
     cache: &mut GlyphCache,
     selection: Option<&std::ops::Range<usize>>,
 ) -> PaintStats {
-    paint_highlights(out, laid, theme, scroll, cache, selection, &[], None)
+    paint_highlights(out, laid, theme, scroll, cache, selection, &[], None, &[])
 }
 
 /// The full paint: document, then highlights (every find match, the current
@@ -2112,6 +2197,7 @@ pub fn paint_highlights(
     selection: Option<&std::ops::Range<usize>>,
     matches: &[std::ops::Range<usize>],
     current: Option<&std::ops::Range<usize>>,
+    annotations: &[PaintedAnnotation],
 ) -> PaintStats {
     let mut stats = PaintStats::default();
     out.fill(tiny_skia::Color::from_rgba8(
@@ -2179,6 +2265,13 @@ pub fn paint_highlights(
                     continue;
                 }
                 stats.items_visited += 1;
+                // Annotations sit at the bottom, under find matches and the
+                // selection; each paints its own colour.
+                for a in annotations {
+                    if a.range.start < t.range.end && a.range.end > t.range.start {
+                        paint_matches(out, t, std::slice::from_ref(&a.range), scroll, a.color);
+                    }
+                }
                 // Matches first (weak), then the current match (strong), then
                 // the selection on top - the browser's stacking.
                 if !matches.is_empty() {
@@ -2582,6 +2675,11 @@ pub struct NativeView {
     /// operation and dropped when the layout changes: a drag re-segments
     /// nothing, it binary searches (4 bytes a segment, not per char).
     words: Option<(u64, Vec<u32>)>,
+    /// Annotation anchors to resolve, and the ranges they resolve to for the
+    /// current layout (re-resolved whenever the text is laid out again).
+    anchors: Vec<(AnnotationAnchor, [u8; 4])>,
+    pub annotations: Vec<PaintedAnnotation>,
+    annotation_gen: u64,
     cache: GlyphCache,
 }
 
@@ -3094,6 +3192,9 @@ impl NativeView {
             laid: None,
             laid_gen: 0,
             words: None,
+            anchors: Vec::new(),
+            annotations: Vec::new(),
+            annotation_gen: 0,
             cache: GlyphCache::new(),
         }
     }
@@ -3173,6 +3274,36 @@ impl NativeView {
             find.current = 0;
             find.gen = 0;
         }
+    }
+
+    /// Replace the annotations: each anchor resolves against the current text
+    /// now, and again whenever the layout changes (the anchor model is what
+    /// survives edits, the resolved range is not).
+    #[allow(dead_code)] // The native annotation UI wires these to the store next.
+    pub fn set_annotations(&mut self, anchors: &[(AnnotationAnchor, [u8; 4])]) {
+        self.anchors = anchors.to_vec();
+        self.reanchor();
+    }
+
+    /// The resolved annotation ranges for the current text.
+    #[allow(dead_code)] // See `set_annotations`.
+    pub fn annotations(&self) -> &[PaintedAnnotation] {
+        &self.annotations
+    }
+
+    /// Resolve every stored anchor against the current text.
+    fn reanchor(&mut self) {
+        self.layout();
+        let Some(laid) = &self.laid else { return };
+        self.annotations = self
+            .anchors
+            .iter()
+            .filter_map(|(a, color)| {
+                resolve_anchor(&laid.text, a)
+                    .map(|range| PaintedAnnotation { range, color: *color })
+            })
+            .collect();
+        self.annotation_gen = self.laid_gen;
     }
 
     pub fn scroll_by(&mut self, delta: f32) {
@@ -3584,6 +3715,10 @@ impl NativeView {
         if self.find.as_ref().is_some_and(|f| f.gen != self.laid_gen) {
             self.refresh_find();
         }
+        // The same for annotations: their anchors, not their ranges, survive.
+        if !self.anchors.is_empty() && self.annotation_gen != self.laid_gen {
+            self.reanchor();
+        }
         let scroll = self.scroll;
         let selection = self.selection_range();
         let matches = self.find.as_ref().map_or(&[][..], |f| f.matches.as_slice());
@@ -3597,6 +3732,7 @@ impl NativeView {
             selection.as_ref(),
             matches,
             current,
+            &self.annotations,
         );
         // Scrollbar
         if self.content_height > self.height as f32 {
@@ -5259,6 +5395,7 @@ mod tests {
             None,
             std::slice::from_ref(&range),
             None,
+            &[],
         );
         paint_highlights(
             &mut current,
@@ -5269,6 +5406,7 @@ mod tests {
             None,
             std::slice::from_ref(&range),
             Some(&range),
+            &[],
         );
         let changed = plain
             .data()
@@ -5318,6 +5456,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    /* ----------------------------- annotations ----------------------------- */
+
+    fn anchor(exact: &str, prefix: &str, suffix: &str, start: usize, end: usize) -> AnnotationAnchor {
+        AnnotationAnchor {
+            exact: exact.to_string(),
+            prefix: prefix.to_string(),
+            suffix: suffix.to_string(),
+            start,
+            end,
+        }
+    }
+
+    #[test]
+    fn anchors_resolve_like_the_webview() {
+        // Offsets win when the quote is still there.
+        let text = "one target two target";
+        let a = anchor("target", "", "", 4, 10);
+        assert_eq!(resolve_anchor(text, &a), Some(4..10));
+        // A unique quote is found anywhere.
+        let unique = "one target here";
+        let a = anchor("target", "", "", 0, 6);
+        assert_eq!(resolve_anchor(unique, &a), Some(4..10));
+        // Duplicated with stale offsets and agreeing context: the context
+        // decides (long prefix before the second occurrence).
+        let a = anchor("target", "o target two ", "", 99, 99);
+        assert_eq!(resolve_anchor(text, &a), Some(15..21));
+        // Duplicated with no context to tell them apart: a tie is refused.
+        let a = anchor("target", "", "", 99, 99);
+        assert_eq!(resolve_anchor(text, &a), None);
+        // No occurrence, empty quote: nothing.
+        assert_eq!(resolve_anchor(text, &anchor("absent", "", "", 0, 6)), None);
+        assert_eq!(resolve_anchor(text, &anchor("  ", "", "", 0, 2)), None);
+    }
+
+    #[test]
+    fn annotations_reanchor_across_edits_and_paint() {
+        let theme = Theme::light();
+        let md = "intro line\n\nthe marked passage here\n";
+        let mut view = NativeView::new(md, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        let text = view.laid.as_ref().unwrap().text.clone();
+        let start = text.find("marked").unwrap();
+        let a = anchor("marked passage", &text[..start], " here", start, start + 14);
+        view.set_annotations(&[(a, [255, 200, 0, 120])]);
+        assert_eq!(view.annotations()[0].range, start..start + 14);
+        // An edit before the passage moves it; the anchor follows on paint.
+        view.set_document("a much longer introduction line\n\nthe marked passage here\n", String::new());
+        let mut pixmap = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut pixmap);
+        let text = view.laid.as_ref().unwrap().text.clone();
+        let moved = text.find("marked").unwrap();
+        assert!(moved > start);
+        assert_eq!(view.annotations()[0].range, moved..moved + 14);
+        // Painting the annotation changes pixels where no other layer is.
+        let mut plain = Pixmap::new(1100, 750).unwrap();
+        view.set_annotations(&[]);
+        view.paint(&mut plain);
+        view.set_annotations(&[(anchor("marked passage", "", "", moved, moved + 14), [255, 200, 0, 120])]);
+        let mut painted = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut painted);
+        assert_ne!(plain.data(), painted.data(), "annotation not painted");
     }
 
     #[test]
@@ -5655,6 +5857,7 @@ mod tests {
             None,
             &matches,
             None,
+            &[],
         );
         assert_eq!(stats.items_visited, 1, "off-screen index boxes were visited");
         let px = pixmap.pixel(15, 12).unwrap();
@@ -5691,6 +5894,7 @@ mod tests {
                 None,
                 &matches,
                 None,
+                &[],
             );
             t.elapsed()
         };
