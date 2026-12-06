@@ -107,6 +107,17 @@ impl Theme {
     pub fn selection_color(&self) -> [u8; 4] {
         self.accent_soft
     }
+
+    /// Non-current find matches: the accent at low alpha, so the text stays
+    /// readable through the highlight.
+    pub fn find_match_color(&self) -> [u8; 4] {
+        [self.accent[0], self.accent[1], self.accent[2], 56]
+    }
+
+    /// The current find match: stronger than the rest, still behind the ink.
+    pub fn find_current_color(&self) -> [u8; 4] {
+        [self.accent[0], self.accent[1], self.accent[2], 120]
+    }
 }
 
 /// WCAG relative luminance of an sRGB colour, in [0, 1].
@@ -1753,10 +1764,12 @@ pub fn paint(
     scroll: f32,
     cache: &mut GlyphCache,
 ) -> PaintStats {
-    paint_with_selection(out, laid, theme, scroll, cache, None)
+    paint_highlights(out, laid, theme, scroll, cache, None, &[], None)
 }
 
-/// `paint`, plus optional selection highlights painted behind the glyphs.
+/// `paint`, plus optional selection and find highlights painted behind the
+/// glyphs.
+#[cfg(test)]
 pub fn paint_with_selection(
     out: &mut Pixmap,
     laid: &LaidOut,
@@ -1764,6 +1777,21 @@ pub fn paint_with_selection(
     scroll: f32,
     cache: &mut GlyphCache,
     selection: Option<&std::ops::Range<usize>>,
+) -> PaintStats {
+    paint_highlights(out, laid, theme, scroll, cache, selection, &[], None)
+}
+
+/// The full paint: document, then highlights (every find match, the current
+/// one, then the selection on top), all behind the glyphs.
+pub fn paint_highlights(
+    out: &mut Pixmap,
+    laid: &LaidOut,
+    theme: &Theme,
+    scroll: f32,
+    cache: &mut GlyphCache,
+    selection: Option<&std::ops::Range<usize>>,
+    matches: &[std::ops::Range<usize>],
+    current: Option<&std::ops::Range<usize>>,
 ) -> PaintStats {
     let mut stats = PaintStats::default();
     out.fill(tiny_skia::Color::from_rgba8(
@@ -1831,8 +1859,23 @@ pub fn paint_with_selection(
                     continue;
                 }
                 stats.items_visited += 1;
+                // Matches first (weak), then the current match (strong), then
+                // the selection on top - the browser's stacking.
+                if !matches.is_empty() {
+                    let color = theme.find_match_color();
+                    let first = matches.partition_point(|m| m.end <= t.range.start);
+                    for m in &matches[first..] {
+                        if m.start >= t.range.end {
+                            break;
+                        }
+                        paint_range(out, t, m, scroll, color);
+                    }
+                }
+                if let Some(cur) = current {
+                    paint_range(out, t, cur, scroll, theme.find_current_color());
+                }
                 if let Some(sel) = selection {
-                    paint_selection(out, t, sel, scroll, theme);
+                    paint_range(out, t, sel, scroll, theme.selection_color());
                 }
                 stats.glyphs_painted += paint_text(out, t, scroll, cache);
             }
@@ -1883,20 +1926,19 @@ pub fn paint_with_selection(
     stats
 }
 
-/// Paint the selected part of one text run behind its glyphs. Clusters are
-/// graphemes in visual order; adjacent selected clusters merge into one
+/// Paint the part of one text run inside `range` behind its glyphs. Clusters
+/// are graphemes in visual order; adjacent selected clusters merge into one
 /// rectangle per line.
-fn paint_selection(
+fn paint_range(
     out: &mut Pixmap,
     text: &PlacedText,
-    selection: &std::ops::Range<usize>,
+    range: &std::ops::Range<usize>,
     scroll: f32,
-    theme: &Theme,
+    color: [u8; 4],
 ) {
-    if selection.is_empty() || text.range.end < selection.start || selection.end < text.range.start {
+    if range.is_empty() || text.range.end < range.start || range.end < text.range.start {
         return;
     }
-    let color = theme.selection_color();
     let mut paint = Paint::default();
     paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
     let viewport = out.height() as f32;
@@ -1917,9 +1959,12 @@ fn paint_selection(
                 let advance = cluster.advance();
                 let (x0, x1) = (pen.min(pen + advance), pen.max(pen + advance));
                 pen += advance;
-                let range = cluster.text_range();
-                let (start, end) = (text.range.start + range.start, text.range.start + range.end);
-                if start < selection.end && end > selection.start && end > start {
+                let cluster_range = cluster.text_range();
+                let (start, end) = (
+                    text.range.start + cluster_range.start,
+                    text.range.start + cluster_range.end,
+                );
+                if start < range.end && end > range.start && end > start {
                     if let Some((s, e)) = merge_span(&mut span, x0, x1, start..end) {
                         fill_span(out, &paint, text.x + s, text.x + e, top, height);
                     }
@@ -2097,8 +2142,74 @@ pub struct NativeView {
     /// clipboard copy). The window has no status bar, so the event loop logs
     /// it; tests read it here. `None` means the last action succeeded.
     pub last_error: Option<String>,
+    /// Find bar state; `None` when closed.
+    pub find: Option<Find>,
     laid: Option<LaidOut>,
     cache: GlyphCache,
+}
+
+/// Find state: one query over the text index, every match, and which one is
+/// current. Matches are byte ranges into `LaidOut.text`, exactly like a
+/// selection, so painting and scrolling reuse the same machinery.
+#[derive(Default, Clone, PartialEq, Debug)]
+pub struct Find {
+    pub query: String,
+    pub matches: Vec<std::ops::Range<usize>>,
+    pub current: usize,
+}
+
+/// Upper bound on highlighted matches: a one-letter query in a huge document
+/// must not allocate a range per character occurrence forever.
+const MAX_FIND_MATCHES: usize = 10_000;
+
+/// All non-overlapping, case-insensitive occurrences of `needle` in
+/// `haystack`, as byte ranges into `haystack`.
+///
+/// Matching is per character and never changes the reported offsets: a
+/// haystack char matches only if its whole lowercase expansion matches the
+/// next needle chars, so a range always covers whole chars (searching "i" does
+/// not match "İ", whose lowering is "i" + combining dot; "i̇" does). No
+/// per-char allocation: a 1 MB document stays cheap to search on each
+/// keystroke.
+pub fn find_all(haystack: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
+    let needle: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut search_from = 0;
+    'outer: while search_from < haystack.len() && out.len() < MAX_FIND_MATCHES {
+        for (i, _) in haystack[search_from..].char_indices() {
+            let i = search_from + i;
+            let mut m = 0; // needle chars matched so far
+            for (off, c) in haystack[i..].char_indices() {
+                let want = &needle[m..];
+                let mut k = 0;
+                let mut fits = true;
+                for lc in c.to_lowercase() {
+                    if k < want.len() && want[k] == lc {
+                        k += 1;
+                    } else {
+                        fits = false;
+                        break;
+                    }
+                }
+                if !fits {
+                    break;
+                }
+                m += k;
+                if m == needle.len() {
+                    let end = i + off + c.len_utf8();
+                    out.push(i..end);
+                    // Non-overlapping, like a browser's find.
+                    search_from = end;
+                    continue 'outer;
+                }
+            }
+        }
+        break;
+    }
+    out
 }
 
 impl NativeView {
@@ -2116,6 +2227,7 @@ impl NativeView {
             engine: Engine::new(),
             selection: None,
             last_error: None,
+            find: None,
             laid: None,
             cache: GlyphCache::new(),
         }
@@ -2307,6 +2419,109 @@ impl NativeView {
         (!range.is_empty()).then(|| laid.text[range].to_string())
     }
 
+    /* ------------------------------- find ------------------------------- */
+
+    pub fn find_is_open(&self) -> bool {
+        self.find.is_some()
+    }
+
+    /// Ctrl+F: open the find bar on the current selection, if any, else
+    /// empty. An already-open bar keeps its query.
+    pub fn open_find(&mut self) {
+        if self.find.is_some() {
+            return;
+        }
+        let query = self.selection_text().map(|t| t.replace('\n', " ")).unwrap_or_default();
+        self.find = Some(Find { query, ..Find::default() });
+        self.refresh_find();
+    }
+
+    pub fn close_find(&mut self) {
+        self.find = None;
+    }
+
+    /// Recompute matches for the current query, keep the current match in
+    /// bounds, and reveal it: like a browser, typing jumps to the first match
+    /// while every match stays highlighted. Empty query means no matches.
+    fn refresh_find(&mut self) {
+        self.layout();
+        {
+            let Some(laid) = &self.laid else { return };
+            let Some(find) = &mut self.find else { return };
+            find.matches = find_all(&laid.text, &find.query);
+            if find.matches.is_empty() {
+                find.current = 0;
+            } else {
+                find.current = find.current.min(find.matches.len() - 1);
+            }
+        }
+        self.reveal_current_match();
+    }
+
+    /// Type into the find query.
+    pub fn find_type(&mut self, ch: char) {
+        if let Some(find) = &mut self.find {
+            find.query.push(ch);
+            find.current = 0;
+        }
+        self.refresh_find();
+    }
+
+    pub fn find_backspace(&mut self) {
+        if let Some(find) = &mut self.find {
+            find.query.pop();
+            find.current = 0;
+        }
+        self.refresh_find();
+    }
+
+    /// Move to the next match (wrapping) and scroll it into view.
+    pub fn find_next(&mut self) {
+        if let Some(find) = &mut self.find {
+            if !find.matches.is_empty() {
+                find.current = (find.current + 1) % find.matches.len();
+            }
+        }
+        self.reveal_current_match();
+    }
+
+    /// Move to the previous match (wrapping) and scroll it into view.
+    pub fn find_previous(&mut self) {
+        if let Some(find) = &mut self.find {
+            if !find.matches.is_empty() {
+                find.current = (find.current + find.matches.len() - 1) % find.matches.len();
+            }
+        }
+        self.reveal_current_match();
+    }
+
+    /// Scroll so the current match sits a third of the way down the window.
+    fn reveal_current_match(&mut self) {
+        self.layout();
+        let (Some(find), Some(laid)) = (&self.find, &self.laid) else { return };
+        let Some(range) = find.matches.get(find.current) else { return };
+        // The text run owning the match start gives the y to reveal; a match
+        // starting in a separator falls through to the next run.
+        let y = laid
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Placed::Text(t) if t.range.contains(&range.start) => Some(t.y),
+                _ => None,
+            })
+            .or_else(|| {
+                laid.items.iter().find_map(|item| match item {
+                    Placed::Text(t) if t.range.start >= range.start => Some(t.y),
+                    _ => None,
+                })
+            })
+            .unwrap_or(0.0);
+        let window = self.height as f32;
+        let target = y - window / 3.0;
+        let max = (self.content_height - window).max(0.0);
+        self.scroll = target.clamp(0.0, max);
+    }
+
     fn layout(&mut self) {
         if self.laid.is_some() {
             return;
@@ -2377,14 +2592,17 @@ impl NativeView {
         self.layout();
         let scroll = self.scroll;
         let selection = self.selection_range();
-        let laid = self.laid.as_ref().unwrap();
-        paint_with_selection(
+        let matches = self.find.as_ref().map_or(&[][..], |f| f.matches.as_slice());
+        let current = self.find.as_ref().and_then(|f| f.matches.get(f.current));
+        paint_highlights(
             pixmap,
-            laid,
+            self.laid.as_ref().unwrap(),
             &self.theme,
             scroll,
             &mut self.cache,
             selection.as_ref(),
+            matches,
+            current,
         );
         // Scrollbar
         if self.content_height > self.height as f32 {
@@ -2405,6 +2623,104 @@ impl NativeView {
             {
                 pixmap.fill_rect(rect, &paint, Transform::identity(), None);
             }
+        }
+        self.paint_find_bar(pixmap);
+    }
+
+    /// The find bar: a card at the top-right with the query, a caret, and
+    /// `n/m` (or `no results`). Drawn last so it floats over the document.
+    fn paint_find_bar(&mut self, out: &mut Pixmap) {
+        let Some(find) = &self.find else { return };
+        let s = self.scale;
+        let theme = self.theme;
+        let width = self.width as f32;
+        let margin = 12.0 * s;
+        let bar_w = (340.0 * s).min(width - margin * 2.0);
+        let bar_h = 34.0 * s;
+        // Clear of the scrollbar's 8px track.
+        let x0 = width - bar_w - margin - 10.0 * s;
+        let y0 = margin;
+        let Some(rect) = tiny_skia::Rect::from_xywh(x0, y0, bar_w, bar_h) else { return };
+        if let Some(path) = rounded_rect_path(rect, 8.0 * s) {
+            let mut fill = Paint::default();
+            fill.set_color_rgba8(theme.card[0], theme.card[1], theme.card[2], 255);
+            out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+            let mut stroke = Paint::default();
+            stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+            stroke.anti_alias = true;
+            let line = tiny_skia::Stroke {
+                width: s,
+                ..Default::default()
+            };
+            out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+        }
+        let pad = 10.0 * s;
+        let counter = if find.query.is_empty() {
+            String::new()
+        } else if find.matches.is_empty() {
+            "no results".to_string()
+        } else {
+            format!("{}/{}", find.current + 1, find.matches.len())
+        };
+        let counter_w = if counter.is_empty() {
+            0.0
+        } else {
+            self.engine
+                .text_layout(&counter, bar_w, 12.0, SANS, color(theme.quote), &[], 1.4)
+                .width()
+        };
+        let query_w = (bar_w - pad * 3.0 - counter_w).max(40.0 * s);
+        let brush = if find.query.is_empty() {
+            color(theme.quote)
+        } else {
+            color(theme.fg)
+        };
+        // A long query shows its tail, like a scrolled input: the caret and
+        // the newest characters must stay visible, never wrap out of the bar.
+        let mut shown = if find.query.is_empty() {
+            "Find…".to_string()
+        } else {
+            find.query.clone()
+        };
+        let mut query = self
+            .engine
+            .text_layout(&shown, query_w, 14.0, SANS, brush, &[], 1.4);
+        while query.lines().count() > 1 {
+            shown = shown.chars().skip(1).collect();
+            query = self
+                .engine
+                .text_layout(&shown, query_w, 14.0, SANS, brush, &[], 1.4);
+        }
+        let text_y = y0 + (bar_h - query.height()) / 2.0;
+        let placed = PlacedText {
+            x: x0 + pad,
+            y: text_y,
+            layout: query,
+            range: 0..0,
+            extent: (0.0, 0.0),
+        };
+        paint_text(out, &placed, 0.0, &mut self.cache);
+        if !find.query.is_empty() {
+            // Caret after the query text.
+            let caret_x = placed.x + placed.layout.width();
+            let mut caret = Paint::default();
+            caret.set_color_rgba8(theme.fg[0], theme.fg[1], theme.fg[2], 255);
+            if let Some(rect) = tiny_skia::Rect::from_xywh(caret_x + s, y0 + 9.0 * s, s, bar_h - 18.0 * s) {
+                out.fill_rect(rect, &caret, Transform::identity(), None);
+            }
+        }
+        if !counter.is_empty() {
+            let counter_layout =
+                self.engine
+                    .text_layout(&counter, bar_w, 12.0, SANS, color(theme.quote), &[], 1.4);
+            let placed = PlacedText {
+                x: x0 + bar_w - pad - counter_layout.width(),
+                y: y0 + (bar_h - counter_layout.height()) / 2.0,
+                layout: counter_layout,
+                range: 0..0,
+                extent: (0.0, 0.0),
+            };
+            paint_text(out, &placed, 0.0, &mut self.cache);
         }
     }
 
@@ -2522,7 +2838,8 @@ pub fn run(
                         // Ctrl on Windows/Linux, Cmd on macOS. Match the
                         // logical key: on AZERTY/Dvorak Ctrl+A is not the key
                         // labelled A physically.
-                        if modifiers.control_key() || modifiers.super_key() {
+                        let ctrl = modifiers.control_key() || modifiers.super_key();
+                        if ctrl {
                             match &event.logical_key {
                                 Key::Character(c) if c.eq_ignore_ascii_case("a") => {
                                     view.select_all();
@@ -2535,8 +2852,41 @@ pub fn run(
                                     }
                                     return;
                                 }
+                                Key::Character(c) if c.eq_ignore_ascii_case("f") => {
+                                    view.open_find();
+                                    window.request_redraw();
+                                    return;
+                                }
                                 _ => {}
                             }
+                        }
+                        // While the find bar is open it owns typing: every
+                        // printable key edits the query, Enter navigates,
+                        // Escape closes. Other shortcuts (arrows, scrolling)
+                        // stay out of the way.
+                        if view.find_is_open() {
+                            if ctrl {
+                                return;
+                            }
+                            match &event.logical_key {
+                                Key::Escape => view.close_find(),
+                                Key::Backspace => view.find_backspace(),
+                                Key::Enter => {
+                                    if modifiers.shift_key() {
+                                        view.find_previous();
+                                    } else {
+                                        view.find_next();
+                                    }
+                                }
+                                Key::Character(text) => {
+                                    for ch in text.chars() {
+                                        view.find_type(ch);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            window.request_redraw();
+                            return;
                         }
                         let step = SCROLL_STEP * view.scale;
                         let page = view.height as f32 * 0.9;
@@ -3594,6 +3944,229 @@ mod tests {
                 assert!(x > 30.0, "highlight leaks left of the word at x={x}");
             }
         }
+    }
+
+    /* -------------------------------- find -------------------------------- */
+
+    #[test]
+    fn find_all_is_case_insensitive_and_slices_the_original() {
+        let text = "Hello hello HELLO";
+        let hits = find_all(text, "hello");
+        assert_eq!(hits.len(), 3);
+        for r in &hits {
+            assert_eq!(text[r.clone()].to_lowercase(), "hello");
+        }
+        // Non-overlapping, left to right.
+        assert_eq!(find_all("aaaa", "aa"), vec![0..2, 2..4]);
+        // An empty or absent needle finds nothing.
+        assert!(find_all("abc", "").is_empty());
+        assert!(find_all("abc", "abcd").is_empty());
+        // Every range is non-empty and on char boundaries.
+        let text = "one ONE One one";
+        for r in find_all(text, "one") {
+            assert!(r.start < r.end);
+            assert!(text.is_char_boundary(r.start) && text.is_char_boundary(r.end));
+        }
+    }
+
+    #[test]
+    fn find_all_matches_whole_chars_only() {
+        // 'İ' lowers to "i" + combining dot: "i" alone is not a whole-char
+        // match, the full lowering is.
+        let text = "İstanbul";
+        assert!(find_all(text, "i").is_empty());
+        let hits = find_all(text, "i\u{307}");
+        assert_eq!(hits, vec![0..2]);
+        assert_eq!(&text[hits[0].clone()], "İ");
+        // Astral chars are 4 bytes; ranges still slice the original exactly.
+        let text = "😀日本語😀 日本語";
+        let hits = find_all(text, "日本語");
+        assert_eq!(hits.len(), 2);
+        for r in &hits {
+            assert_eq!(&text[r.clone()], "日本語");
+        }
+        // Simple case folding: ß is not SS (that is full folding), but mixed
+        // case still matches.
+        let text = "Straße STRASSE straße";
+        let hits = find_all(text, "straße");
+        assert_eq!(hits.len(), 2);
+        for r in &hits {
+            assert_eq!(text[r.clone()].to_lowercase(), "straße");
+        }
+    }
+
+    #[test]
+    fn find_navigation_wraps_and_stays_in_bounds() {
+        let md = "alpha beta gamma\n\nalpha delta alpha\n";
+        let mut view = NativeView::new(md, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        view.open_find();
+        assert!(view.find_is_open());
+        for ch in "alpha".chars() {
+            view.find_type(ch);
+        }
+        let find = view.find.clone().unwrap();
+        assert_eq!(find.matches.len(), 3);
+        assert_eq!(find.current, 0);
+        view.find_next();
+        assert_eq!(view.find.as_ref().unwrap().current, 1);
+        view.find_next();
+        assert_eq!(view.find.as_ref().unwrap().current, 2);
+        view.find_next();
+        assert_eq!(view.find.as_ref().unwrap().current, 0, "next wraps");
+        view.find_previous();
+        assert_eq!(view.find.as_ref().unwrap().current, 2, "previous wraps");
+        // Backspacing to an empty query clears the matches.
+        for _ in 0..5 {
+            view.find_backspace();
+        }
+        let find = view.find.as_ref().unwrap();
+        assert_eq!(find.query, "");
+        assert!(find.matches.is_empty());
+        view.close_find();
+        assert!(!view.find_is_open());
+    }
+
+    #[test]
+    fn open_find_seeds_from_the_selection() {
+        let mut view = NativeView::new(FIXTURE, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        let text = view.laid.as_ref().unwrap().text.clone();
+        let start = text.find("quoted").unwrap();
+        view.set_selection(start, start + "quoted text".len());
+        view.open_find();
+        assert_eq!(view.find.as_ref().unwrap().query, "quoted text");
+        assert!(!view.find.as_ref().unwrap().matches.is_empty());
+    }
+
+    #[test]
+    fn find_reveals_the_current_match_without_touching_the_index() {
+        let md: String = (0..80)
+            .map(|i| format!("paragraph {i} with filler words\n"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n\nneedle at the end\n";
+        let mut view = NativeView::new(&md, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        let before = view.laid.as_ref().unwrap().text.clone();
+        assert_eq!(view.scroll, 0.0);
+        view.open_find();
+        for ch in "needle".chars() {
+            view.find_type(ch);
+        }
+        // The find bar's own text is not part of the document index.
+        assert_eq!(view.laid.as_ref().unwrap().text, before);
+        let find = view.find.clone().unwrap();
+        assert_eq!(find.matches.len(), 1);
+        // The match scrolled into view: not at the top any more, and its run
+        // sits inside the viewport.
+        assert!(view.scroll > 0.0, "match not revealed (scroll {})", view.scroll);
+        let range = find.matches[0].clone();
+        let y = view
+            .laid
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Placed::Text(t) if t.range.contains(&range.start) => Some(t.y),
+                _ => None,
+            })
+            .unwrap();
+        let (top, bottom) = (view.scroll, view.scroll + view.height as f32);
+        assert!(y >= top && y <= bottom, "match at {y} outside [{top}, {bottom}]");
+    }
+
+    #[test]
+    fn find_highlights_are_painted_behind_the_glyphs() {
+        let document = Document::parse("hello world\n");
+        let theme = Theme::light();
+        let laid = Engine::new().layout(&document, 800.0, 1.0, None, &theme);
+        let world = laid.text.find("world").unwrap();
+        let range = world..world + "world".len();
+        let mut plain = Pixmap::new(400, 120).unwrap();
+        let mut all_only = Pixmap::new(400, 120).unwrap();
+        let mut current = Pixmap::new(400, 120).unwrap();
+        paint(&mut plain, &laid, &theme, 0.0, &mut GlyphCache::new());
+        paint_highlights(
+            &mut all_only,
+            &laid,
+            &theme,
+            0.0,
+            &mut GlyphCache::new(),
+            None,
+            std::slice::from_ref(&range),
+            None,
+        );
+        paint_highlights(
+            &mut current,
+            &laid,
+            &theme,
+            0.0,
+            &mut GlyphCache::new(),
+            None,
+            std::slice::from_ref(&range),
+            Some(&range),
+        );
+        let changed = plain
+            .data()
+            .chunks_exact(4)
+            .zip(all_only.data().chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(changed > 50, "find highlight not painted ({changed} px)");
+        // The current match is painted stronger than the other matches.
+        assert!(
+            all_only.data() != current.data(),
+            "current match looks like a plain match"
+        );
+        assert!(
+            theme.find_current_color()[3] > theme.find_match_color()[3],
+            "current must be stronger"
+        );
+        // Glyphs are drawn on top of the highlight: the ink survives.
+        let ink = |p: &Pixmap| p.data().chunks_exact(4).filter(|px| px[0] < 150).count();
+        assert!(ink(&current) >= ink(&plain));
+        // Nothing left of the word is highlighted.
+        for (i, (a, b)) in plain
+            .data()
+            .chunks_exact(4)
+            .zip(all_only.data().chunks_exact(4))
+            .enumerate()
+        {
+            if a != b {
+                assert!((i % 400) as f32 > 30.0, "highlight leaks left of the word");
+            }
+        }
+    }
+
+    #[test]
+    fn the_find_bar_is_drawn_over_the_document() {
+        let mut view = NativeView::new(FIXTURE, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        let mut closed = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut closed);
+        view.open_find();
+        for ch in "text".chars() {
+            view.find_type(ch);
+        }
+        let mut open = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut open);
+        let w = 1100usize;
+        let mut bar_px = 0;
+        for y in 0..60 {
+            for x in 700..1090 {
+                let i = (y * w + x) * 4;
+                if closed.data()[i..i + 4] != open.data()[i..i + 4] {
+                    bar_px += 1;
+                }
+            }
+        }
+        assert!(bar_px > 1000, "find bar not painted ({bar_px} px)");
     }
 
     #[test]

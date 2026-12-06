@@ -2021,10 +2021,10 @@ fn send_ipc_result(
 /// roots, so resolution can never propose a path this policy would reject.
 #[cfg(not(test))]
 static OPEN_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-/// Tests are independent scenarios running in parallel in one process, so a
-/// grant in one must never leak into another (that made "outside the roots"
-/// assertions depend on scheduling). Each test thread gets its own roots;
-/// production keeps the single process-wide set above.
+// Tests are independent scenarios running in parallel in one process, so a
+// grant in one must never leak into another (that made "outside the roots"
+// assertions depend on scheduling). Each test thread gets its own roots;
+// production keeps the single process-wide set above.
 #[cfg(test)]
 thread_local! {
     static OPEN_ROOTS: std::cell::RefCell<Vec<PathBuf>> = std::cell::RefCell::new(Vec::new());
