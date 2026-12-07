@@ -663,6 +663,19 @@ impl Store {
         })
     }
 
+    /// The document row for a source, keyed exactly as `auto_save` keys it:
+    /// both the WebView and the native window find the same row per file.
+    pub fn document_id(&self, source_kind: &str, source_ref: &str) -> rusqlite::Result<Option<i64>> {
+        use rusqlite::OptionalExtension;
+        self.conn
+            .query_row(
+                "SELECT id FROM documents WHERE source_kind = ?1 AND source_ref = ?2 LIMIT 1",
+                params![source_kind, source_ref],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
     /// List annotations for a document in reading order.
     pub fn annotation_list(&self, document_id: i64) -> rusqlite::Result<Vec<Annotation>> {
         let mut stmt = self.conn.prepare(
@@ -1446,6 +1459,18 @@ mod tests {
         s.annotation_add(doc.id, "body", "", "", 0, 4, "green", "").unwrap();
         assert!(s.delete(doc.id).unwrap());
         assert!(s.annotation_list(doc.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn document_id_is_keyed_by_source() {
+        let s = store();
+        let doc = s
+            .auto_save("File", "hello", "", "file", "C:/notes.md")
+            .unwrap();
+        assert_eq!(s.document_id("file", "C:/notes.md").unwrap(), Some(doc.id));
+        // Another kind or path is a different document.
+        assert_eq!(s.document_id("url", "C:/notes.md").unwrap(), None);
+        assert_eq!(s.document_id("file", "C:/other.md").unwrap(), None);
     }
 
     #[test]
