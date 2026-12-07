@@ -374,7 +374,7 @@
      print-color-adjust is deliberately NOT forced to exact: forcing it
      overrides the reader's own "Background graphics" choice. With it off the
      whole sheet prints unshaded, which is what turning the option off means. */
-  @page{ margin:16mm 14mm 18mm; background:var(--bg); }
+  @page{ size:A4; margin:16mm 14mm 18mm; background:var(--bg); }
   @media print{
     :root{ --shadow:none; }
     html,body{ height:auto; }

@@ -13,7 +13,9 @@
 use super::LaidOut;
 use crate::doc::{Block, Document};
 
-/// A4 in CSS pixels (96 dpi): 210 x 297 mm.
+/// A4 in CSS pixels (96 dpi): 210 x 297 mm. The layout works in CSS px; the
+/// PDF converts them to points (see `PT_PER_PX`), so the printed sheet is
+/// exactly A4.
 pub const PAPER_A4: (f32, f32) = (793.7, 1122.5);
 
 /// `@page{ margin:16mm 14mm 18mm }`, in CSS pixels: (top, side, bottom).
@@ -71,7 +73,7 @@ pub fn paginate(document: &Document, laid: &LaidOut, page_height: f32) -> Vec<Pr
 
 /* ------------------------------- PDF ------------------------------- */
 
-use super::{Engine, Placed, PlacedText, Theme, PAGE_MAX_WIDTH, PAGE_PAD_X};
+use super::{Engine, Placed, PlacedText, Theme, BODY};
 use krilla::color::rgb;
 use krilla::geom::Point;
 use krilla::num::NormalizedF32;
@@ -90,11 +92,25 @@ const PRINT_RASTER_SCALE: f32 = 3.0;
 /// scale to fit instead of allocating unbounded memory for one page.
 const PRINT_RASTER_MAX_PIXELS: f32 = 8.0 * 1024.0 * 1024.0;
 
-/// Raster size for a laid-out `w` x `h` media box: [`PRINT_RASTER_SCALE`],
+/// Whole-document raster budget (~64 MB of RGBA). The PDF writer retains
+/// every image until the file is serialized, so the scale is reduced for the
+/// whole document when its media would exceed this, not only per image.
+const PRINT_RASTER_TOTAL_PIXELS: f32 = 16.0 * 1024.0 * 1024.0;
+
+/// PDF user units are points (1/72 inch); the layout is in CSS pixels
+/// (1/96 inch). Every coordinate is drawn in CSS px inside a page transform
+/// of this factor, so the page is true A4 (210 x 297 mm) and a 3x raster is
+/// exactly 288 dpi.
+const PT_PER_PX: f32 = 72.0 / 96.0;
+
+/// `.markdown-body{ font-size:11pt }` in the print stylesheet, in CSS px.
+const PRINT_FONT_PX: f32 = 11.0 * 96.0 / 72.0;
+
+/// Raster size for a laid-out `w` x `h` media box at up to `scale`,
 /// reduced when the result would exceed [`PRINT_RASTER_MAX_PIXELS`].
-fn print_raster_size(w: f32, h: f32) -> (u32, u32) {
+fn print_raster_size(w: f32, h: f32, scale: f32) -> (u32, u32) {
     let (w, h) = (w.max(1.0), h.max(1.0));
-    let scale = PRINT_RASTER_SCALE.min((PRINT_RASTER_MAX_PIXELS / (w * h)).sqrt());
+    let scale = scale.min((PRINT_RASTER_MAX_PIXELS / (w * h)).sqrt());
     (
         (w * scale).round().max(1.0) as u32,
         (h * scale).round().max(1.0) as u32,
@@ -142,10 +158,11 @@ pub fn output_path(base: Option<&str>, name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join("mdview.pdf")
 }
 
-/// A printable PDF of the document: laid out at the paper's content width,
-/// paginated by `paginate`, and drawn sheet by sheet - text glyph runs, rules,
-/// table frames and lines, and images (media rasterized at print resolution,
-/// see [`print_raster_size`]).
+/// A printable PDF of the document, laid out under the app's print
+/// stylesheet (`@media print`): the body at 11pt with no page padding, the
+/// paper as A4. Paginated by `paginate` and drawn sheet by sheet - text glyph
+/// runs, rules, table frames and lines, and images (media rasterized at print
+/// resolution, see [`print_raster_size`]).
 pub fn print_pdf(
     document: &Document,
     paper: (f32, f32),
@@ -154,13 +171,33 @@ pub fn print_pdf(
 ) -> Vec<u8> {
     let (top, side, bottom) = print_margins();
     let content_w = paper.0 - side * 2.0;
+    // `.markdown-body{ font-size:11pt }` in print, against the 16.5px the
+    // screen layout is built for: lay out in screen units at the width that
+    // keeps the same width/type ratio, then draw scaled. (The engine's scale
+    // is a DPI factor, never below 1, so the ratio lives in the width.)
+    let print_scale = PRINT_FONT_PX / BODY;
     let mut engine = Engine::new();
-    let laid = engine.layout(document, content_w, 1.0, base, theme);
-    let pages = paginate(document, &laid, paper.1 - top - bottom);
-    // Left edge of the reading column inside the layout: the centred page
-    // plus its padding, the same box `NativeView::layout` builds.
-    let page_w = PAGE_MAX_WIDTH.min(content_w);
-    let column_x = ((content_w - page_w) / 2.0).max(0.0) + PAGE_PAD_X;
+    let laid = engine.layout(document, content_w / print_scale, 1.0, base, theme);
+    let pages = paginate(document, &laid, (paper.1 - top - bottom) / print_scale);
+    // `.page{ padding:0 }` in print: the reading column starts at the page
+    // margin, with no centring or padding of its own.
+    let column_x = 0.0;
+
+    // The PDF writer retains every image until the file is serialized: bound
+    // the total, not just each image, by lowering the scale for the whole
+    // document when its media demand exceeds the budget. Demand is the drawn
+    // size on paper (CSS px), which the layout units map onto by
+    // `print_scale`.
+    let mut media_area = 0.0f32;
+    for item in &laid.items {
+        if let Placed::Image(img) = item {
+            if matches!(img.data, super::ImageData::Svg(_)) {
+                media_area += img.w.max(1.0) * print_scale * (img.h.max(1.0) * print_scale);
+            }
+        }
+    }
+    let raster_scale =
+        PRINT_RASTER_SCALE.min((PRINT_RASTER_TOTAL_PIXELS / media_area.max(1.0)).sqrt());
 
     let mut pdf = PdfDocument::new();
     let mut fonts: std::collections::HashMap<u64, Font> = std::collections::HashMap::new();
@@ -168,16 +205,23 @@ pub fn print_pdf(
         let page_top = laid.blocks[sheet.first].y0;
         let page_bottom = laid.blocks[sheet.last - 1].y1;
         let on_page = |y: f32| y >= page_top - 0.5 && y <= page_bottom + 0.5;
-        let mut page = pdf.start_page_with(PageSettings::from_wh(paper.0, paper.1).unwrap());
+        // The MediaBox is A4 in points; the content is drawn in layout
+        // units, mapped to CSS px (`print_scale`) and then to points.
+        let mut page = pdf.start_page_with(
+            PageSettings::from_wh(paper.0 * PT_PER_PX, paper.1 * PT_PER_PX).unwrap(),
+        );
         let mut surface = page.surface();
+        surface.push_transform(&krilla::geom::Transform::from_scale(PT_PER_PX, PT_PER_PX));
+        surface.push_transform(&krilla::geom::Transform::from_translate(side, top));
+        surface.push_transform(&krilla::geom::Transform::from_scale(print_scale, print_scale));
         for item in &laid.items {
             match item {
                 Placed::Text(t) if on_page(t.y) => {
-                    draw_text(&mut surface, t, page_top, top, side, column_x, &mut fonts, &laid.text);
+                    draw_text(&mut surface, t, page_top, column_x, &mut fonts, &laid.text);
                 }
                 Placed::Rect(r) if on_page(r.y) => {
                     let mut pb = krilla::geom::PathBuilder::new();
-                    let (x, y) = (r.x - column_x + side, r.y - page_top + top);
+                    let (x, y) = (r.x - column_x, r.y - page_top);
                     pb.move_to(x, y);
                     pb.line_to(x + r.w, y);
                     pb.line_to(x + r.w, y + r.h);
@@ -190,8 +234,8 @@ pub fn print_pdf(
                 }
                 Placed::Line(l) if on_page(l.y1) => {
                     let mut pb = krilla::geom::PathBuilder::new();
-                    let (x1, y) = (l.x1 - column_x + side, l.y1 - page_top + top);
-                    let (x2, w) = (l.x2 - column_x + side, l.width.max(1.0));
+                    let (x1, y) = (l.x1 - column_x, l.y1 - page_top);
+                    let (x2, w) = (l.x2 - column_x, l.width.max(1.0));
                     pb.move_to(x1, y - w / 2.0);
                     pb.line_to(x2, y - w / 2.0);
                     pb.line_to(x2, y + w / 2.0);
@@ -211,12 +255,16 @@ pub fn print_pdf(
                     let pixmap = match &img.data {
                         super::ImageData::Pixels(p) => p,
                         super::ImageData::Svg(svg) => {
-                            let (pw, ph) = print_raster_size(img.w, img.h);
+                            let (pw, ph) = print_raster_size(
+                                img.w * print_scale,
+                                img.h * print_scale,
+                                raster_scale,
+                            );
                             let Some(p) = super::media::rasterize_at(svg, pw, ph) else {
                                 media_placeholder(
                                     &mut surface,
-                                    img.x - column_x + side,
-                                    img.y - page_top + top,
+                                    img.x - column_x,
+                                    img.y - page_top,
                                     img.w,
                                     img.h,
                                 );
@@ -245,7 +293,7 @@ pub fn print_pdf(
                     let Some(size) = krilla::geom::Size::from_wh(img.w, img.h) else {
                         continue;
                     };
-                    let (x, y) = (img.x - column_x + side, img.y - page_top + top);
+                    let (x, y) = (img.x - column_x, img.y - page_top);
                     // draw_image draws at the current origin, scaled to size.
                     surface.push_transform(&krilla::geom::Transform::from_translate(x, y));
                     surface.draw_image(image, size);
@@ -254,6 +302,9 @@ pub fn print_pdf(
                 _ => {}
             }
         }
+        surface.pop();
+        surface.pop();
+        surface.pop();
         surface.finish();
         page.finish();
     }
@@ -266,56 +317,187 @@ fn draw_text(
     surface: &mut Surface<'_>,
     t: &PlacedText,
     page_top: f32,
-    top: f32,
-    side: f32,
     column_x: f32,
     fonts: &mut std::collections::HashMap<u64, Font>,
     text: &str,
 ) {
-    let run_text = &text[t.range.clone()];
+    // What krilla needs to map glyphs back to characters: the indexed source
+    // text, or, for a paint-only run (a list marker), the text the layout
+    // itself painted.
+    let run_text = match &t.paint_text {
+        Some(text) => text.as_str(),
+        None => &text[t.range.clone()],
+    };
+    // The text item's origin is the top of its first line box; positioned
+    // glyphs carry their own baseline-relative y, so one origin serves every
+    // style on the line (including superscripts, which shift the baseline).
+    let (ox, oy) = (t.x - column_x, t.y - page_top);
     for line in t.layout.lines() {
-        let baseline = t.y + line.metrics().baseline - page_top + top;
-        let mut run_offset = line.metrics().offset + line.metrics().inline_min_coord;
-        for item in line.items() {
-            let parley::PositionedLayoutItem::GlyphRun(run) = item else {
-                continue;
-            };
-            let color = run.style().brush.color;
-            let font = run.run().font().clone();
-            let size = run.run().font_size();
-            let (font_data, id) = font.data.into_raw_parts();
-            let pdf_font = fonts
-                .entry(id)
-                .or_insert_with(|| Font::new(font_data.into(), font.index).unwrap());
-            let mut glyphs = Vec::new();
-            let mut pen = run_offset;
-            for cluster in run.run().visual_clusters() {
-                for glyph in cluster.glyphs() {
-                    glyphs.push(KrillaGlyph::new(
-                        GlyphId::new(glyph.id as u32),
-                        glyph.advance / size,
-                        (pen - run_offset + glyph.x) / size,
-                        glyph.y / size,
-                        0.0,
-                        cluster.text_range(),
-                        None,
-                    ));
+        // One shaped run feeds several glyph-run items, split where the style
+        // changes; `GlyphRun` exposes neither its slice of the run's clusters
+        // nor a cluster iterator of its own. Glyph runs never span a style
+        // change, so each run's visual clusters are consumed in order and an
+        // item takes the next stretch whose style index is its own -- the
+        // invariant parley documents on `Cluster::style_index`.
+        let items: Vec<_> = line.items().collect();
+        let mut next = 0;
+        for run in line.runs() {
+            let key = run.text_range();
+            let ligatures = ligature_ranges(&run);
+            let mut clusters = run.visual_clusters().peekable();
+            while let Some(item) = items.get(next) {
+                match item {
+                    parley::PositionedLayoutItem::GlyphRun(glyph_run)
+                        if glyph_run.run().text_range() == key =>
+                    {
+                        draw_glyph_run(
+                            surface,
+                            glyph_run,
+                            &mut clusters,
+                            &ligatures,
+                            run_text,
+                            ox,
+                            oy,
+                            fonts,
+                        );
+                        next += 1;
+                    }
+                    parley::PositionedLayoutItem::InlineBox(_) => {
+                        // An inline box is a glyphless replacement character
+                        // in the run's text: consume it so the next run starts
+                        // after it.
+                        if clusters.peek().is_some_and(|c| is_object(c.text_range(), run_text)) {
+                            let _ = clusters.next();
+                        }
+                        next += 1;
+                    }
+                    _ => break,
                 }
-                pen += cluster.advance();
             }
-            let x = t.x + run_offset - column_x + side;
-            surface.set_fill(pdf_fill(color));
-            surface.draw_glyphs(
-                Point::from_xy(x, baseline),
-                &glyphs,
-                pdf_font.clone(),
-                run_text,
-                size,
-                false,
-            );
-            run_offset += run.advance();
         }
     }
+}
+
+/// Draw one glyph-run item: its glyphs at their laid-out positions, each
+/// carrying the text range of the cluster it came from.
+#[allow(clippy::too_many_arguments)]
+fn draw_glyph_run<'a>(
+    surface: &mut Surface<'_>,
+    run: &parley::GlyphRun<'a, crate::native::Brush>,
+    clusters: &mut std::iter::Peekable<impl Iterator<Item = parley::Cluster<'a, crate::native::Brush>>>,
+    ligatures: &[(usize, std::ops::Range<usize>)],
+    run_text: &str,
+    ox: f32,
+    oy: f32,
+    fonts: &mut std::collections::HashMap<u64, Font>,
+) {
+    // The text behind each positioned glyph, in the same visual order: one
+    // entry per glyph, the whole cluster's range for each of its glyphs (a
+    // ligature or a mark shares its base's range).
+    let mut ranges = Vec::new();
+    while let Some(cluster) = clusters.peek() {
+        let count = cluster.glyphs().count();
+        if count == 0 {
+            if is_object(cluster.text_range(), run_text) && !ranges.is_empty() {
+                break;
+            }
+            // A glyphless cluster doesn't break a run (parley's rule).
+            let _ = clusters.next();
+            continue;
+        }
+        if cluster.style_index() != run.style_index() {
+            break;
+        }
+        let range = cluster.text_range();
+        let range = ligatures
+            .iter()
+            .find(|(start, _)| *start == range.start)
+            .map(|(_, merged)| merged.clone())
+            .unwrap_or(range);
+        ranges.extend(std::iter::repeat_n(range, count));
+        let _ = clusters.next();
+    }
+    let color = run.style().brush.color;
+    let font = run.run().font().clone();
+    let size = run.run().font_size();
+    let (font_data, id) = font.data.into_raw_parts();
+    let pdf_font = fonts
+        .entry(id)
+        .or_insert_with(|| Font::new(font_data.into(), font.index).unwrap());
+    let mut glyphs = Vec::new();
+    // krilla positions each glyph at the pen plus its x_offset and then
+    // advances the pen by x_advance, so the offset is relative to the pen:
+    // zero for an ordinary glyph, only the intra-cluster shift for marks and
+    // the parts of a ligature.
+    let mut origin_x = None;
+    let mut pen = 0.0;
+    debug_assert_eq!(ranges.len(), run.positioned_glyphs().count());
+    for (glyph, range) in run.positioned_glyphs().zip(ranges) {
+        if origin_x.is_none() {
+            origin_x = Some(glyph.x);
+            pen = glyph.x;
+        }
+        glyphs.push(KrillaGlyph::new(
+            GlyphId::new(glyph.id),
+            glyph.advance / size,
+            (glyph.x - pen) / size,
+            // krilla subtracts y_offset from the origin (PDF's text rise is
+            // up-positive) while the layout's y grows down.
+            -glyph.y / size,
+            0.0,
+            range,
+            None,
+        ));
+        pen += glyph.advance;
+    }
+    let Some(origin_x) = origin_x else {
+        return;
+    };
+    surface.set_fill(pdf_fill(color));
+    surface.draw_glyphs(
+        Point::from_xy(ox + origin_x, oy),
+        &glyphs,
+        pdf_font.clone(),
+        run_text,
+        size,
+        false,
+    );
+}
+
+/// Whether a cluster is an inline box's replacement character.
+fn is_object(range: std::ops::Range<usize>, text: &str) -> bool {
+    text.get(range).is_some_and(|s| s.starts_with('\u{fffc}'))
+}
+
+/// The text behind a ligature belongs to the one glyph that draws it: map the
+/// first cluster of every ligature to the range covering all of it, so that
+/// glyph maps back to every character it stands for ("fi", lam-alef).
+fn ligature_ranges(
+    run: &parley::Run<'_, crate::native::Brush>,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    let mut out = Vec::new();
+    let mut group: Option<std::ops::Range<usize>> = None;
+    for cluster in run.clusters() {
+        let range = cluster.text_range();
+        if cluster.is_ligature_continuation() {
+            if let Some(group) = group.as_mut() {
+                group.end = group.end.max(range.end);
+            }
+            continue;
+        }
+        if let Some(group) = group.take() {
+            if group.end > group.start {
+                out.push((group.start, group));
+            }
+        }
+        group = Some(range);
+    }
+    if let Some(group) = group {
+        if group.end > group.start {
+            out.push((group.start, group));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -346,26 +528,129 @@ mod tests {
 
     #[test]
     fn pdf_media_is_rasterized_at_print_resolution() {
-        // The PDF keeps the layout's CSS px geometry but must not print a
-        // 96 dpi screenshot: a 100 x 50 box rasterizes at 3x.
-        assert_eq!(print_raster_size(100.0, 50.0), (300, 150));
-        // A very tall image is capped by the pixel budget, lowering its scale.
-        let (w, h) = print_raster_size(700.0, 100_000.0);
+        // A 100 x 50 CSS px box rasterizes at 3x...
+        assert_eq!(print_raster_size(100.0, 50.0, PRINT_RASTER_SCALE), (300, 150));
+        // ...a whole-document budget lowers the scale...
+        assert_eq!(print_raster_size(100.0, 50.0, 2.0), (200, 100));
+        // ...and a very tall image is capped per image, lowering it further.
+        let (w, h) = print_raster_size(700.0, 100_000.0, PRINT_RASTER_SCALE);
         assert!(
             w as f32 * h as f32 <= PRINT_RASTER_MAX_PIXELS * 1.01,
             "{w}x{h} exceeds the budget"
         );
         assert!(h < 300_000, "the scale was not lowered: {w}x{h}");
         // Degenerate boxes still get a pixel.
-        assert_eq!(print_raster_size(0.0, 0.0), (3, 3));
+        assert_eq!(print_raster_size(0.0, 0.0, PRINT_RASTER_SCALE), (3, 3));
+    }
+
+    /// The `/Width`/`/Height` of every image XObject in a PDF, read from the
+    /// (never compressed) object dictionaries.
+    fn image_xobject_dims(pdf: &[u8]) -> Vec<(u32, u32)> {
+        let hay = String::from_utf8_lossy(pdf);
+        let mut dims = Vec::new();
+        for (i, _) in hay.match_indices("/Subtype/Image") {
+            let start = hay[..i].rfind("obj").map(|o| o + 3).unwrap_or(0);
+            // The PDF holds binary streams: never slice inside a char.
+            let mut end = (i + 600).min(hay.len());
+            while end > start && !hay.is_char_boundary(end) {
+                end -= 1;
+            }
+            let dict = &hay[start..end];
+            let num = |key: &str| {
+                dict.split(key)
+                    .nth(1)
+                    .and_then(|v| v.trim_start().split(|c: char| !c.is_ascii_digit()).next())
+                    .and_then(|v| v.parse::<u32>().ok())
+            };
+            if let (Some(w), Some(h)) = (num("/Width"), num("/Height")) {
+                dims.push((w, h));
+            }
+        }
+        dims
     }
 
     #[test]
-    fn math_reaches_the_pdf_as_an_image() {
-        let document = Document::parse("inline $x^2$ and\n\n$$\\frac{a}{b}$$\n");
-        let pdf = print_pdf(&document, PAPER_A4, None, &crate::native::Theme::light());
+    fn the_pdf_embeds_media_at_3x_on_an_a4_page() {
+        let document = Document::parse("$$\\frac{a}{b}$$\n");
+        let theme = crate::native::Theme::light();
+        let (_, side, _) = print_margins();
+        let mut engine = Engine::new();
+        let laid = engine.layout(&document, PAPER_A4.0 - side * 2.0, 1.0, None, &theme);
+        let img = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Image(img) => Some(img),
+                _ => None,
+            })
+            .expect("math image");
+        let pdf = print_pdf(&document, PAPER_A4, None, &theme);
+        // The image is drawn at the print stylesheet's 11pt, so its raster
+        // covers the printed size, not the screen size.
+        let printed = (img.w * PRINT_FONT_PX / BODY, img.h * PRINT_FONT_PX / BODY);
+        let want = print_raster_size(printed.0, printed.1, PRINT_RASTER_SCALE);
+        let dims = image_xobject_dims(&pdf);
+        assert!(dims.contains(&want), "no {want:?} XObject in {dims:?}");
+        // The page is A4 in points (595.28 x 841.89), not CSS px written as
+        // points (793.7 x 1122.5, which would be 280 x 396 mm).
         let hay = String::from_utf8_lossy(&pdf);
-        assert!(hay.contains("/Image"), "the math XObject is missing");
+        let box_text = hay.split("/MediaBox").nth(1).expect("MediaBox");
+        let nums: Vec<f32> = box_text
+            .split(|c: char| c.is_whitespace() || c == '[' || c == ']')
+            .filter_map(|t| t.parse::<f32>().ok())
+            .take(4)
+            .collect();
+        assert_eq!(nums.len(), 4, "{box_text}");
+        assert!(
+            (nums[2] - 595.28).abs() < 0.5 && (nums[3] - 841.89).abs() < 0.5,
+            "MediaBox is not A4: {nums:?}"
+        );
+    }
+
+    #[test]
+    fn a_media_placeholder_draws_something() {
+        // The PDF fallback for an unrasterizable image is only reachable on
+        // allocation failure, but it must draw (a silent hole would look like
+        // empty space): a page with it holds more than an empty page.
+        let empty = {
+            let mut pdf = PdfDocument::new();
+            let mut page = pdf.start_page_with(PageSettings::from_wh(100.0, 100.0).unwrap());
+            page.surface().finish();
+            page.finish();
+            pdf.finish().unwrap()
+        };
+        let with_box = {
+            let mut pdf = PdfDocument::new();
+            let mut page = pdf.start_page_with(PageSettings::from_wh(100.0, 100.0).unwrap());
+            let mut surface = page.surface();
+            media_placeholder(&mut surface, 10.0, 10.0, 50.0, 20.0);
+            surface.finish();
+            page.finish();
+            pdf.finish().unwrap()
+        };
+        assert!(with_box.len() > empty.len(), "the placeholder drew nothing");
+    }
+
+    /// PDF fixture for tools/compare-pdf-parity.js: writes the native PDF of
+    /// MDVIEW_FIXTURE_MD to MDVIEW_FIXTURE_OUT (optionally themed).
+    #[test]
+    #[ignore = "PDF fixture for tools/compare-pdf-parity.js"]
+    fn pdf_fixture() {
+        let md_path = std::env::var("MDVIEW_FIXTURE_MD").expect("MDVIEW_FIXTURE_MD");
+        let out = std::env::var("MDVIEW_FIXTURE_OUT").expect("MDVIEW_FIXTURE_OUT");
+        let md = std::fs::read_to_string(&md_path).unwrap();
+        let base = std::path::Path::new(&md_path)
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned());
+        if let Some(base) = &base {
+            crate::grant_open_root(base);
+        }
+        let theme = match std::env::var("MDVIEW_FIXTURE_THEME").as_deref() {
+            Ok("dark") => crate::native::Theme::dark(),
+            _ => crate::native::Theme::light(),
+        };
+        let pdf = print_pdf(&Document::parse(&md), PAPER_A4, base.as_deref(), &theme);
+        std::fs::write(&out, pdf).unwrap();
     }
 
     #[test]

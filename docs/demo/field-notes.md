@@ -109,8 +109,8 @@ $$
 \text{Var}[X] = \sigma^2
 $$
 
-Long display equations scroll horizontally rather than widening the reading
-column, and they unroll onto the full width of the paper when printed.
+Long display equations keep to the reading column rather than widening it,
+and they unroll onto the full width of the paper when printed.
 
 ---
 

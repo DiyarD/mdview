@@ -159,6 +159,10 @@ pub struct PlacedText {
     /// Length of this run's own separator (the newlines it owns in the index
     /// after its text), so a triple click takes exactly them.
     pub suffix_len: usize,
+    /// Text the run paints that is deliberately not in the index (a list
+    /// marker). PDF text needs the characters for its ToUnicode map; the
+    /// indexed range is empty, so the layout's own text is carried here.
+    pub paint_text: Option<String>,
 }
 
 pub struct PlacedRect {
@@ -490,6 +494,64 @@ fn color(c: [u8; 3]) -> Brush {
     Brush { color: [c[0], c[1], c[2], 255] }
 }
 
+/// A font context with script fallback extended. fontique's bundled data
+/// maps each script to a single font on Windows (Han to a Japanese UI font,
+/// nothing at all for Common), which leaves characters that font lacks -
+/// simplified-only Han (这), symbol codepoints (⑀) - as .notdef. The system's
+/// other text fonts are appended after the existing pick: it stays first (a
+/// Japanese document keeps its face) and only uncovered characters move down
+/// the list. Families the system lacks are skipped.
+fn font_context() -> FontContext {
+    use parley::fontique::{FallbackKey, Script};
+    let mut cx = FontContext::new();
+    // Broadly-covering text fonts, appended as a last resort: symbol and
+    // emoji faces carry codepoints (⑀) that no text face has.
+    const SYMBOLS: &[&str] = &[
+        "Segoe UI Symbol",
+        "Segoe UI Emoji",
+        "Apple Symbols",
+        "Apple Color Emoji",
+        "Noto Sans Symbols",
+        "Noto Sans Symbols 2",
+        "Noto Color Emoji",
+        "DejaVu Sans",
+    ];
+    let stacks: &[(&[u8; 4], &[&str])] = &[
+        (
+            b"Hani",
+            &[
+                "Microsoft YaHei UI",
+                "Microsoft YaHei",
+                "PingFang SC",
+                "Hiragino Sans GB",
+                "Noto Sans CJK SC",
+                "Source Han Sans SC",
+                "SimSun",
+                "Malgun Gothic",
+                "Apple SD Gothic Neo",
+            ],
+        ),
+        // Characters without a script of their own inherit the surrounding
+        // one, so a symbol in running text is queried under that text's
+        // script (Latin in prose) - the tail belongs on both.
+        (b"Latn", SYMBOLS),
+        (b"Zyyy", SYMBOLS),
+    ];
+    for (script, names) in stacks {
+        let key = FallbackKey::new(Script::from_bytes(**script), None);
+        let mut families: Vec<_> = cx.collection.fallback_families(key).collect();
+        for name in *names {
+            if let Some(id) = cx.collection.family_id(name) {
+                if !families.contains(&id) {
+                    families.push(id);
+                }
+            }
+        }
+        cx.collection.set_fallbacks(key, families.into_iter());
+    }
+    cx
+}
+
 fn rgba(c: [u8; 4]) -> Brush {
     Brush { color: c }
 }
@@ -501,10 +563,16 @@ fn accent(theme: Theme) -> [u8; 4] {
 impl Engine {
     pub fn new() -> Self {
         Self {
-            font_cx: FontContext::new(),
+            font_cx: font_context(),
             layout_cx: LayoutContext::new(),
             scale: 1.0,
         }
+    }
+
+    /// The DPI factor for text laid out outside a document layout (the tab
+    /// strip paints its own chrome through a bare engine).
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = scale.max(1.0);
     }
 
     /// Lay the whole document out at `width` physical pixels for a display
@@ -828,7 +896,7 @@ impl FlatInline {
                         if lower.starts_with("<br") && lower.ends_with('>') {
                             stack.push(Job::Text("\n", None));
                         } else {
-                            stack.push(Job::Owned(crate::sanitize::raw_text(html), None));
+                            stack.push(Job::Owned(collapse_ws(&crate::sanitize::raw_text(html)), None));
                         }
                     }
                     // A soft break is the source newline inside a paragraph:
@@ -1336,7 +1404,30 @@ impl<'a> Cursor<'a> {
             range: start..start + source.len(),
             extent,
             suffix_len: suffix.len(),
+            paint_text: None,
         }));
+    }
+
+    /// Like [`Self::text_item_with`], for a run whose painted text differs
+    /// from the indexed source (`text-transform`): the layout was built from
+    /// `display`, the copy index keeps `source`, and the painted text lets the
+    /// PDF map its glyphs back to the characters actually drawn.
+    fn text_item_display(
+        &mut self,
+        x: f32,
+        y: f32,
+        layout: Layout<Brush>,
+        source: &str,
+        display: &str,
+        suffix: &str,
+    ) {
+        let differs = display != source;
+        self.text_item_with(x, y, layout, source, suffix);
+        if differs {
+            if let Some(Placed::Text(t)) = self.out.items.last_mut() {
+                t.paint_text = Some(display.to_string());
+            }
+        }
     }
 
     /// A plain block run: the next block starts on a new line.
@@ -1351,11 +1442,20 @@ impl<'a> Cursor<'a> {
 
     /// Paint a text run that is not part of the copy index (list markers):
     /// hit-testable, but never selected or copied -- exactly like a browser
-    /// bullet.
-    fn text_marker(&mut self, x: f32, y: f32, layout: Layout<Brush>) {
+    /// bullet. `text` is what the layout painted, for consumers that need the
+    /// characters (the PDF's ToUnicode map).
+    fn text_marker(&mut self, x: f32, y: f32, layout: Layout<Brush>, text: &str) {
         let at = self.out.text.len();
         let extent = layout_inline_extent(&layout);
-        self.push(Placed::Text(PlacedText { x, y, layout, range: at..at, extent, suffix_len: 0 }));
+        self.push(Placed::Text(PlacedText {
+            x,
+            y,
+            layout,
+            range: at..at,
+            extent,
+            suffix_len: 0,
+            paint_text: Some(text.to_string()),
+        }));
     }
 
     fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 4], radius: f32) {
@@ -1544,7 +1644,7 @@ impl<'a> Cursor<'a> {
                     // right-aligned against the content edge.
                     let text_x = left + 1.7 * BODY * s;
                     // A browser bullet is not selectable and never copied.
-                    self.text_marker(text_x - marker_w, self.y, marker_layout);
+                    self.text_marker(text_x - marker_w, self.y, marker_layout, &marker);
                     self.indent = text_x;
                     let before = self.out.items.len();
                     for child in children {
@@ -1586,7 +1686,9 @@ impl<'a> Cursor<'a> {
                 self.indent -= 18.0 * s;
             }
             Block::HtmlBlock(html) => {
-                let text = crate::sanitize::raw_text(html);
+                // Raw HTML text renders under `white-space: normal` in the
+                // page: its newlines are spaces, not hard breaks.
+                let text = collapse_ws(&crate::sanitize::raw_text(html));
                 if !text.trim().is_empty() {
                     let h = self.text(&text, left, width, BODY, SERIF, color(theme.fg), &[], LINE);
                     self.y += h;
@@ -2248,8 +2350,9 @@ impl<'a> Cursor<'a> {
                 }
                 // The index keeps the original text: the header's uppercase is
                 // offset-preserving, so cluster ranges still map 1:1 and copy
-                // yields the source casing.
-                self.text_item_with(x + pad, y, layout, &flat.text, "");
+                // yields the source casing; the painted text is the uppercase
+                // the layout drew, which the PDF uses for its glyph mapping.
+                self.text_item_display(x + pad, y, layout, &flat.text, &text, "");
                 if Some(i) == last {
                     // The row terminator belongs to the row, not the cell:
                     // a triple click on a cell copies the cell text only.
@@ -2351,6 +2454,26 @@ fn first_line(text: &str) -> String {    let line = text.lines().next().unwrap_o
 
 /// The text of a paragraph whose only content is one display math span
 /// (whitespace text aside) -- the shape pulldown gives a `$$...$$` block.
+/// CSS `white-space: normal` for text that bypasses the markdown flattener
+/// (raw HTML): runs of whitespace collapse to one space, and leading and
+/// trailing whitespace disappears. A newline there is a space, not a break.
+fn collapse_ws(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            pending = !out.is_empty();
+        } else {
+            if pending {
+                out.push(' ');
+                pending = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn sole_display_math(inlines: &[Inline]) -> Option<&str> {
     let mut found = None;
     for inline in inlines {
@@ -4476,6 +4599,7 @@ impl NativeView {
             range: 0..0,
             extent: (0.0, 0.0),
             suffix_len: 0,
+            paint_text: None,
         };
         paint_text(out, &placed, 0.0, &mut self.cache, Some((area0, area1)));
         if !find.query.is_empty() {
@@ -4497,6 +4621,7 @@ impl NativeView {
                 range: 0..0,
                 extent: (0.0, 0.0),
                 suffix_len: 0,
+                paint_text: None,
             };
             paint_text(out, &placed, 0.0, &mut self.cache, None);
         }
@@ -4667,6 +4792,21 @@ fn paint_tabs(
     let card_h = h - 8.0 * s;
     let card_y = 4.0 * s;
     let close_w = 16.0 * s;
+    // The export-as-PDF button is right-aligned and painted last (on top),
+    // so its hit is registered before the tabs': the click handler takes the
+    // first hit that contains the cursor, and a tab card underneath must not
+    // steal the click.
+    let btn_w = 34.0 * s;
+    let btn_h = 22.0 * s;
+    let pdf_rect = tiny_skia::Rect::from_xywh(
+        out.width() as f32 - pad - btn_w,
+        card_y + (card_h - btn_h) / 2.0,
+        btn_w,
+        btn_h,
+    );
+    if let Some(rect) = pdf_rect {
+        hits.push((rect, TabAction::ExportPdf));
+    }
     let mut x = pad;
     for i in 0..tabs.len() {
         let active = i == tabs.active();
@@ -4698,6 +4838,7 @@ fn paint_tabs(
             range: 0..0,
             extent: (0.0, 0.0),
             suffix_len: 0,
+            paint_text: None,
         };
         paint_text(out, &placed, 0.0, cache, Some((text_x, x + card_w - close_w - pad)));
         // Close box: a small ×.
@@ -4742,18 +4883,10 @@ fn paint_tabs(
             out.stroke_path(&path, &glyph, &line, Transform::identity(), None);
         }
     }
-    // Export-as-PDF button, right-aligned: the chrome's print action (Ctrl+P
-    // is the same). A word rather than a glyph keeps it legible without an
-    // icon font.
-    let btn_w = 34.0 * s;
-    let btn_h = 22.0 * s;
-    if let Some(rect) = tiny_skia::Rect::from_xywh(
-        out.width() as f32 - pad - btn_w,
-        card_y + (card_h - btn_h) / 2.0,
-        btn_w,
-        btn_h,
-    ) {
-        hits.push((rect, TabAction::ExportPdf));
+    // Export-as-PDF button: the chrome's print action (Ctrl+P is the same).
+    // A word rather than a glyph keeps it legible without an icon font. Its
+    // hit rect was registered first, above.
+    if let Some(rect) = pdf_rect {
         if let Some(path) = rounded_rect_path(rect, 5.0 * s) {
             let mut stroke = Paint::default();
             stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
@@ -4776,6 +4909,7 @@ fn paint_tabs(
             range: 0..0,
             extent: (0.0, 0.0),
             suffix_len: 0,
+            paint_text: None,
         };
         paint_text(out, &placed, 0.0, cache, None);
     }
@@ -5202,6 +5336,7 @@ pub fn run(
                 let strip = TAB_STRIP * view.scale;
                 view.set_top_inset(strip);
                 view.paint(&mut pixmap);
+                chrome.set_scale(view.scale);
                 paint_tabs(&mut pixmap, &view, &mut chrome, &mut chrome_cache, &mut tab_hits);
                 let data = pixmap.data();
                 for (dst, px) in buffer.iter_mut().zip(data.chunks_exact(4)) {
@@ -8422,6 +8557,75 @@ mod tests {
             painted,
             "re-layout rasterized media again"
         );
+    }
+
+    #[test]
+    fn unrasterizable_media_paints_a_visible_box() {
+        // An OOM or a broken SVG must not leave an invisible hole: the outline
+        // is drawn where the image would be.
+        let theme = Theme::light();
+        let mut laid = LaidOut::default();
+        laid.items.push(Placed::Image(PlacedImage {
+            x: 2.0,
+            y: 2.0,
+            w: 20.0,
+            h: 10.0,
+            pad_top: 0.0,
+            descent: 0.0,
+            data: ImageData::Svg("not an svg".into()),
+        }));
+        laid.height = 14.0;
+        let mut out = Pixmap::new(40, 20).unwrap();
+        paint(&mut out, &laid, &theme, 0.0, &mut GlyphCache::new());
+        let bg = theme.bg;
+        let px = |x, y| {
+            let p = out.pixel(x, y).unwrap();
+            [p.red(), p.green(), p.blue()]
+        };
+        // A pixel on the top edge of the box has ink; the interior stays the
+        // background: the placeholder is an outline, not a filled block.
+        assert_ne!(px(12, 2), bg, "no visible box");
+        assert_eq!(px(12, 7), bg, "the box must not be filled");
+    }
+
+    #[test]
+    fn the_tab_strip_scales_with_the_display() {
+        let background = (250, 247, 241, 255);
+        let mut tabs =
+            Tabs::new(NativeView::new("one\n", "one.md".into(), background), background);
+        tabs.set_scale(2.0);
+        tabs.layout();
+        let mut pixmap = Pixmap::new(1200, 400).unwrap();
+        let mut engine = Engine::new();
+        engine.set_scale(tabs.scale);
+        let mut hits = Vec::new();
+        let h = paint_tabs(&mut pixmap, &tabs, &mut engine, &mut GlyphCache::new(), &mut hits);
+        assert!((h - TAB_STRIP * 2.0).abs() < 0.1, "strip height {h}");
+        let pdf = hits.iter().find(|(_, a)| *a == TabAction::ExportPdf).unwrap().0;
+        assert!((pdf.width() - 34.0 * 2.0).abs() < 0.1, "unscaled button {pdf:?}");
+    }
+
+    #[test]
+    fn the_pdf_button_wins_over_the_tabs_under_it() {
+        // The button is painted on top; the click handler takes the first hit
+        // that contains the cursor, so its hit must be registered first.
+        let background = (250, 247, 241, 255);
+        let mut tabs =
+            Tabs::new(NativeView::new("one\n", "one.md".into(), background), background);
+        for i in 0..12 {
+            tabs.open("x\n", format!("tab-{i}.md"));
+        }
+        tabs.layout();
+        let mut pixmap = Pixmap::new(600, 200).unwrap();
+        let mut hits = Vec::new();
+        paint_tabs(&mut pixmap, &tabs, &mut Engine::new(), &mut GlyphCache::new(), &mut hits);
+        let pdf = hits.iter().find(|(_, a)| *a == TabAction::ExportPdf).unwrap().0;
+        let (cx, cy) = (pdf.x() + pdf.width() / 2.0, pdf.y() + pdf.height() / 2.0);
+        let hit = hits
+            .iter()
+            .find(|(r, _)| cx >= r.left() && cx <= r.right() && cy >= r.top() && cy <= r.bottom())
+            .map(|(_, a)| *a);
+        assert_eq!(hit, Some(TabAction::ExportPdf), "a tab stole the PDF button's click");
     }
 
     #[test]

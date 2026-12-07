@@ -55,7 +55,8 @@ fn store_svg(key: SvgKey, svg: String) -> Option<MediaSvg> {
 /// LaTeX math set at `font_size` CSS pixels per em in `color`, with its
 /// logical size. RaTeX measures in the same em the browser gives KaTeX
 /// (1.21em of the inherited font size), so callers pass the CSS size;
-/// rasterizing at a DPI scale happens later, in [`rasterize`].
+/// rasterizing at a DPI scale happens later, in [`cached_raster`]/
+/// [`rasterize_at`].
 pub fn math_media(latex: &str, font_size: f32, color: [u8; 3]) -> Option<MediaSvg> {
     let key = (0u8, latex.to_string(), font_size.to_bits(), color);
     if let Some(media) = cached_svg(&key) {
@@ -186,11 +187,16 @@ impl RasterCache {
     }
 
     /// Store one entry, evicting oldest entries until it fits. An image
-    /// larger than the whole budget is not kept: it would evict everything
-    /// else and still exceed the cap.
+    /// larger than the whole budget is kept as the only entry: it cannot
+    /// share the cache, but dropping it would re-rasterize it every frame.
     fn insert_with_budget(&mut self, key: (u64, u32, u32), pixmap: std::sync::Arc<Pixmap>, budget: usize) {
         let size = pixmap.width() as usize * pixmap.height() as usize * 4;
         if size > budget {
+            self.map.clear();
+            self.order.clear();
+            self.bytes = size;
+            self.order.push_back(key);
+            self.map.insert(key, pixmap);
             return;
         }
         while self.bytes + size > budget {
@@ -355,8 +361,9 @@ mod tests {
         // A different size is a different entry.
         let c = cached_raster(&svg, 50, 25).unwrap();
         assert!(!std::sync::Arc::ptr_eq(&a, &c));
-        // FIFO eviction, and a single image larger than the whole budget is
-        // not kept (it would evict everything and still exceed the cap).
+        // FIFO eviction; an image larger than the whole budget becomes the
+        // only entry (it cannot fit beside anything, but must not be
+        // re-rasterized on every frame).
         let sprite = |n: u32| std::sync::Arc::new(Pixmap::new(n, 1).unwrap());
         let mut cache = RasterCache::default();
         cache.insert_with_budget((1, 1, 1), sprite(10), 80); // 10 px = 40 B
@@ -366,7 +373,9 @@ mod tests {
         assert!(cache.get(&(1, 1, 1)).is_none(), "the oldest entry was not evicted");
         assert!(cache.bytes <= 80, "cache holds {} bytes", cache.bytes);
         cache.insert_with_budget((4, 1, 1), sprite(100), 80);
-        assert!(cache.get(&(4, 1, 1)).is_none(), "an oversized entry was cached");
+        assert!(cache.get(&(4, 1, 1)).is_some(), "an oversized entry was dropped");
+        assert_eq!(cache.map.len(), 1, "an oversized entry must not share the cache");
+        assert!(cache.get(&(2, 1, 1)).is_none() && cache.get(&(3, 1, 1)).is_none());
     }
 
     #[test]

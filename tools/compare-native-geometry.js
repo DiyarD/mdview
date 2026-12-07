@@ -42,6 +42,19 @@ const PINNED = {
         "host-dependent Mermaid measurement as a documented Merman delta.",
     },
   ],
+  "prose.md": [
+    {
+      index: 54,
+      maxRel: 0.34,
+      cause:
+        "one wrapped line for a 108-char unbreakable URL: Chromium's " +
+        "overflow-wrap:break-word first moves the word to a fresh line and only " +
+        "then breaks it (3 lines), while parley's BreakWord fills the current " +
+        "line (2 lines). The measured full-width advance is identical " +
+        "(879.632 px for the URL in both), so this is line-breaking policy, not " +
+        "font metrics; the text and its break opportunities are the same.",
+    },
+  ],
   "unicode-parity.md": [
     {
       index: 17,
@@ -59,8 +72,9 @@ const PINNED = {
 // rounding, but a block at the wrong place, doubled or dropped must fail.
 // Every block is compared (math and diagrams included); an analysed
 // divergence is pinned above with its cause and a bound, so these bounds
-// measure unexplained layout error only: measured 23px / 0.4% and one 8%
-// block (a wide table, which Chromium scrolls sideways and native shrinks).
+// measure unexplained layout error only. The current field-notes run is
+// max start drift 7 px, median height error 0 %, worst block 2 %, total
+// height 0.1 %.
 // Starts allow a line of drift per dozen blocks; the worst block allows 3x
 // the largest measured real error.
 const MAX_START_DRIFT_REL = 0.01;
@@ -142,8 +156,19 @@ async function main() {
       const cs = getComputedStyle(body);
       const contentWidth = body.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
       const union = (el) => {
+        // .md-block{ display:contents } has no box of its own. A block whose
+        // content is only a text node (raw HTML) is measured as the block box
+        // it would have: temporarily give it one. Blocks with element
+        // children union those children instead, which also covers content
+        // that overflows the block (a wide table).
+        if (!el.children.length) {
+          const prev = el.style.display;
+          el.style.display = "block";
+          const r = el.getBoundingClientRect();
+          el.style.display = prev;
+          return r;
+        }
         const kids = [...el.children].map((c) => c.getBoundingClientRect());
-        if (!kids.length) return el.getBoundingClientRect();
         const left = Math.min(...kids.map((k) => k.left));
         const right = Math.max(...kids.map((k) => k.right));
         const t = Math.min(...kids.map((k) => k.top));

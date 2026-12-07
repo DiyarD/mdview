@@ -751,6 +751,31 @@ scales the formula down to the column instead - the whole formula stays visible,
 and the same fit rule is what print needs. Inline math in running text is still painted as its TeX
 source; rendering it as an inline box is the next slice.
 
+**PDF export parity (2026-12-07).** `tools/compare-pdf-parity.js` prints the real app page in
+headless Chrome and compares it with the native export of the same markdown: page count and paper
+size always, and the extracted text - exactly for prose documents (whole document, so a page
+boundary shift is reported rather than failed) or as a containment for documents with
+math/diagrams. Extraction runs in content-stream order (`pdftotext -raw`): poppler's default mode
+re-sorts by glyph boxes, and the emoji face's tall metrics make it reorder lines that are drawn in
+the right place. Three extraction deltas are normalized with a stated cause instead of a tolerance:
+poppler's bidi controls (the sources contain none), native's unordered-list marker (both sides
+paint the dot - verified in rasterized pixels - but Chromium's has no text layer), and the
+`<details>` label (`summary` is outside the raw-HTML allow-list, so the page shows literal text
+inside an element Chromium keeps collapsed and labels "Details", while the native renderer always
+expands it). The corpus found and fixed real bugs: one shaped run feeds several glyph-run items, so
+each style span drew the whole run (text extracted three times); krilla subtracts a glyph's
+y-offset (PDF rise is up-positive) while the layout's y grows down, which drew every run a baseline
+too high; a ligature glyph maps to the text of every cluster it covers ("fi", lam-alef); Han
+fallback was a single Japanese UI font that lacks simplified-only characters (这) and
+Common-script symbols had no fallback at all (⑀), so the font context appends the system's text
+and symbol faces to the script's list; and a table header's uppercase display text is what the
+PDF's glyphs map through while the copy index keeps the source casing. prose.md and
+unicode-parity.md pass (each with a page-boundary note); field-notes.md and corpus.md still fail at
+inline math, whose TeX source is the native text where Chromium prints rendered math - the
+inline-box slice above - and the media-heavy corpus paginates differently (4 sheets vs 3) for the
+same reason. Tests: **215 native**, **111 default**; UI **156/156**; geometry **PASS**; copy parity
+**PASS**.
+
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)
 - Swap the default; keep the old path behind `--webview` for one release; delete `wry`/`tao`, CM6, and
   the remaining JS.

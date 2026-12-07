@@ -22,7 +22,7 @@
 const fs = require("fs");
 const path = require("path");
 const {
-  ROOT, VIEW_W, sleep,
+  ROOT, VIEW_W,
   buildPage, startServer, stageWebAssets,
   cdp, newPage, waitForRender, settle, docHeight, spawnChrome,
 } = require("./page-harness");
