@@ -4167,6 +4167,98 @@ fn annotation_color(name: &str, dark: bool) -> [u8; 4] {
     [r, g, b, if dark { 158 } else { 133 }]
 }
 
+/// The native window's tabs: one `NativeView` per tab (its own document,
+/// scroll, selection, find and annotations), with one active. Derefs to the
+/// active tab, so the window code reads as a single-document window.
+pub struct Tabs {
+    tabs: Vec<NativeView>,
+    active: usize,
+    /// Background colour new tabs are created with.
+    background: (u8, u8, u8, u8),
+}
+
+impl Tabs {
+    pub fn new(view: NativeView, background: (u8, u8, u8, u8)) -> Self {
+        Self { tabs: vec![view], active: 0, background }
+    }
+
+    /// For the tab strip painting (the next slice).
+    #[allow(dead_code)]
+    pub fn views(&self) -> &[NativeView] {
+        &self.tabs
+    }
+
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// Open a file in a new tab (a drop), focusing it.
+    pub fn open_path(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let mut view = NativeView::new("", String::new(), self.background);
+        view.open_path(path)?;
+        self.tabs.push(view);
+        self.active = self.tabs.len() - 1;
+        Ok(())
+    }
+
+    pub fn active(&self) -> usize {
+        self.active
+    }
+
+    /// Focus tab `i`, if it exists.
+    pub fn activate(&mut self, i: usize) {
+        if i < self.tabs.len() {
+            self.active = i;
+        }
+    }
+
+    /// Open a document in a new tab and focus it (the "+" and the tests;
+    /// the strip that calls it is the next slice).
+    #[allow(dead_code)]
+    pub fn open(&mut self, text: &str, name: String) {
+        self.tabs.push(NativeView::new(text, name, self.background));
+        self.active = self.tabs.len() - 1;
+    }
+
+    /// Close tab `i`. The last tab never closes: the window keeps one.
+    /// Returns whether anything closed.
+    pub fn close(&mut self, i: usize) -> bool {
+        if self.tabs.len() <= 1 || i >= self.tabs.len() {
+            return false;
+        }
+        self.tabs.remove(i);
+        if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        } else if i < self.active {
+            self.active -= 1;
+        }
+        true
+    }
+
+    /// The title of tab `i` (`mdview` when it has no file name).
+    pub fn title(&self, i: usize) -> &str {
+        if self.tabs[i].name.is_empty() {
+            "mdview"
+        } else {
+            &self.tabs[i].name
+        }
+    }
+}
+
+impl std::ops::Deref for Tabs {
+    type Target = NativeView;
+
+    fn deref(&self) -> &NativeView {
+        &self.tabs[self.active]
+    }
+}
+
+impl std::ops::DerefMut for Tabs {
+    fn deref_mut(&mut self) -> &mut NativeView {
+        &mut self.tabs[self.active]
+    }
+}
+
 pub fn run(
     initial_text: &str,
     name: String,
@@ -4192,7 +4284,7 @@ pub fn run(
 
     let context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
     let mut surface = softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
-    let mut view = NativeView::new(initial_text, name, background);
+    let mut view = Tabs::new(NativeView::new(initial_text, name, background), background);
     if !base.is_empty() {
         // Same confinement as the WebView path: local media may only come
         // from folders the user opened.
@@ -4371,6 +4463,15 @@ pub fn run(
                                     }
                                     return;
                                 }
+                                Key::Character(c) if c.eq_ignore_ascii_case("w") => {
+                                    view.close(view.active());
+                                    window.set_title(&format!(
+                                        "mdview — {}",
+                                        view.title(view.active())
+                                    ));
+                                    window.request_redraw();
+                                    return;
+                                }
                                 Key::Character(c) if c.eq_ignore_ascii_case("f") => {
                                     view.open_find();
                                     window.request_redraw();
@@ -4404,6 +4505,13 @@ pub fn run(
                             KeyCode::ArrowDown if caret => view.caret_line(1, shift),
                             KeyCode::Home if caret => view.caret_home_end(false, shift, ctrl),
                             KeyCode::End if caret => view.caret_home_end(true, shift, ctrl),
+                            KeyCode::Tab => {
+                                let n = view.len();
+                                if n > 1 {
+                                    let a = view.active();
+                                    view.activate(if modifiers.shift_key() { (a + n - 1) % n } else { (a + 1) % n });
+                                }
+                            }
                             KeyCode::ArrowDown => view.scroll_by(-step),
                             KeyCode::ArrowUp => view.scroll_by(step),
                             KeyCode::PageDown | KeyCode::Space => view.scroll_by(-page),
@@ -4425,7 +4533,7 @@ pub fn run(
                 }
                 WindowEvent::DroppedFile(path) => match view.open_path(&path) {
                     Ok(()) => {
-                        window.set_title(&format!("mdview — {}", view.name));
+                        window.set_title(&format!("mdview — {}", view.title(view.active())));
                         window.request_redraw();
                     }
                     Err(err) => {
@@ -6533,6 +6641,39 @@ mod tests {
                 seen.push(c);
             }
         }
+    }
+
+    #[test]
+    fn tabs_keep_independent_document_state() {
+        let mut tabs = Tabs::new(
+            NativeView::new("alpha beta\n", "one.md".into(), (250, 247, 241, 255)),
+            (250, 247, 241, 255),
+        );
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs.title(0), "one.md");
+        tabs.layout();
+        // A selection in the first tab...
+        tabs.set_selection(0, 5);
+        assert_eq!(tabs.selection_text().unwrap(), "alpha");
+        // ...is not visible through a new tab, which has its own document.
+        tabs.open("gamma delta\n", "two.md".into());
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs.active(), 1);
+        assert_eq!(tabs.selection, None);
+        assert_eq!(tabs.title(1), "two.md");
+        tabs.layout();
+        assert!(tabs.laid.as_ref().unwrap().text.contains("gamma"));
+        // Switching back restores the first tab's state.
+        tabs.activate(0);
+        assert_eq!(tabs.selection_text().unwrap(), "alpha");
+        // Closing the active tab focuses a neighbour; the last one stays.
+        assert!(tabs.close(0));
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs.active(), 0);
+        assert!(!tabs.close(0), "the last tab must not close");
+        // An unnamed document titles itself mdview.
+        tabs.open("x\n", String::new());
+        assert_eq!(tabs.title(1), "mdview");
     }
 
     #[test]
