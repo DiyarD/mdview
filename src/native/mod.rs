@@ -4717,6 +4717,21 @@ pub fn run(
                                     }
                                     return;
                                 }
+                                Key::Character(c) if c.eq_ignore_ascii_case("p") => {
+                                    // Print: paginate and write a PDF beside
+                                    // the document (there is no native print
+                                    // dialog yet).
+                                    let pdf = print::print_pdf(&view.document, print::PAPER_A4);
+                                    let path = print::output_path(view.base.as_deref(), &view.name);
+                                    match std::fs::write(&path, &pdf) {
+                                        Ok(()) => eprintln!("mdview: printed to {}", path.display()),
+                                        Err(e) => eprintln!(
+                                            "mdview: could not write {}: {e}",
+                                            path.display()
+                                        ),
+                                    }
+                                    return;
+                                }
                                 Key::Character(c) if c.eq_ignore_ascii_case("h") && modifiers.alt_key() => {
                                     // Ctrl+Alt+H: highlight the selection.
                                     if let Some(anchor) = view.anchor_selection() {

@@ -71,6 +71,161 @@ pub fn paginate(document: &Document, laid: &LaidOut, page_height: f32) -> Vec<Pr
     pages
 }
 
+/* ------------------------------- PDF ------------------------------- */
+
+use super::{Engine, Placed, PlacedText, Theme, PAGE_MAX_WIDTH, PAGE_PAD_X};
+use krilla::color::rgb;
+use krilla::geom::Point;
+use krilla::num::NormalizedF32;
+use krilla::page::PageSettings;
+use krilla::paint::Fill;
+use krilla::surface::Surface;
+use krilla::text::{Font, GlyphId, KrillaGlyph};
+use krilla::Document as PdfDocument;
+
+fn pdf_fill(color: [u8; 4]) -> Option<Fill> {
+    Some(Fill {
+        paint: rgb::Color::new(color[0], color[1], color[2]).into(),
+        opacity: NormalizedF32::new(color[3] as f32 / 255.0)?,
+        rule: Default::default(),
+    })
+}
+
+/// Where a print job writes its PDF: beside the document when it has a
+/// folder, otherwise the temp directory.
+pub fn output_path(base: Option<&str>, name: &str) -> std::path::PathBuf {
+    if let Some(dir) = base.map(std::path::Path::new).filter(|p| p.is_dir()) {
+        let stem = std::path::Path::new(name)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "mdview".to_string());
+        return dir.join(format!("{stem}.pdf"));
+    }
+    std::env::temp_dir().join("mdview.pdf")
+}
+
+/// A printable PDF of the document: laid out at the paper's content width,
+/// paginated by `paginate`, and drawn sheet by sheet - text glyph runs, rules,
+/// table frames and lines. Images are the next slice.
+pub fn print_pdf(document: &Document, paper: (f32, f32)) -> Vec<u8> {
+    let (top, side, bottom) = print_margins();
+    let content_w = paper.0 - side * 2.0;
+    let theme = Theme::light();
+    let mut engine = Engine::new();
+    let laid = engine.layout(document, content_w, 1.0, None, &theme);
+    let pages = paginate(document, &laid, paper.1 - top - bottom);
+    // Left edge of the reading column inside the layout: the centred page
+    // plus its padding, the same box `NativeView::layout` builds.
+    let page_w = PAGE_MAX_WIDTH.min(content_w);
+    let column_x = ((content_w - page_w) / 2.0).max(0.0) + PAGE_PAD_X;
+
+    let mut pdf = PdfDocument::new();
+    let mut fonts: std::collections::HashMap<u64, Font> = std::collections::HashMap::new();
+    for sheet in &pages {
+        let page_top = laid.blocks[sheet.first].y0;
+        let page_bottom = laid.blocks[sheet.last - 1].y1;
+        let on_page = |y: f32| y >= page_top - 0.5 && y <= page_bottom + 0.5;
+        let mut page = pdf.start_page_with(PageSettings::from_wh(paper.0, paper.1).unwrap());
+        let mut surface = page.surface();
+        for item in &laid.items {
+            match item {
+                Placed::Text(t) if on_page(t.y) => {
+                    draw_text(&mut surface, t, page_top, top, side, column_x, &mut fonts, &laid.text);
+                }
+                Placed::Rect(r) if on_page(r.y) => {
+                    let mut pb = krilla::geom::PathBuilder::new();
+                    let (x, y) = (r.x - column_x + side, r.y - page_top + top);
+                    pb.move_to(x, y);
+                    pb.line_to(x + r.w, y);
+                    pb.line_to(x + r.w, y + r.h);
+                    pb.line_to(x, y + r.h);
+                    pb.close();
+                    if let Some(path) = pb.finish() {
+                        surface.set_fill(pdf_fill(r.color));
+                        surface.draw_path(&path);
+                    }
+                }
+                Placed::Line(l) if on_page(l.y1) => {
+                    let mut pb = krilla::geom::PathBuilder::new();
+                    let (x1, y) = (l.x1 - column_x + side, l.y1 - page_top + top);
+                    let (x2, w) = (l.x2 - column_x + side, l.width.max(1.0));
+                    pb.move_to(x1, y - w / 2.0);
+                    pb.line_to(x2, y - w / 2.0);
+                    pb.line_to(x2, y + w / 2.0);
+                    pb.line_to(x1, y + w / 2.0);
+                    pb.close();
+                    if let Some(path) = pb.finish() {
+                        surface.set_fill(pdf_fill(l.color));
+                        surface.draw_path(&path);
+                    }
+                }
+                _ => {}
+            }
+        }
+        surface.finish();
+        page.finish();
+    }
+    pdf.finish().unwrap_or_default()
+}
+
+/// Draw one text run's glyphs at their laid-out positions.
+#[allow(clippy::too_many_arguments)]
+fn draw_text(
+    surface: &mut Surface<'_>,
+    t: &PlacedText,
+    page_top: f32,
+    top: f32,
+    side: f32,
+    column_x: f32,
+    fonts: &mut std::collections::HashMap<u64, Font>,
+    text: &str,
+) {
+    let run_text = &text[t.range.clone()];
+    for line in t.layout.lines() {
+        let baseline = t.y + line.metrics().baseline - page_top + top;
+        let mut run_offset = line.metrics().offset + line.metrics().inline_min_coord;
+        for item in line.items() {
+            let parley::PositionedLayoutItem::GlyphRun(run) = item else {
+                continue;
+            };
+            let color = run.style().brush.color;
+            let font = run.run().font().clone();
+            let size = run.run().font_size();
+            let (font_data, id) = font.data.into_raw_parts();
+            let pdf_font = fonts
+                .entry(id)
+                .or_insert_with(|| Font::new(font_data.into(), font.index).unwrap());
+            let mut glyphs = Vec::new();
+            let mut pen = run_offset;
+            for cluster in run.run().visual_clusters() {
+                for glyph in cluster.glyphs() {
+                    glyphs.push(KrillaGlyph::new(
+                        GlyphId::new(glyph.id as u32),
+                        glyph.advance / size,
+                        (pen - run_offset + glyph.x) / size,
+                        glyph.y / size,
+                        0.0,
+                        cluster.text_range(),
+                        None,
+                    ));
+                }
+                pen += cluster.advance();
+            }
+            let x = t.x + run_offset - column_x + side;
+            surface.set_fill(pdf_fill(color));
+            surface.draw_glyphs(
+                Point::from_xy(x, baseline),
+                &glyphs,
+                pdf_font.clone(),
+                run_text,
+                size,
+                false,
+            );
+            run_offset += run.advance();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +235,32 @@ mod tests {
         let document = Document::parse(md);
         let laid = Engine::new().layout(&document, 718.0, 1.0, None, &crate::native::Theme::light());
         (document, laid)
+    }
+
+    #[test]
+    fn print_output_follows_the_document() {
+        // Beside the document when its folder exists...
+        let dir = std::env::temp_dir();
+        let base = dir.to_string_lossy().into_owned();
+        assert_eq!(output_path(Some(&base), "notes.md"), dir.join("notes.pdf"));
+        // ...the temp directory otherwise (no folder, or a file as base).
+        assert_eq!(output_path(None, "notes.md"), std::env::temp_dir().join("mdview.pdf"));
+        let file = dir.join("notes.md");
+        assert_eq!(
+            output_path(Some(&file.to_string_lossy()), "notes.md"),
+            std::env::temp_dir().join("mdview.pdf")
+        );
+    }
+
+    #[test]
+    fn a_document_prints_as_a_pdf() {
+        let document = Document::parse(
+            "# Title\n\nA paragraph with **bold** and `code`.\n\n```\nfn main() {}\n```\n\n> quote\n\n| a | b |\n|---|---|\n| 1 | 2 |\n",
+        );
+        let pdf = print_pdf(&document, PAPER_A4);
+        assert!(pdf.starts_with(b"%PDF-"), "not a PDF");
+        assert!(pdf.ends_with(b"%%EOF\n") || pdf.ends_with(b"%%EOF"), "no EOF marker");
+        assert!(pdf.len() > 1000, "suspiciously small: {}", pdf.len());
     }
 
     #[test]
