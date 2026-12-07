@@ -29,6 +29,9 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 use crate::doc::{Block, Document, Heading, ImageInline, Inline, TableBlock};
 
+/// Phase 6: pagination for printing, and the PDF backend that follows.
+pub mod print;
+
 /* ================================= theme ================================= */
 
 #[derive(Clone, Copy)]
