@@ -40,12 +40,26 @@ const FIXTURES = [
 
 // Strings that must survive into BOTH PDFs: prose in several scripts, code and
 // table content. Math/Mermaid sources are deliberately absent - their native
-// rendering is an image.
+// rendering is an image, so a label inside a diagram cannot be text on the
+// native side. Script coverage lives in unicode-parity.md, where the scripts
+// are prose.
 const SENTINELS = {
   "field-notes.md": ["Typography", "fn main", "Diagrams", "Benchmark"],
   "unicode-parity.md": ["مرحبا", "日本語", "한국어", "ภาษาไทย", "नमस्ते", "שלום"],
   "prose.md": ["Heading one", "مرحبا", "日本語", "fn main", "left"],
-  "corpus.md": ["Media stress", "مرحبا", "日本語", "Display math"],
+  "corpus.md": ["Media stress", "Display math", "Wide display math", "Multilingual media"],
+};
+
+// Page counts pinned for documents whose pagination is decided by media the
+// two sides render with different engines. Both numbers are asserted: a
+// change on either side fails until it is re-measured and explained. This is
+// not a tolerance for a text-layout difference - prose documents must match
+// exactly.
+const PINNED_PAGES = {
+  // 46 media blocks: KaTeX and Mermaid boxes are not the same height as
+  // RaTeX's and Merman's, so the same content needs 4 Chromium sheets and 3
+  // native ones. The text itself is compared by the containment checks.
+  "corpus.md": { chrome: 4, native: 3 },
 };
 
 const CDP_PORT = 9417;
@@ -64,6 +78,10 @@ const DELTAS = {
   // shows only the label; the native renderer has no interactivity and always
   // expands it (recorded in refactor.md as the details gap).
   "prose.md": [["Details", "<summary>Asummary</summary>"]],
+  // A mermaid fence Mermaid itself rejects: the page keeps Mermaid's error
+  // graphic (no text layer for the source), while the native renderer falls
+  // back to the code block and prints the source (recorded in refactor.md).
+  "corpus.md": [["\uE000", "thisisnotadiagram"]],
 };
 
 // Extraction sees native's unordered list marker but not Chromium's: both
@@ -269,7 +287,10 @@ async function chromePdf(mdPath, mdText, mdDir, work) {
         returnByValue: true,
         expression: `(() => {
           const body = document.querySelector('.markdown-body').cloneNode(true);
-          body.querySelectorAll('.math, .mermaid, .katex, .katex-display').forEach((n) => n.replaceWith('\\uE000'));
+          body.querySelectorAll('.math, .katex, .katex-display').forEach((n) => n.replaceWith('\\uE000'));
+          // A mermaid block that rendered is an SVG; one that failed keeps
+          // its source text, which the native side prints as a code block.
+          body.querySelectorAll('.mermaid').forEach((n) => n.querySelector('svg') && n.replaceWith('\\uE000'));
           return body.innerText;
         })()`,
       });
@@ -332,7 +353,18 @@ async function compare(fixture) {
       `native ${nativeInfo.pages} pages ${nativeInfo.size && nativeInfo.size.map((n) => n.toFixed(1)).join("x")} pt`
   );
   if (chromeInfo.pages !== nativeInfo.pages) {
-    problems.push(`page count: chrome ${chromeInfo.pages}, native ${nativeInfo.pages}`);
+    const pinned = PINNED_PAGES[name];
+    if (
+      pinned &&
+      chromeInfo.pages === pinned.chrome &&
+      nativeInfo.pages === pinned.native
+    ) {
+      console.log(
+        `note page count: chrome ${pinned.chrome}, native ${pinned.native} (pinned: media engines paginate differently)`
+      );
+    } else {
+      problems.push(`page count: chrome ${chromeInfo.pages}, native ${nativeInfo.pages}`);
+    }
   }
   // A4 is 210 x 297 mm = 595.276 x 841.89 pt. The native export is asserted
   // exactly; Chromium's paper is its own conversion.
@@ -381,13 +413,18 @@ async function compare(fixture) {
 
   if (hasMedia) {
     // Native text (prose, code, tables; math/diagrams are images) must be a
-    // subsequence of Chromium's text for the document as a whole. Same
-    // normalizations as the prose comparison: the marker delta and poppler's
-    // bidi controls are extraction artifacts, not content.
-    const miss = subsequenceAt(normalizeChrome(chromeAll), normalizeNative(nativeAll, mdText));
+    // subsequence of the PROSE Chromium laid out - not of Chromium's whole
+    // text, which also carries the KaTeX/Mermaid text that native replaces
+    // with images. Same normalizations as the prose comparison: the marker
+    // delta and poppler's bidi controls are extraction artifacts.
+    const proseNorm = squash(normalizeChrome(chromeProse)).toLowerCase();
+    const nativeText = (DELTAS[name] || [])
+      .reduce((t, [, inNative]) => t.split(inNative).join(""), normalizeNative(nativeAll, mdText))
+      .toLowerCase();
+    const miss = subsequenceAt(proseNorm, nativeText);
     if (miss) {
       problems.push(
-        `native text diverges from Chromium at ${JSON.stringify(miss.missing)} ` +
+        `native text diverges from the document's prose at ${JSON.stringify(miss.missing)} ` +
           `(offset ${miss.at}); context: ${JSON.stringify(miss.context)}`
       );
     }
@@ -410,22 +447,22 @@ async function compare(fixture) {
       .map((line) => squash(line).toLowerCase())
       .filter((line) => line.length >= 4);
     // The first stretch of `run` that cannot be placed in `hay`, or null.
-    // Greedy: match forward while equal, and on a mismatch jump to the next
-    // occurrence of the following chunk (insertion in the hay).
-    const unplaced = (hay, run, chunk = 24) => {
-      let at = hay.indexOf(run.slice(0, Math.min(chunk, run.length)));
-      if (at < 0) return run.slice(0, chunk);
+    // Insertions in the hay are allowed (a PDF's content stream is painting
+    // order, not document order: Chromium draws formula text between two
+    // halves of one prose run) but bounded - no run text may be skipped, and
+    // a run cannot be assembled from unrelated parts of the document.
+    const unplaced = (hay, run, skip = 4096) => {
+      let at = 0;
       let n = 0;
       while (n < run.length) {
-        while (n < run.length && at < hay.length && hay[at] === run[n]) {
+        if (at >= hay.length) return run.slice(n, n + 24);
+        if (hay[at] === run[n]) {
           at++;
           n++;
+        } else {
+          at++;
+          if (--skip < 0) return run.slice(n, n + 24);
         }
-        if (n >= run.length) break;
-        const next = run.slice(n, n + chunk);
-        const found = hay.indexOf(next, at);
-        if (found < 0) return next;
-        at = found;
       }
       return null;
     };
@@ -516,16 +553,23 @@ async function compare(fixture) {
       `dy median ${pos.dy.med.toFixed(2)} pt (p90 ${pos.dy.p90.toFixed(2)}, ` +
       `max ${pos.dy.max.toFixed(2)}), dx median ${pos.dx.med.toFixed(2)} pt`
   );
-  if (!(pos.dy.med <= 2.0)) {
-    problems.push(`vertical position median ${pos.dy.med.toFixed(2)} pt off Chromium`);
-    for (const w of pos.worst) {
-      console.log(
-        `  page ${w.p + 1} "${w.t}": chrome ${w.cy.toFixed(2)} native ${w.ny.toFixed(2)} (${w.d.toFixed(2)} pt)`
-      );
+  // Pairing is a prerequisite for the measurement: when media replaces most
+  // of the text, most native words have no counterpart and the median is not
+  // a statement about positions. It is reported, not gated.
+  if (pos.aligned >= 0.8) {
+    if (!(pos.dy.med <= 2.0)) {
+      problems.push(`vertical position median ${pos.dy.med.toFixed(2)} pt off Chromium`);
+      for (const w of pos.worst) {
+        console.log(
+          `  page ${w.p + 1} "${w.t}": chrome ${w.cy.toFixed(2)} native ${w.ny.toFixed(2)} (${w.d.toFixed(2)} pt)`
+        );
+      }
     }
-  }
-  if (!(pos.dx.med <= 0.5)) {
-    problems.push(`horizontal position median ${pos.dx.med.toFixed(2)} pt off Chromium`);
+    if (!(pos.dx.med <= 0.5)) {
+      problems.push(`horizontal position median ${pos.dx.med.toFixed(2)} pt off Chromium`);
+    }
+  } else {
+    console.log("  note positions not comparable: media text is replaced by images natively");
   }
 
   if (problems.length) {

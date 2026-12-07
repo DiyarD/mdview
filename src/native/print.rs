@@ -43,6 +43,17 @@ fn avoids_break_after(block: &Block) -> bool {
     matches!(block, Block::Heading(_) | Block::Rule)
 }
 
+/// Whether an item at `y` belongs to the sheet spanning `top..bottom`, whose
+/// successor sheet starts at `next`. Sheets are half-open so a block that
+/// starts exactly on the boundary is drawn once, on the later sheet; the last
+/// sheet is closed. The tolerance absorbs float rounding at the edges.
+fn on_sheet(y: f32, top: f32, bottom: f32, next: Option<f32>) -> bool {
+    match next {
+        Some(next) => y >= top - 0.5 && y < next - 0.5,
+        None => y >= top - 0.5 && y <= bottom + 0.5,
+    }
+}
+
 /// Split the laid-out document into sheets that fit `page_height` (the paper
 /// minus its margins), using the blocks' real laid-out extents so margins and
 /// gaps count.
@@ -213,10 +224,15 @@ pub fn print_pdf(
 
     let mut pdf = PdfDocument::new();
     let mut fonts: std::collections::HashMap<u64, Font> = std::collections::HashMap::new();
-    for sheet in &pages {
+    for (sheet_index, sheet) in pages.iter().enumerate() {
         let page_top = laid.blocks[sheet.first].y0;
         let page_bottom = laid.blocks[sheet.last - 1].y1;
-        let on_page = |y: f32| y >= page_top - 0.5 && y <= page_bottom + 0.5;
+        // Half-open sheets: a block that starts exactly where the previous
+        // sheet ends (blocks are contiguous) belongs to the next sheet only.
+        // A closed range with a tolerance would draw it at the bottom of the
+        // previous sheet too - once clipped, once whole.
+        let next_top = pages.get(sheet_index + 1).map(|p| laid.blocks[p.first].y0);
+        let on_page = |y: f32| on_sheet(y, page_top, page_bottom, next_top);
         // The MediaBox is A4 in points; the content is drawn in layout
         // units, mapped to CSS px (`print_scale`) and then to points.
         let mut page = pdf.start_page_with(
@@ -596,6 +612,49 @@ mod tests {
         let document = Document::parse(md);
         let laid = Engine::new().layout(&document, 718.0, 1.0, None, &crate::native::Theme::light());
         (document, laid)
+    }
+
+    #[test]
+    fn a_boundary_item_is_drawn_on_exactly_one_sheet() {
+        // Blocks are contiguous: the next sheet starts where this one ends.
+        assert!(on_sheet(99.0, 0.0, 100.0, Some(100.0)));
+        assert!(!on_sheet(100.0, 0.0, 100.0, Some(100.0)));
+        assert!(on_sheet(100.0, 100.0, 200.0, None));
+        // Float rounding at the edges still lands on one sheet.
+        assert!(on_sheet(-0.4, 0.0, 100.0, Some(100.0)));
+        assert!(on_sheet(99.6, 100.0, 200.0, None));
+        assert!(!on_sheet(99.6, 0.0, 100.0, Some(100.0)));
+    }
+
+    #[test]
+    fn every_painted_item_belongs_to_exactly_one_sheet() {
+        // The drawn page is chosen by the item's y; a shared boundary must
+        // not draw the same item on two sheets (a diagram split across a page
+        // break was drawn clipped at the bottom of one sheet and whole at the
+        // top of the next).
+        let (document, laid) = laid(&"A paragraph of body text.\n\n".repeat(40));
+        let sheets = paginate(&document, &laid, 400.0);
+        assert!(sheets.len() > 2, "the fixture did not paginate: {}", sheets.len());
+        for item in &laid.items {
+            let y = match item {
+                Placed::Text(t) => t.y,
+                Placed::Rect(r) => r.y,
+                Placed::Line(l) => l.y1,
+                Placed::Image(i) => i.y,
+                Placed::IndexOnly(_) => continue,
+            };
+            let count = sheets
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| {
+                    let top = laid.blocks[s.first].y0;
+                    let bottom = laid.blocks[s.last - 1].y1;
+                    let next = sheets.get(i + 1).map(|p| laid.blocks[p.first].y0);
+                    on_sheet(y, top, bottom, next)
+                })
+                .count();
+            assert_eq!(count, 1, "item at {y} is on {count} sheets");
+        }
     }
 
     #[test]

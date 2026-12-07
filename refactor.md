@@ -748,8 +748,33 @@ deltas are recorded rather than hidden: Merman's deterministic label measurement
 display equation wider than the reading column. The WebView keeps such a formula at natural size
 inside `overflow-x:auto` (it clips and scrolls); the native view has no horizontal scrolling, so it
 scales the formula down to the column instead - the whole formula stays visible, at a smaller size,
-and the same fit rule is what print needs. Inline math in running text is still painted as its TeX
-source; rendering it as an inline box is the next slice.
+and the same fit rule is what print needs.
+
+Inline math in running text is an inline box: the layout text carries a U+FFFC object at the
+formula's position and a parley `InlineBox` reserves its width, height and baseline, so the formula
+sits on the line's baseline like KaTeX's inline span. The copy index keeps the TeX source, and the
+offset mapping between layout text and index (in both directions) drives the caret, hit-testing,
+selection and the PDF's glyph-to-text mapping: clicking anywhere on the box lands inside its source,
+and copying yields the source once. Table cells and headings lay out through the same flat path.
+
+**PDF block geometry (2026-12-07).** Word positions in the two PDFs are now measured, not just text
+(`pdftotext -bbox`, words aligned by text): before the fix the dy median was -3.5 pt and the error
+grew down each page. The causes were measured: the print layout works in screen units and shrinks
+the drawing by `PRINT_FONT_PX/BODY`, which is right for font-relative lengths and wrong for
+absolute CSS lengths (padding, borders, radii); `hr` and heading rules drew their line but never
+advanced the flow by the box height; `pre`'s 1.4em margin used the body font instead of its own 84%
+font; and parley's quantized metrics floored the half-leading above the baseline. The engine now
+carries an absolute-length factor (equal to the DPI scale on screen, `scale/print_scale` for
+print), rules advance by their box, `pre` margins use the pre font, and print disables metric
+quantization. Headings implement `text-wrap:balance` (the app's CSS, Chromium applies it, native
+did not): the narrowest width that keeps the line count, at most six lines, probed through the same
+math-aware layout the draw uses. The H1 of field-notes wrapped at a different word before this and
+moved every line below it. After the fixes the dy median is 0.65 pt on field-notes and 1.4 pt on
+prose. The remaining tail is root-caused to engine differences, not hidden in a tolerance:
+Chromium's platform font-metric selection (parley cannot match its hhea/win-metrics heuristic from
+the same font files), Chromium's per-script fallback faces (Thai renders in Tahoma there and in
+Leelawedee UI here, which changes a line count), and replaced media engines whose block heights
+differ (Mermaid vs Merman, KaTeX vs RaTeX). The tool gates the median and reports p90/max.
 
 **PDF export parity (2026-12-07).** `tools/compare-pdf-parity.js` prints the real app page in
 headless Chrome and compares it with the native export of the same markdown: page count and paper
