@@ -794,12 +794,17 @@ too high; a ligature glyph maps to the text of every cluster it covers ("fi", la
 fallback was a single Japanese UI font that lacks simplified-only characters (这) and
 Common-script symbols had no fallback at all (⑀), so the font context appends the system's text
 and symbol faces to the script's list; and a table header's uppercase display text is what the
-PDF's glyphs map through while the copy index keeps the source casing. prose.md and
-unicode-parity.md pass (each with a page-boundary note); field-notes.md and corpus.md still fail at
-inline math, whose TeX source is the native text where Chromium prints rendered math - the
-inline-box slice above - and the media-heavy corpus paginates differently (4 sheets vs 3) for the
-same reason. Tests: **215 native**, **111 default**; UI **156/156**; geometry **PASS**; copy parity
-**PASS**.
+PDF's glyphs map through while the copy index keeps the source casing. All four fixtures now pass:
+prose.md and unicode-parity.md exactly (each with a page-boundary note), field-notes.md and
+corpus.md by containment. Two more findings from that corpus: an item starting exactly on a sheet
+boundary was drawn on both sheets (clipped at the bottom of one, whole at the top of the next) -
+sheets are half-open now, with an invariant test that every painted item belongs to exactly one;
+and a media document's page count is decided by the media engines' box heights, so corpus.md's
+4-vs-3 sheets are pinned and asserted on both sides rather than silently accepted. Word positions
+are measured too: the median vertical error is gated (0.65 pt on field-notes, 1.4 pt on prose, 1.3
+pt on unicode-parity), while the tail is reported because media text replaced by images, fallback
+faces and font-metric selection shift whole runs - each documented with its cause above. Tests:
+**225 native**, **111 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)
 - Swap the default; keep the old path behind `--webview` for one release; delete `wry`/`tao`, CM6, and
