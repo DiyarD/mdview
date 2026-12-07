@@ -665,6 +665,9 @@ impl Store {
 
     /// The document row for a source, keyed exactly as `auto_save` keys it:
     /// both the WebView and the native window find the same row per file.
+    // Only the native window looks documents up by source (and the tests);
+    // the default build has no other caller yet.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     pub fn document_id(&self, source_kind: &str, source_ref: &str) -> rusqlite::Result<Option<i64>> {
         use rusqlite::OptionalExtension;
         self.conn

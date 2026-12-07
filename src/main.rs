@@ -152,7 +152,14 @@ fn main() {
                 base: String::new(),
                 source: String::new(),
             });
-        native::run(&initial.text, initial.name, initial.base, startup_bg());
+        let annotations = native_annotations(&initial.source, &initial.base);
+        native::run(
+            &initial.text,
+            initial.name,
+            initial.base,
+            startup_bg(),
+            annotations,
+        );
         return;
     }
     // Never silently fall back to the WebView path: the flag asked for the
@@ -1654,6 +1661,33 @@ fn serve_local_media(uri: &str) -> http::Response<Cow<'static, [u8]>> {
 /// save is low milliseconds.
 fn db_lock() -> Result<std::sync::MutexGuard<'static, db::Store>, String> {
     db::store().and_then(|m| m.lock().map_err(|_| "document database lock poisoned".to_string()))
+}
+
+/// Stored annotations for the document the native window opens, keyed exactly
+/// like the WebView's auto-save (source kind + reference) so both windows find
+/// the same document row.
+#[cfg(feature = "native")]
+fn native_annotations(source: &str, base: &str) -> Vec<db::Annotation> {
+    let is_url = |s: &str| s.starts_with("http") || s.starts_with("file://");
+    let (kind, reference) = if !source.is_empty() {
+        (if is_url(source) { "url" } else { "file" }, source)
+    } else if is_url(base) {
+        ("url", base)
+    } else if !base.is_empty() {
+        ("file", base)
+    } else {
+        return Vec::new();
+    };
+    let Ok(store) = db::store() else {
+        return Vec::new();
+    };
+    let Ok(store) = store.lock() else {
+        return Vec::new();
+    };
+    let Ok(Some(id)) = store.document_id(kind, reference) else {
+        return Vec::new();
+    };
+    store.annotation_list(id).unwrap_or_default()
 }
 
 fn handle_ipc(body: &str, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) {

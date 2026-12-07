@@ -4146,11 +4146,33 @@ impl NativeView {
     }
 }
 
+/// The annotation highlight colour for a stored slot name, matching the
+/// WebView's defaults and alpha (`ANN_DEFAULT_LIGHT`/`DARK`, `::highlight`
+/// at .52/.62). The palette moves into the native window's prefs later.
+fn annotation_color(name: &str, dark: bool) -> [u8; 4] {
+    let (r, g, b) = match (name, dark) {
+        ("yellow", false) => (0xe6, 0xb9, 0x3c),
+        ("green", false) => (0x7c, 0xae, 0x78),
+        ("blue", false) => (0x5d, 0x94, 0xc7),
+        ("pink", false) => (0xc3, 0x78, 0x8f),
+        ("purple", false) => (0x9b, 0x83, 0xc9),
+        ("yellow", true) => (0xf0, 0xc8, 0x5a),
+        ("green", true) => (0x8f, 0xca, 0x89),
+        ("blue", true) => (0x7c, 0xb9, 0xe9),
+        ("pink", true) => (0xe4, 0x96, 0xac),
+        ("purple", true) => (0xb3, 0x9a, 0xe4),
+        // Unknown slot: a neutral accent, never invisible.
+        _ => (0x80, 0x80, 0x80),
+    };
+    [r, g, b, if dark { 158 } else { 133 }]
+}
+
 pub fn run(
     initial_text: &str,
     name: String,
     base: String,
     background: (u8, u8, u8, u8),
+    annotations: Vec<crate::db::Annotation>,
 ) {
     let event_loop = EventLoop::new();
     let title = if name.is_empty() {
@@ -4178,6 +4200,25 @@ pub fn run(
         view.base = Some(base);
     }
     view.set_scale(window.scale_factor() as f32);
+    // Stored annotations: anchors re-resolve against the laid-out text, so
+    // they paint at the passage even when offsets have drifted.
+    let dark = Theme::is_dark([background.0, background.1, background.2]);
+    let anchors: Vec<(AnnotationAnchor, [u8; 4])> = annotations
+        .iter()
+        .map(|a| {
+            (
+                AnnotationAnchor {
+                    exact: a.exact.clone(),
+                    prefix: a.prefix.clone(),
+                    suffix: a.suffix.clone(),
+                    start: a.start.max(0) as usize,
+                    end: a.end.max(0) as usize,
+                },
+                annotation_color(&a.color, dark),
+            )
+        })
+        .collect();
+    view.set_annotations(&anchors);
 
     let mut cursor = (0.0f64, 0.0f64);
     let mut dragging = false;
@@ -6474,6 +6515,24 @@ mod tests {
         view.caret_line(1, false);
         let (i1, _, _) = view.caret_lines(view.selection.unwrap().focus).unwrap();
         assert_eq!(i1, i0 + 1, "RTL line move");
+    }
+
+    #[test]
+    fn annotation_colours_match_the_webview_palette() {
+        // The slots and hexes are the WebView's defaults (frontend
+        // ANN_DEFAULT_LIGHT/DARK), painted at its highlight alpha
+        // (.52 light, .62 dark).
+        assert_eq!(annotation_color("yellow", false), [0xe6, 0xb9, 0x3c, 133]);
+        assert_eq!(annotation_color("purple", true), [0xb3, 0x9a, 0xe4, 158]);
+        for dark in [false, true] {
+            let mut seen = Vec::new();
+            for name in ["yellow", "green", "blue", "pink", "purple"] {
+                let c = annotation_color(name, dark);
+                assert!(!seen.contains(&c), "{name} duplicates another slot");
+                assert!(c[3] > 0, "{name} is invisible");
+                seen.push(c);
+            }
+        }
     }
 
     #[test]
