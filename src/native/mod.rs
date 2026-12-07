@@ -3626,6 +3626,77 @@ impl NativeView {
         self.set_caret(to, extend);
     }
 
+    /// Every visual line of the document in page order as (top, height),
+    /// plus the caret's line index and x within it. Walks runs, lines and
+    /// clusters exactly like the painter, so Up/Down can move to the
+    /// neighbouring line by index and hit-test only inside it.
+    fn caret_lines(&mut self, at: usize) -> Option<(usize, f32, Vec<(f32, f32)>)> {
+        self.layout();
+        let laid = self.laid.as_ref()?;
+        let at = at.min(laid.text.len());
+        let mut lines: Vec<(f32, f32)> = Vec::new();
+        let mut caret: Option<(usize, f32)> = None;
+        for item in &laid.items {
+            match item {
+                Placed::Text(t) => {
+                    for line in t.layout.lines() {
+                        let metrics = line.metrics();
+                        let top = t.y + metrics.block_min_coord;
+                        let index = lines.len();
+                        lines.push((top, metrics.line_height));
+                        let r = line.text_range();
+                        if caret.is_none() && t.range.start + r.start <= at && at <= t.range.start + r.end {
+                            let mut run_offset = metrics.offset + metrics.inline_min_coord;
+                            for run in line.runs() {
+                                let mut pen = run_offset;
+                                for cluster in run.visual_clusters() {
+                                    let cr = cluster.text_range();
+                                    if t.range.start + cr.start <= at && at <= t.range.start + cr.end {
+                                        caret = Some((index, t.x + pen));
+                                        break;
+                                    }
+                                    pen += cluster.advance();
+                                }
+                                run_offset += run.advance();
+                            }
+                            // Past every cluster (the line end): the line edge.
+                            if caret.is_none() {
+                                caret = Some((index, t.x + run_offset));
+                            }
+                        }
+                    }
+                }
+                Placed::IndexOnly(i) => {
+                    let index = lines.len();
+                    lines.push((i.y, i.h.max(1.0)));
+                    if caret.is_none() && i.range.start <= at && at <= i.range.end {
+                        caret = Some((index, i.x));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (index, x) = caret?;
+        Some((index, x, lines))
+    }
+
+    /// Up/down (`dir` -1/1) by one visual line at the caret's x. Past the
+    /// document it clamps to its ends.
+    pub fn caret_line(&mut self, dir: i32, extend: bool) {
+        let Some(sel) = self.selection else { return };
+        let Some((index, x, lines)) = self.caret_lines(sel.focus) else { return };
+        let len = self.laid.as_ref().map_or(0, |l| l.text.len());
+        let target = if dir > 0 { index + 1 } else { index.wrapping_sub(1) };
+        let Some(&(top, height)) = lines.get(target) else {
+            self.set_caret(if dir > 0 { len } else { 0 }, extend);
+            return;
+        };
+        let to = self
+            .position_at(x, top + height / 2.0)
+            .unwrap_or(if dir > 0 { len } else { 0 });
+        self.set_caret(to, extend);
+    }
+
     /// Double click: select the word around `offset`.
     pub fn select_word_at(&mut self, offset: usize) {
         let (start, end) = self.word_at_cached(offset);
@@ -4288,6 +4359,8 @@ pub fn run(
                         match event.physical_key {
                             KeyCode::ArrowLeft if caret => view.caret_step(-1, shift),
                             KeyCode::ArrowRight if caret => view.caret_step(1, shift),
+                            KeyCode::ArrowUp if caret => view.caret_line(-1, shift),
+                            KeyCode::ArrowDown if caret => view.caret_line(1, shift),
                             KeyCode::Home if caret => view.caret_home_end(false, shift, ctrl),
                             KeyCode::End if caret => view.caret_home_end(true, shift, ctrl),
                             KeyCode::ArrowDown => view.scroll_by(-step),
@@ -5465,7 +5538,7 @@ mod tests {
     #[test]
     fn find_navigation_wraps_and_stays_in_bounds() {
         let md = "alpha beta gamma\n\nalpha delta alpha\n";
-        let mut view = NativeView::new(md, String::new(), (250, 247, 241, 255));
+        let mut view = NativeView::new(&md, String::new(), (250, 247, 241, 255));
         view.resize(1100, 750);
         view.layout();
         view.open_find();
@@ -5729,7 +5802,7 @@ mod tests {
     fn annotations_reanchor_across_edits_and_paint() {
         let theme = Theme::light();
         let md = "intro line\n\nthe marked passage here\n";
-        let mut view = NativeView::new(md, String::new(), (250, 247, 241, 255));
+        let mut view = NativeView::new(&md, String::new(), (250, 247, 241, 255));
         view.resize(1100, 750);
         view.layout();
         let text = view.laid.as_ref().unwrap().text.clone();
@@ -6197,7 +6270,7 @@ mod tests {
     #[test]
     fn select_run_at_selects_the_paragraph_like_chromium() {
         let md = "first paragraph\n\nsecond paragraph\n\n- one\n- two\n- three\n\n> quote one\n>\n> quote two\n\n```\ncode one\ncode two\n```\n\n| a | b |\n|---|---|\n| 1 | beta cell |\n";
-        let mut view = NativeView::new(md, String::new(), (250, 247, 241, 255));
+        let mut view = NativeView::new(&md, String::new(), (250, 247, 241, 255));
         view.resize(1100, 750);
         view.layout();
         let text = view.laid.as_ref().unwrap().text.clone();
@@ -6323,7 +6396,7 @@ mod tests {
     #[test]
     fn caret_home_and_end() {
         let md = "first line\n\nsecond line here\n\nthird\n";
-        let mut view = NativeView::new(md, String::new(), (250, 247, 241, 255));
+        let mut view = NativeView::new(&md, String::new(), (250, 247, 241, 255));
         view.resize(1100, 750);
         view.layout();
         let text = view.laid.as_ref().unwrap().text.clone();
@@ -6340,6 +6413,67 @@ mod tests {
         assert_eq!((sel.anchor, sel.focus), (at + text[at..].find('\n').unwrap(), 0));
         view.caret_home_end(true, false, true);
         assert_eq!(focus(&view), text.len());
+    }
+
+    #[test]
+    fn caret_moves_by_visual_line() {
+        // A wrapped paragraph: one text run, many lines.
+        let md = "word ".repeat(300) + "\n\nsecond paragraph\n\n" + &"مرحبا بالعالم ".repeat(80);
+        let mut view = NativeView::new(&md, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        // From the first line down: the next line, at roughly the same x.
+        view.set_selection(10, 10);
+        let (i0, x0, _) = view.caret_lines(10).unwrap();
+        view.caret_line(1, false);
+        let at = view.selection.unwrap().focus;
+        assert!(at > 10);
+        let (i1, x1, _) = view.caret_lines(at).unwrap();
+        assert_eq!(i1, i0 + 1, "not the next line");
+        assert!((x1 - x0).abs() < 20.0, "x drifted: {x0} -> {x1}");
+        // ...and up returns to the first line.
+        view.caret_line(-1, false);
+        let back = view.selection.unwrap().focus;
+        let (i2, _, _) = view.caret_lines(back).unwrap();
+        assert_eq!(i2, i0);
+        // Shift keeps the anchor.
+        view.set_selection(10, 10);
+        view.caret_line(1, true);
+        let sel = view.selection.unwrap();
+        assert_eq!(sel.anchor, 10);
+        assert!(sel.focus > 10);
+        // Clamps at both ends.
+        let len = view.laid.as_ref().unwrap().text.len();
+        view.set_selection(len, len);
+        view.caret_line(1, false);
+        assert_eq!(view.selection.unwrap().focus, len);
+        view.set_selection(0, 0);
+        view.caret_line(-1, false);
+        assert_eq!(view.selection.unwrap().focus, 0);
+    }
+
+    #[test]
+    fn caret_crosses_blocks_and_rtl_lines() {
+        let md = format!("first paragraph\n\nsecond paragraph\n\n{}", "مرحبا بالعالم ".repeat(80));
+        let mut view = NativeView::new(&md, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        let text = view.laid.as_ref().unwrap().text.clone();
+        let at = text.find("first").unwrap();
+        view.set_selection(at, at);
+        view.caret_line(1, false);
+        let down = view.selection.unwrap().focus;
+        assert!(
+            down >= text.find("second").unwrap(),
+            "did not cross into the second paragraph: {down}"
+        );
+        // Inside the RTL paragraph, a line down is still one line down.
+        let arabic = text.find("مرحبا").unwrap();
+        view.set_selection(arabic, arabic);
+        let (i0, _, _) = view.caret_lines(arabic).unwrap();
+        view.caret_line(1, false);
+        let (i1, _, _) = view.caret_lines(view.selection.unwrap().focus).unwrap();
+        assert_eq!(i1, i0 + 1, "RTL line move");
     }
 
     #[test]
