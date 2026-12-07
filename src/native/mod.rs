@@ -147,6 +147,23 @@ pub struct Brush {
 
 // parley has a blanket `Brush` impl for Clone + PartialEq + Default + Debug.
 
+/// One inline math span laid out as an atomic inline box: the layout draws a
+/// single U+FFFC object character where the copy index keeps the TeX source.
+pub struct InlineMathBox {
+    /// Byte range of the U+FFFC object character in the layout text.
+    pub layout: std::ops::Range<usize>,
+    /// Byte range of the TeX source in the copy index.
+    pub index: std::ops::Range<usize>,
+    /// Parley's inline-box id, matched against `PositionedInlineBox::id`.
+    pub id: u64,
+    /// The rendered formula.
+    pub media: media::MediaSvg,
+    /// Physical box size and baseline offset, in layout units.
+    pub width: f32,
+    pub height: f32,
+    pub baseline: f32,
+}
+
 pub struct PlacedText {
     pub x: f32,
     pub y: f32,
@@ -163,7 +180,75 @@ pub struct PlacedText {
     /// marker). PDF text needs the characters for its ToUnicode map; the
     /// indexed range is empty, so the layout's own text is carried here.
     pub paint_text: Option<String>,
+    /// Inline math boxes in this run, in text order. The layout's text has
+    /// one U+FFFC for each where the index has the TeX source.
+    pub math: Vec<InlineMathBox>,
 }
+
+impl PlacedText {
+    /// Map a byte offset in the layout text to the copy index. A position
+    /// inside an inline box snaps to its nearer edge: the box is one object
+    /// character in the layout and the whole formula in the index.
+    pub fn index_at(&self, at: usize) -> usize {
+        let mut shift = 0isize;
+        for m in &self.math {
+            if at <= m.layout.start {
+                break;
+            }
+            if at < m.layout.end {
+                let before = at - m.layout.start;
+                let after = m.layout.end - at;
+                return if before <= after { m.index.start } else { m.index.end };
+            }
+            shift += m.index.len() as isize - m.layout.len() as isize;
+        }
+        (at as isize + shift) as usize
+    }
+
+    /// Map a layout range to the copy index, keeping a box whole: a range
+    /// that starts inside an inline box takes the box's start and one that
+    /// ends inside takes its end, exactly like selecting an atomic inline
+    /// selects the entire object.
+    pub fn index_range(&self, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let start = self.index_edge(range.start, false);
+        let end = self.index_edge(range.end, true);
+        start..end.max(start)
+    }
+
+    /// One edge of [`Self::index_range`]: `end` picks the far side of an
+    /// inline box, otherwise the near side.
+    fn index_edge(&self, at: usize, end: bool) -> usize {
+        let mut shift = 0isize;
+        for m in &self.math {
+            if at <= m.layout.start {
+                break;
+            }
+            if at < m.layout.end {
+                return if end { m.index.end } else { m.index.start };
+            }
+            shift += m.index.len() as isize - m.layout.len() as isize;
+        }
+        (at as isize + shift) as usize
+    }
+
+    /// The inverse of [`Self::index_at`]: an index offset as a layout offset.
+    /// Any position inside an inline box's source maps to its object
+    /// character.
+    pub fn layout_at(&self, at: usize) -> usize {
+        let mut shift = 0isize;
+        for m in &self.math {
+            if at <= m.index.start {
+                break;
+            }
+            if at < m.index.end {
+                return m.layout.start;
+            }
+            shift += m.layout.len() as isize - m.index.len() as isize;
+        }
+        (at as isize + shift) as usize
+    }
+}
+
 
 pub struct PlacedRect {
     pub x: f32,
@@ -622,6 +707,7 @@ impl Engine {
             footnotes: footnote_numbers(document),
             pending: 0.0,
             first: true,
+            next_box_id: 0,
         };
         for (index, block) in document.blocks.iter().enumerate() {
             let first_item = cursor.out.items.len();
@@ -720,6 +806,27 @@ impl Engine {
         align: Alignment,
         base: parley::BaseDirection,
     ) -> Layout<Brush> {
+        self.text_layout_boxes(
+            text, width, base_size, family, brush, styles, line_height, align, base, &[],
+        )
+    }
+
+    /// `text_layout_full` with atomic inline boxes: each box sits on a U+FFFC
+    /// object character of `text` (inline math; see [`FlatInline::layout_math`]).
+    #[allow(clippy::too_many_arguments)]
+    fn text_layout_boxes(
+        &mut self,
+        text: &str,
+        width: f32,
+        base_size: f32,
+        family: &str,
+        brush: Brush,
+        styles: &[StyleRun],
+        line_height: f32,
+        align: Alignment,
+        base: parley::BaseDirection,
+        boxes: &[InlineMathBox],
+    ) -> Layout<Brush> {
         let mut builder = self
             .layout_cx
             .ranged_builder(&mut self.font_cx, text, self.scale, self.quantize);
@@ -789,6 +896,16 @@ impl Engine {
                 }
             }
         }
+        for b in boxes {
+            builder.push_inline_box(parley::InlineBox {
+                id: b.id,
+                index: b.layout.start,
+                width: b.width,
+                height: b.height,
+                baseline: Some(b.baseline),
+                vertical_align: parley::VerticalAlign::BASELINE,
+            });
+        }
         let mut layout = builder.build(text);
         layout.set_alignment(align, Default::default());
         layout.break_all_lines(Some(width));
@@ -836,6 +953,9 @@ impl StyleRun {
 pub struct FlatInline {
     pub text: String,
     pub styles: Vec<StyleRun>,
+    /// Byte ranges of inline/display math in `text`: the copy index keeps
+    /// the TeX source, the layout turns each into an atomic inline box.
+    pub math: Vec<std::ops::Range<usize>>,
     /// A space was just emitted; further collapsible spaces are dropped.
     pending_space: bool,
 }
@@ -890,6 +1010,8 @@ impl FlatInline {
             Inline(&'a Inline, Option<InlineStyle>),
             Text(&'a str, Option<InlineStyle>),
             Owned(String, Option<InlineStyle>),
+            /// Math: pushed like text, then remembered as a layout box span.
+            Math(String),
             LinkEnd(usize, [u8; 4]),
         }
         let mut stack = vec![Job::Inlines(inlines, inherited)];
@@ -907,7 +1029,7 @@ impl FlatInline {
                     // (without the delimiters), whitespace folded like
                     // Chromium's copy serializer.
                     Inline::InlineMath(t) | Inline::DisplayMath(t) => {
-                        stack.push(Job::Owned(math_copy_text(t), None))
+                        stack.push(Job::Math(math_copy_text(t)))
                     }
                     Inline::InlineHtml(html) | Inline::Html(html) => {
                         // An allowed <br> is a line break in copied text and
@@ -960,6 +1082,13 @@ impl FlatInline {
                 },
                 Job::Text(t, style) => self.push(t, style),
                 Job::Owned(s, style) => self.push(&s, style),
+                Job::Math(tex) => {
+                    let start = self.text.len();
+                    self.push(&tex, None);
+                    if self.text.len() > start {
+                        self.math.push(start..self.text.len());
+                    }
+                }
                 Job::LinkEnd(start, accent) => self.styles.push(StyleRun {
                     range: start..self.text.len(),
                     style: InlineStyle::Link,
@@ -980,6 +1109,87 @@ impl FlatInline {
         flat.push_all(inlines, None, accent, footnotes);
         flat
     }
+
+    /// The text to lay out plus the inline boxes to place in it: every math
+    /// span becomes one U+FFFC object character, rendered at `size` in
+    /// `color`. A formula the engine cannot render stays as its TeX source -
+    /// the text the copy index carries - so nothing disappears from the page.
+    /// `first_id` keeps box ids unique across a document's text runs.
+    fn layout_math(
+        &self,
+        size: f32,
+        color: [u8; 3],
+        scale: f32,
+        first_id: u64,
+    ) -> (String, Vec<InlineMathBox>) {
+        self.layout_math_from(&self.text, size, color, scale, first_id)
+    }
+
+    /// [`Self::layout_math`] over `base`, an offset-compatible variant of
+    /// `self.text` (a table header's uppercase display text: same byte
+    /// offsets, so the math ranges still apply).
+    fn layout_math_from(
+        &self,
+        base: &str,
+        size: f32,
+        color: [u8; 3],
+        scale: f32,
+        first_id: u64,
+    ) -> (String, Vec<InlineMathBox>) {
+        let mut out = String::with_capacity(base.len());
+        let mut boxes = Vec::new();
+        let mut last = 0;
+        for (k, range) in self.math.iter().enumerate() {
+            let Some(media) = media::math_media(&self.text[range.clone()], 1.21 * size, color)
+            else {
+                continue;
+            };
+            out.push_str(&base[last..range.start]);
+            let start = out.len();
+            out.push('\u{fffc}');
+            let width = media.size.0 * scale;
+            let height = media.size.1 * scale;
+            boxes.push(InlineMathBox {
+                layout: start..start + '\u{fffc}'.len_utf8(),
+                index: range.clone(),
+                id: first_id + k as u64,
+                baseline: media.baseline * scale,
+                width,
+                height,
+                media,
+            });
+            last = range.end;
+        }
+        out.push_str(&base[last..]);
+        (out, boxes)
+    }
+}
+
+/// Move style ranges from the copy index onto the layout text, whose offsets
+/// differ wherever an inline box replaced its TeX source. A range edge inside
+/// a box snaps to the box's matching edge, so the object character inherits
+/// the style of the text it replaced.
+fn map_styles(styles: &[StyleRun], math: &[InlineMathBox]) -> Vec<StyleRun> {
+    let map = |at: usize, end: bool| -> usize {
+        let mut shift = 0isize;
+        for m in math {
+            if at <= m.index.start {
+                break;
+            }
+            if at < m.index.end {
+                return if end { m.layout.end } else { m.layout.start };
+            }
+            shift += m.layout.len() as isize - m.index.len() as isize;
+        }
+        (at as isize + shift) as usize
+    };
+    styles
+        .iter()
+        .map(|s| StyleRun {
+            range: map(s.range.start, false)..map(s.range.end, true),
+            ..s.clone()
+        })
+        .collect()
 }
 
 /// The number for a footnote name. `footnote_numbers` numbers every name the
@@ -1079,6 +1289,8 @@ struct Cursor<'a> {
     /// True until the first top-level block, for
     /// `.markdown-body>*:first-child{ margin-top:0 }`.
     first: bool,
+    /// Next parley inline-box id; box ids only need to be unique per layout.
+    next_box_id: u64,
 }
 
 /// What a paragraph segment is: a text run, an image (own row) or a painted
@@ -1367,15 +1579,17 @@ impl<'a> Cursor<'a> {
         self.text_block(text, x, width, size, family, brush, styles, line_height, false)
     }
 
-    /// The width `text-wrap:balance` picks: the narrowest width that keeps the
-    /// line count the available width gives, so the lines come out even. Like
-    /// Chromium, only for blocks of at most six lines. Break positions are
-    /// discrete, so any width inside the threshold interval gives the same
-    /// lines; the caller draws at the returned width.
+    /// The width `text-wrap:balance` picks for a heading: the narrowest width
+    /// that keeps the line count the available width gives, so the lines come
+    /// out even. Like Chromium, only for blocks of at most six lines. Break
+    /// positions are discrete, so any width inside the threshold interval
+    /// gives the same lines; the caller draws at the returned width. The probe
+    /// lays the heading out exactly as the draw will (inline math included:
+    /// its media comes from the media cache).
     #[allow(clippy::too_many_arguments)]
     fn balanced_width(
         &mut self,
-        text: &str,
+        flat: &FlatInline,
         width: f32,
         size: f32,
         family: &str,
@@ -1383,44 +1597,43 @@ impl<'a> Cursor<'a> {
         styles: &[StyleRun],
         line_height: f32,
     ) -> f32 {
-        let count = |engine: &mut Engine, w| {
-            engine
-                .text_layout(text, w, size, family, brush, styles, line_height)
+        let count = |this: &mut Self, w| {
+            let (text, math) =
+                flat.layout_math(size, [brush.color[0], brush.color[1], brush.color[2]], this.scale, 0);
+            if text.trim().is_empty() {
+                return 0;
+            }
+            let styles = map_styles(styles, &math);
+            this.engine
+                .text_layout_boxes(
+                    &text,
+                    w,
+                    size,
+                    family,
+                    brush,
+                    &styles,
+                    line_height,
+                    Alignment::Start,
+                    parley::BaseDirection::Auto,
+                    &math,
+                )
                 .lines()
                 .count()
         };
-        let lines = count(self.engine, width);
+        let lines = count(self, width);
         if lines <= 1 || lines > 6 {
             return width;
         }
         let (mut lo, mut hi) = (1.0f32, width);
         for _ in 0..24 {
             let mid = (lo + hi) / 2.0;
-            if count(self.engine, mid) <= lines {
+            if count(self, mid) <= lines {
                 hi = mid;
             } else {
                 lo = mid;
             }
         }
         hi
-    }
-
-    /// A paragraph-level run: its separator is a blank line, as Chromium
-    /// copies block boundaries. `last` is true for a run followed by another
-    /// block (headings, paragraphs).
-    #[allow(clippy::too_many_arguments)]
-    fn text_para(
-        &mut self,
-        text: &str,
-        x: f32,
-        width: f32,
-        size: f32,
-        family: &str,
-        brush: Brush,
-        styles: &[StyleRun],
-        line_height: f32,
-    ) -> f32 {
-        self.text_block(text, x, width, size, family, brush, styles, line_height, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1452,9 +1665,70 @@ impl<'a> Cursor<'a> {
         height
     }
 
+    /// One flattened inline run with its math as atomic inline boxes: the
+    /// layout carries a U+FFFC object where the copy index keeps the TeX
+    /// source. `suffix` is the run's copy separator.
+    #[allow(clippy::too_many_arguments)]
+    fn text_flat(
+        &mut self,
+        flat: &FlatInline,
+        x: f32,
+        width: f32,
+        size: f32,
+        family: &str,
+        brush: Brush,
+        styles: &[StyleRun],
+        line_height: f32,
+        suffix: &str,
+    ) -> f32 {
+        let first_id = self.next_box_id;
+        self.next_box_id += flat.math.len() as u64;
+        let (text, math) = flat.layout_math(
+            size,
+            [brush.color[0], brush.color[1], brush.color[2]],
+            self.scale,
+            first_id,
+        );
+        if text.trim().is_empty() {
+            return 0.0;
+        }
+        let styles = map_styles(styles, &math);
+        let layout = self.engine.text_layout_boxes(
+            &text,
+            width,
+            size,
+            family,
+            brush,
+            &styles,
+            line_height,
+            Alignment::Start,
+            parley::BaseDirection::Auto,
+            &math,
+        );
+        // The line box is never shorter than the block's strut.
+        let height = strut_height(&layout, size * line_height);
+        self.text_item_math(x, self.y, layout, &flat.text, suffix, math);
+        height
+    }
+
     /// Push a text run and register its source text in the layout index,
     /// followed by `suffix` (the copy separator).
     fn text_item_with(&mut self, x: f32, y: f32, layout: Layout<Brush>, source: &str, suffix: &str) {
+        self.text_item_math(x, y, layout, source, suffix, Vec::new());
+    }
+
+    /// [`Self::text_item_with`] for a run whose layout text is not its index
+    /// text: inline math draws a U+FFFC object where the index has the TeX
+    /// source, and `math` carries the mapping between the two.
+    fn text_item_math(
+        &mut self,
+        x: f32,
+        y: f32,
+        layout: Layout<Brush>,
+        source: &str,
+        suffix: &str,
+        math: Vec<InlineMathBox>,
+    ) {
         let start = self.out.text.len();
         self.out.text.push_str(source);
         self.out.text.push_str(suffix);
@@ -1467,6 +1741,7 @@ impl<'a> Cursor<'a> {
             extent,
             suffix_len: suffix.len(),
             paint_text: None,
+            math,
         }));
     }
 
@@ -1474,6 +1749,7 @@ impl<'a> Cursor<'a> {
     /// from the indexed source (`text-transform`): the layout was built from
     /// `display`, the copy index keeps `source`, and the painted text lets the
     /// PDF map its glyphs back to the characters actually drawn.
+    #[allow(clippy::too_many_arguments)]
     fn text_item_display(
         &mut self,
         x: f32,
@@ -1482,9 +1758,10 @@ impl<'a> Cursor<'a> {
         source: &str,
         display: &str,
         suffix: &str,
+        math: Vec<InlineMathBox>,
     ) {
         let differs = display != source;
-        self.text_item_with(x, y, layout, source, suffix);
+        self.text_item_math(x, y, layout, source, suffix, math);
         if differs {
             if let Some(Placed::Text(t)) = self.out.items.last_mut() {
                 t.paint_text = Some(display.to_string());
@@ -1517,6 +1794,7 @@ impl<'a> Cursor<'a> {
             extent,
             suffix_len: 0,
             paint_text: Some(text.to_string()),
+            math: Vec::new(),
         }));
     }
 
@@ -1907,7 +2185,7 @@ impl<'a> Cursor<'a> {
 
     fn text_run(&mut self, inlines: &[Inline], para: bool) {
         let flat = FlatInline::from_inlines(inlines, accent(*self.theme), &self.footnotes);
-        let mut styles = flat.styles;
+        let mut styles = flat.styles.clone();
         let (size, line) = if self.quote > 0 {
             // `.markdown-body blockquote{ font-style:italic; font-size:1.05em;
             // line-height:1.6 }`
@@ -1916,29 +2194,17 @@ impl<'a> Cursor<'a> {
         } else {
             (BODY, LINE)
         };
-        let h = if para {
-            self.text_para(
-                &flat.text,
-                self.indent,
-                self.width - self.indent,
-                size,
-                SERIF,
-                color(self.theme.fg),
-                &styles,
-                line,
-            )
-        } else {
-            self.text(
-                &flat.text,
-                self.indent,
-                self.width - self.indent,
-                size,
-                SERIF,
-                color(self.theme.fg),
-                &styles,
-                line,
-            )
-        };
+        let h = self.text_flat(
+            &flat,
+            self.indent,
+            self.width - self.indent,
+            size,
+            SERIF,
+            color(self.theme.fg),
+            &styles,
+            line,
+            if para { "\n\n" } else { "\n" },
+        );
         // The paragraph margin belongs to the block (see `css_margins`), not
         // to each run: a paragraph split around an image still gets one.
         self.y += h;
@@ -1952,17 +2218,17 @@ impl<'a> Cursor<'a> {
         let alt = FlatInline::from_inlines(&image.alt, accent(*self.theme), &self.footnotes);
         let Some(pixmap) = load_image(&image.dest, self.base) else {
             if !alt.text.trim().is_empty() {
-                let layout = self.engine.text_layout(
-                    &alt.text,
+                let h = self.text_flat(
+                    &alt,
+                    self.indent,
                     self.width - self.indent,
                     13.0,
                     SANS,
                     color(self.theme.quote),
-                    &alt.styles,
+                    &alt.styles.clone(),
                     1.4,
+                    alt_suffix,
                 );
-                let h = layout.height();
-                self.text_item_with(self.indent, self.y, layout, &alt.text, alt_suffix);
                 self.y += h + 6.0 * s;
             }
             return;
@@ -2019,8 +2285,10 @@ impl<'a> Cursor<'a> {
         let mut styles = flat.styles.clone();
         styles.push(StyleRun::new(0..flat.text.len(), InlineStyle::Strong));
         // `text-wrap:balance` on headings.
-        let width = self.balanced_width(&flat.text, width, size, SERIF, brush, &styles, 1.22);
-        let h = self.text(&flat.text, left, width, size, SERIF, brush, &styles, 1.22);
+        let width = self.balanced_width(&flat, width, size, SERIF, brush, &styles, 1.22);
+        let h = self.text_flat(
+            &flat, left, width, size, SERIF, brush, &styles, 1.22, "\n",
+        );
         self.y += h;
         // h1/h2 carry a hairline rule in the app's stylesheet.
         let pad = match heading.level {
@@ -2310,21 +2578,54 @@ impl<'a> Cursor<'a> {
         self.y += abs;
     }
 
+    /// One table cell's layout: the display text (header cells uppercased),
+    /// its styles, and the math boxes that turn each math span into an atomic
+    /// inline. `width` is the available column width.
+    #[allow(clippy::too_many_arguments)]
+    fn cell_layout(
+        &mut self,
+        flat: &FlatInline,
+        header: bool,
+        width: f32,
+        size: f32,
+        brush: Brush,
+        align: Alignment,
+    ) -> (Layout<Brush>, String, Vec<InlineMathBox>) {
+        let (display, styles) = cell_display(flat, header);
+        let first_id = self.next_box_id;
+        self.next_box_id += flat.math.len() as u64;
+        let (text, math) = flat.layout_math_from(
+            &display,
+            size,
+            [brush.color[0], brush.color[1], brush.color[2]],
+            self.scale,
+            first_id,
+        );
+        let styles = map_styles(&styles, &math);
+        let layout = self.engine.text_layout_boxes(
+            &text,
+            width,
+            size,
+            SANS,
+            brush,
+            &styles,
+            1.68,
+            align,
+            // The cell inherits `direction: ltr`, so an Arabic-only cell
+            // is an RTL run in an LTR paragraph, exactly as in the WebView.
+            parley::BaseDirection::Ltr,
+            &math,
+        );
+        (layout, text, math)
+    }
+
     /// One cell's max-content text width, capped like
     /// `td,th{ max-width:36ch }`.
     fn table_cell_width(&mut self, cell: &[Inline], size: f32, cap: f32, header: bool) -> f32 {
         let theme = *self.theme;
         let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
-        let (text, styles) = cell_display(&flat, header);
-        let layout = self.engine.text_layout(
-            &text,
-            1.0e6,
-            size,
-            SANS,
-            color(theme.fg),
-            &styles,
-            1.68,
-        );
+        let (layout, _, _) =
+            self.cell_layout(&flat, header, 1.0e6, size, color(theme.fg), Alignment::Start);
         layout.width().min(cap)
     }
 
@@ -2342,19 +2643,13 @@ impl<'a> Cursor<'a> {
         for (i, cell) in cells.iter().enumerate() {
             let avail = wrap.get(i).copied().unwrap_or(wrap[0]);
             let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
-            let (text, styles) = cell_display(&flat, header);
-            let layout = self.engine.text_layout_full(
-                &text,
+            let (layout, _, _) = self.cell_layout(
+                &flat,
+                header,
                 avail,
                 size,
-                SANS,
                 color(theme.fg),
-                &styles,
-                1.68,
                 table_alignment(aligns.get(i)),
-                // The cell inherits `direction: ltr`, so an Arabic-only cell
-                // is an RTL run in an LTR paragraph, exactly as in the WebView.
-                parley::BaseDirection::Ltr,
             );
             // `th,td{ padding:9px 16px }`; the line box keeps the cell font's
             // strut even when the only inline is smaller (e.g. code).
@@ -2395,23 +2690,16 @@ impl<'a> Cursor<'a> {
             let col_w = widths.get(i).copied().unwrap_or(widths[0]);
             let avail = wrap.get(i).copied().unwrap_or(wrap[0]);
             let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
-            let (text, styles) = cell_display(&flat, header);
-            let layout = self.engine.text_layout_full(
-                &text,
+            let size = if header { 16.5 * 0.86 * 0.8 } else { 16.5 * 0.86 };
+            let (layout, text, math) = self.cell_layout(
+                &flat,
+                header,
                 avail,
-                // `thead th{ font-size:.8em }`
-                if header { 16.5 * 0.86 * 0.8 } else { 16.5 * 0.86 },
-                SANS,
+                size,
                 // `thead th{ color:var(--quote) }`
                 if header { color(theme.quote) } else { color(theme.fg) },
-                &styles,
-                1.68,
                 table_alignment(aligns.get(i)),
-                // The cell inherits `direction: ltr`, so an Arabic-only cell
-                // is an RTL run in an LTR paragraph, exactly as in the WebView.
-                parley::BaseDirection::Ltr,
             );
-            let size = if header { 16.5 * 0.86 * 0.8 } else { 16.5 * 0.86 };
             let h = strut_height(&layout, size * 1.68);
             row_h = row_h.max(h + 18.0 * self.abs);
             let y = top + 9.0 * self.abs;
@@ -2424,7 +2712,7 @@ impl<'a> Cursor<'a> {
                 // offset-preserving, so cluster ranges still map 1:1 and copy
                 // yields the source casing; the painted text is the uppercase
                 // the layout drew, which the PDF uses for its glyph mapping.
-                self.text_item_display(x + self.abs + pad, y, layout, &flat.text, &text, "");
+                self.text_item_display(x + self.abs + pad, y, layout, &flat.text, &text, "", math);
                 if Some(i) == last {
                     // The row terminator belongs to the row, not the cell:
                     // a triple click on a cell copies the cell text only.
@@ -2882,26 +3170,7 @@ pub fn paint_highlights(
                         resolved.as_ref()
                     }
                 };
-                let mut paint = tiny_skia::PixmapPaint::default();
-                paint.quality = tiny_skia::FilterQuality::Bilinear;
-                let sx = img.w / pixmap.width().max(1) as f32;
-                let sy = img.h / pixmap.height().max(1) as f32;
-                let transform = if (sx - 1.0).abs() < 0.001 && (sy - 1.0).abs() < 0.001 {
-                    Transform::identity()
-                } else {
-                    Transform::from_scale(sx, sy)
-                };
-                // floor, like the glyph positions: `as i32` truncates
-                // towards zero, so a scrolled image would jump by a pixel
-                // between -0.9 and -0.1.
-                out.draw_pixmap(
-                    img.x.floor() as i32,
-                    (img.y - scroll).floor() as i32,
-                    pixmap.as_ref(),
-                    &paint,
-                    transform,
-                    None,
-                );
+                draw_pixmap_scaled(out, img.x, img.y - scroll, img.w, img.h, pixmap);
             }
             // Index-only entries paint nothing on their own; a selection or
             // find match over them is painted as the whole box, the strongest
@@ -2989,10 +3258,8 @@ fn paint_matches(
                 let (x0, x1) = (pen.min(pen + advance), pen.max(pen + advance));
                 pen += advance;
                 let cluster_range = cluster.text_range();
-                let (start, end) = (
-                    text.range.start + cluster_range.start,
-                    text.range.start + cluster_range.end,
-                );
+                let mapped = text.index_range(cluster_range);
+                let (start, end) = (text.range.start + mapped.start, text.range.start + mapped.end);
                 // Sorted, disjoint ranges: a binary search per cluster keeps
                 // the walk independent of how many ranges there are.
                 let k = ranges.partition_point(|r| r.end <= start);
@@ -3149,48 +3416,99 @@ fn paint_text(
             continue;
         }
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(run) = item else {
-                continue;
-            };
-            let color = run.style().brush.color;
-            let font = run.run().font();
-            let font_size = run.run().font_size();
-            for glyph in run.positioned_glyphs() {
-                let oy = text.y + glyph.y - scroll;
-                let ox = text.x + glyph.x;
-                // A glyph is at most one em tall; skip the off-screen ones so
-                // painting cost tracks the viewport.
-                if oy < -font_size * 2.0 || oy > viewport + font_size * 2.0 {
-                    continue;
-                }
-                if let Some((lo, hi)) = clip {
-                    if ox < lo || ox > hi {
-                        continue;
+            match item {
+                PositionedLayoutItem::GlyphRun(run) => {
+                    let color = run.style().brush.color;
+                    let font = run.run().font();
+                    let font_size = run.run().font_size();
+                    for glyph in run.positioned_glyphs() {
+                        let oy = text.y + glyph.y - scroll;
+                        let ox = text.x + glyph.x;
+                        // A glyph is at most one em tall; skip the off-screen ones so
+                        // painting cost tracks the viewport.
+                        if oy < -font_size * 2.0 || oy > viewport + font_size * 2.0 {
+                            continue;
+                        }
+                        if let Some((lo, hi)) = clip {
+                            if ox < lo || ox > hi {
+                                continue;
+                            }
+                        }
+                        // Quarter-pixel subpixel positioning: the mask is cached per
+                        // phase, so repeated glyphs are a pure blit.
+                        let mut bx = ox.floor() as i32;
+                        let mut by = oy.floor() as i32;
+                        let mut qx = ((ox - bx as f32) * 4.0).round() as i32;
+                        let mut qy = ((oy - by as f32) * 4.0).round() as i32;
+                        if qx >= 4 {
+                            qx = 0;
+                            bx += 1;
+                        }
+                        if qy >= 4 {
+                            qy = 0;
+                            by += 1;
+                        }
+                        let Some(mask) = cache.mask(font, font_size, glyph.id, qx as u8, qy as u8)
+                        else {
+                            continue;
+                        };
+                        blit_mask(out, mask, bx + mask.left, by + mask.top, color);
+                        painted += 1;
                     }
                 }
-                // Quarter-pixel subpixel positioning: the mask is cached per
-                // phase, so repeated glyphs are a pure blit.
-                let mut bx = ox.floor() as i32;
-                let mut by = oy.floor() as i32;
-                let mut qx = ((ox - bx as f32) * 4.0).round() as i32;
-                let mut qy = ((oy - by as f32) * 4.0).round() as i32;
-                if qx >= 4 {
-                    qx = 0;
-                    bx += 1;
+                // Inline math: an atomic box whose pixels are the formula's
+                // SVG, rasterized at the laid-out size like a media block.
+                PositionedLayoutItem::InlineBox(b) => {
+                    let Some(m) = text.math.iter().find(|m| m.id == b.id) else {
+                        continue;
+                    };
+                    let ox = text.x + b.x;
+                    let oy = text.y + b.y - scroll;
+                    if oy + b.height < 0.0 || oy > viewport {
+                        continue;
+                    }
+                    if let Some((lo, hi)) = clip {
+                        if ox + b.width < lo || ox > hi {
+                            continue;
+                        }
+                    }
+                    let (pw, ph) = (
+                        b.width.round().max(1.0) as u32,
+                        b.height.round().max(1.0) as u32,
+                    );
+                    let Some(pixmap) = media::cached_raster(&m.media.svg, pw, ph) else {
+                        continue;
+                    };
+                    draw_pixmap_scaled(out, ox, oy, b.width, b.height, &pixmap);
+                    painted += 1;
                 }
-                if qy >= 4 {
-                    qy = 0;
-                    by += 1;
-                }
-                let Some(mask) = cache.mask(font, font_size, glyph.id, qx as u8, qy as u8) else {
-                    continue;
-                };
-                blit_mask(out, mask, bx + mask.left, by + mask.top, color);
-                painted += 1;
             }
         }
     }
     painted
+}
+
+/// Blit `pixmap` at `(x, y)` scaled to `(w, h)`, bilinear like an image.
+fn draw_pixmap_scaled(out: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, pixmap: &Pixmap) {
+    let mut paint = tiny_skia::PixmapPaint::default();
+    paint.quality = tiny_skia::FilterQuality::Bilinear;
+    let sx = w / pixmap.width().max(1) as f32;
+    let sy = h / pixmap.height().max(1) as f32;
+    let transform = if (sx - 1.0).abs() < 0.001 && (sy - 1.0).abs() < 0.001 {
+        Transform::identity()
+    } else {
+        Transform::from_scale(sx, sy)
+    };
+    // floor, like the glyph positions: `as i32` truncates towards zero, so a
+    // scrolled item would jump a pixel between -0.9 and -0.1.
+    out.draw_pixmap(
+        x.floor() as i32,
+        y.floor() as i32,
+        pixmap.as_ref(),
+        &paint,
+        transform,
+        None,
+    );
 }
 
 struct TinyPen {
@@ -4040,7 +4358,7 @@ impl NativeView {
                 // parley's own cursor mapping.
                 let leading = matches!(side, ClusterSide::Left) != cluster.is_rtl();
                 let offset = if leading { range.start } else { range.end };
-                Some(t.range.start + offset)
+                Some(t.range.start + t.index_at(offset))
             }
             // An image's alt text: map x across the image proportionally,
             // snapped to a char boundary of the indexed alt text.
@@ -4200,13 +4518,13 @@ impl NativeView {
                         let top = t.y + metrics.block_min_coord;
                         let index = lines.len();
                         lines.push((top, metrics.line_height));
-                        let r = line.text_range();
+                        let r = t.index_range(line.text_range());
                         if caret.is_none() && t.range.start + r.start <= at && at <= t.range.start + r.end {
                             let mut run_offset = metrics.offset + metrics.inline_min_coord;
                             for run in line.runs() {
                                 let mut pen = run_offset;
                                 for cluster in run.visual_clusters() {
-                                    let cr = cluster.text_range();
+                                    let cr = t.index_range(cluster.text_range());
                                     if t.range.start + cr.start <= at && at <= t.range.start + cr.end {
                                         caret = Some((index, t.x + pen));
                                         break;
@@ -4427,7 +4745,7 @@ impl NativeView {
         // lines, so the run top would not reveal a match deep inside it. A
         // match starting in a separator falls through to the next run.
         let line_top = |t: &PlacedText, at: usize| {
-            let local = at.saturating_sub(t.range.start);
+            let local = t.layout_at(at.saturating_sub(t.range.start));
             t.layout
                 .lines()
                 .find(|line| line.text_range().contains(&local))
@@ -4672,6 +4990,7 @@ impl NativeView {
             extent: (0.0, 0.0),
             suffix_len: 0,
             paint_text: None,
+            math: Vec::new(),
         };
         paint_text(out, &placed, 0.0, &mut self.cache, Some((area0, area1)));
         if !find.query.is_empty() {
@@ -4694,6 +5013,7 @@ impl NativeView {
                 extent: (0.0, 0.0),
                 suffix_len: 0,
                 paint_text: None,
+                math: Vec::new(),
             };
             paint_text(out, &placed, 0.0, &mut self.cache, None);
         }
@@ -4911,6 +5231,7 @@ fn paint_tabs(
             extent: (0.0, 0.0),
             suffix_len: 0,
             paint_text: None,
+            math: Vec::new(),
         };
         paint_text(out, &placed, 0.0, cache, Some((text_x, x + card_w - close_w - pad)));
         // Close box: a small ×.
@@ -4982,6 +5303,7 @@ fn paint_tabs(
             extent: (0.0, 0.0),
             suffix_len: 0,
             paint_text: None,
+            math: Vec::new(),
         };
         paint_text(out, &placed, 0.0, cache, None);
     }
@@ -5533,6 +5855,138 @@ mod tests {
             }
         }
     }
+
+
+    #[test]
+    fn inline_math_is_one_box_in_the_layout_and_the_tex_in_the_index() {
+        let doc = Document::parse("a $x^2$ b\n");
+        let laid = Engine::new().layout(&doc, 800.0, 1.0, None, &Theme::light());
+        // The copy index keeps the TeX source, like Chromium's serializer.
+        assert_eq!(laid.text.trim_end(), "a x^2 b");
+        let t = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Text(t) if !t.math.is_empty() => Some(t),
+                _ => None,
+            })
+            .expect("the math run is placed");
+        assert_eq!(t.math.len(), 1);
+        let m = &t.math[0];
+        assert_eq!(m.layout.len(), '\u{fffc}'.len_utf8());
+        // Both edges of the object map onto its source, and text after it is
+        // shifted by the length difference.
+        assert_eq!(t.index_at(m.layout.start), m.index.start);
+        assert_eq!(t.index_at(m.layout.end), m.index.end);
+        assert_eq!(t.index_at(m.layout.end + 2), m.index.end + 2);
+        // A caret anywhere inside the source sits on the object.
+        assert_eq!(t.layout_at(m.index.start + 1), m.layout.start);
+        assert_eq!(t.index_range(m.layout.clone()), m.index.clone());
+        assert!(m.width > 0.0 && m.height > 0.0 && m.baseline > 0.0);
+    }
+
+    #[test]
+    fn clicking_inline_math_lands_in_its_source() {
+        let mut view = NativeView::new("a $x^2$ b\n", String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        let laid = view.laid.as_ref().unwrap();
+        let t = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Text(t) if !t.math.is_empty() => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        let (index, base) = (t.math[0].index.clone(), t.range.start);
+        let mut rect = None;
+        for line in t.layout.lines() {
+            for item in line.items() {
+                if let PositionedLayoutItem::InlineBox(b) = item {
+                    rect = Some((t.x + b.x, t.y + b.y, b.width, b.height));
+                }
+            }
+        }
+        let (x, y, w, h) = rect.expect("the box is positioned");
+        // Anywhere on the box lands inside the TeX source it stands for...
+        for fx in [0.1, 0.5, 0.9] {
+            let at = view.position_at(x + w * fx, y + h / 2.0).unwrap();
+            let local = at - base;
+            assert!(local >= index.start && local <= index.end, "{at} outside {index:?}");
+        }
+        // ...and a point past the box is past the source too.
+        let at = view.position_at(x + w + 40.0, y + h / 2.0).unwrap();
+        assert!(at - base > index.end, "{at} not past {index:?}");
+    }
+
+    #[test]
+    fn inline_math_paints_inside_its_box() {
+        let doc = Document::parse("M $x^2+1$ M\n");
+        let laid = Engine::new().layout(&doc, 800.0, 1.0, None, &Theme::light());
+        let theme = Theme::light();
+        let mut pixmap = Pixmap::new(800, 200).unwrap();
+        paint(&mut pixmap, &laid, &theme, 0.0, &mut GlyphCache::new());
+        let mut rect = None;
+        for item in &laid.items {
+            let Placed::Text(t) = item else { continue };
+            for line in t.layout.lines() {
+                for item in line.items() {
+                    if let PositionedLayoutItem::InlineBox(b) = item {
+                        rect = Some((t.x + b.x, t.y + b.y, b.width, b.height));
+                    }
+                }
+            }
+        }
+        let (x, y, w, h) = rect.expect("the box is positioned");
+        let bg = [theme.bg[0], theme.bg[1], theme.bg[2]];
+        let ink = |x0: f32, y0: f32, x1: f32, y1: f32| {
+            let mut n = 0;
+            for py in y0.max(0.0) as u32..(y1.min(200.0)) as u32 {
+                for px in x0.max(0.0) as u32..(x1.min(800.0)) as u32 {
+                    let i = ((py * 800 + px) * 4) as usize;
+                    let d = pixmap.data();
+                    if [d[i], d[i + 1], d[i + 2]] != bg {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        assert!(ink(x, y, x + w, y + h) > 20, "the formula drew nothing");
+        // The line above the box is empty paper: the ink is the box's.
+        assert_eq!(ink(x, y - h - 20.0, x + w, y - 20.0), 0);
+    }
+
+    #[test]
+    fn fallback_covers_every_sample_script() {
+        // fontique returns one family per script on Windows (Han -> Yu Gothic
+        // UI, which lacks simplified-only Han; Common -> nothing), so the
+        // font context appends stacks of its own. A missing face shows as a
+        // .notdef glyph (id 0), never as an error.
+        let theme = Theme::light();
+        for sample in ["这", "⑀", "日本語", "한국어", "مرحبا", "שלום", "नमस्ते", "ภาษาไทย", "ខ្មែរ", "தமிழ்"] {
+            let laid = Engine::new().layout(&Document::parse(sample), 800.0, 1.0, None, &theme);
+            let t = laid
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Text(t) => Some(t),
+                    _ => None,
+                })
+                .unwrap();
+            for line in t.layout.lines() {
+                for run in line.runs() {
+                    for cluster in run.clusters() {
+                        for glyph in cluster.glyphs() {
+                            assert_ne!(glyph.id, 0, "{sample:?} fell back to .notdef");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
 
     #[test]
     fn block_geometry_is_ordered_and_complete() {
@@ -6667,7 +7121,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let local = range.start - t.range.start;
+        let local = t.layout_at(range.start - t.range.start);
         let line = t
             .layout
             .lines()
@@ -8405,6 +8859,7 @@ mod tests {
         let flat = FlatInline {
             text: "mmm".into(),
             styles: Vec::new(),
+            math: Vec::new(),
             pending_space: false,
         };
         let (display, styles) = cell_display(&flat, true);

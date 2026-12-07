@@ -20,6 +20,10 @@ type SvgKey = (u8, String, u32, [u8; 3]);
 pub struct MediaSvg {
     pub svg: String,
     pub size: (f32, f32),
+    /// Distance from the box's top edge to its baseline, in logical px: a
+    /// formula's height above the baseline (its depth is the rest), and the
+    /// full height for a diagram, whose bottom edge sits on the baseline.
+    pub baseline: f32,
 }
 
 static SVG_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<SvgKey, MediaSvg>>> =
@@ -40,9 +44,11 @@ fn cached_svg(key: &SvgKey) -> Option<MediaSvg> {
     svg_cache().get(key).cloned()
 }
 
-fn store_svg(key: SvgKey, svg: String) -> Option<MediaSvg> {
+fn store_svg(key: SvgKey, svg: String, baseline: Option<f32>) -> Option<MediaSvg> {
     let size = svg_size(&svg)?;
-    let media = MediaSvg { svg, size };
+    // No explicit baseline: the box's bottom edge sits on the text baseline.
+    let baseline = baseline.unwrap_or(size.1);
+    let media = MediaSvg { svg, size, baseline };
     let mut cache = svg_cache();
     let bytes: usize = cache.values().map(|m| m.svg.len()).sum();
     if bytes + media.svg.len() > SVG_CACHE_BYTES {
@@ -82,7 +88,10 @@ pub fn math_media(latex: &str, font_size: f32, color: [u8; 3]) -> Option<MediaSv
         ..Default::default()
     };
     let svg = relabel_root_units(&ratex_svg::render_to_svg(&list, &svg));
-    store_svg(key, svg)
+    // The SVG's top is the formula's top; the baseline is one height below it
+    // (the depth hangs under the baseline).
+    let baseline = (list.height * font_size as f64) as f32;
+    store_svg(key, svg, Some(baseline))
 }
 
 /// RaTeX's SVG root labels its box `pt` although the numbers are CSS pixels
@@ -134,7 +143,7 @@ pub fn diagram_media(source: &str) -> Option<MediaSvg> {
         ))
         .ok()?;
     match output {
-        merman::RenderOutput::Svg(Some(svg)) => store_svg(key, svg.svg().to_string()),
+        merman::RenderOutput::Svg(Some(svg)) => store_svg(key, svg.svg().to_string(), None),
         _ => None,
     }
 }

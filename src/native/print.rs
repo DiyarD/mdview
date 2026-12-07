@@ -192,10 +192,20 @@ pub fn print_pdf(
     // `print_scale`.
     let mut media_area = 0.0f32;
     for item in &laid.items {
-        if let Placed::Image(img) = item {
-            if matches!(img.data, super::ImageData::Svg(_)) {
-                media_area += img.w.max(1.0) * print_scale * (img.h.max(1.0) * print_scale);
+        match item {
+            Placed::Image(img) => {
+                if matches!(img.data, super::ImageData::Svg(_)) {
+                    media_area += img.w.max(1.0) * print_scale * (img.h.max(1.0) * print_scale);
+                }
             }
+            // Inline math inside a text run is an image in the PDF too.
+            Placed::Text(t) => {
+                for m in &t.math {
+                    media_area +=
+                        m.width.max(1.0) * print_scale * (m.height.max(1.0) * print_scale);
+                }
+            }
+            _ => {}
         }
     }
     let raster_scale =
@@ -219,7 +229,16 @@ pub fn print_pdf(
         for item in &laid.items {
             match item {
                 Placed::Text(t) if on_page(t.y) => {
-                    draw_text(&mut surface, t, page_top, column_x, &mut fonts, &laid.text);
+                    draw_text(
+                        &mut surface,
+                        t,
+                        page_top,
+                        column_x,
+                        &mut fonts,
+                        &laid.text,
+                        print_scale,
+                        raster_scale,
+                    );
                 }
                 Placed::Rect(r) if on_page(r.y) => {
                     let mut pb = krilla::geom::PathBuilder::new();
@@ -249,6 +268,7 @@ pub fn print_pdf(
                     }
                 }
                 Placed::Image(img) if on_page(img.y) => {
+                    let (x, y) = (img.x - column_x, img.y - page_top);
                     // SVGs rasterize here too: the PDF is a static consumer,
                     // so every media block on the page needs its pixels - at
                     // print resolution, and without touching the screen's
@@ -263,43 +283,14 @@ pub fn print_pdf(
                                 raster_scale,
                             );
                             let Some(p) = super::media::rasterize_at(svg, pw, ph) else {
-                                media_placeholder(
-                                    &mut surface,
-                                    img.x - column_x,
-                                    img.y - page_top,
-                                    img.w,
-                                    img.h,
-                                );
+                                media_placeholder(&mut surface, x, y, img.w, img.h);
                                 continue;
                             };
                             resolved = p;
                             &resolved
                         }
                     };
-                    // tiny-skia stores premultiplied RGBA; PDF images are
-                    // straight alpha.
-                    let mut data = pixmap.data().to_vec();
-                    for px in data.chunks_exact_mut(4) {
-                        let a = px[3] as u32;
-                        if a != 0 && a != 255 {
-                            for k in 0..3 {
-                                px[k] = ((px[k] as u32 * 255 + a / 2) / a).min(255) as u8;
-                            }
-                        }
-                    }
-                    let image = krilla::image::Image::from_rgba8(
-                        data,
-                        pixmap.width(),
-                        pixmap.height(),
-                    );
-                    let Some(size) = krilla::geom::Size::from_wh(img.w, img.h) else {
-                        continue;
-                    };
-                    let (x, y) = (img.x - column_x, img.y - page_top);
-                    // draw_image draws at the current origin, scaled to size.
-                    surface.push_transform(&krilla::geom::Transform::from_translate(x, y));
-                    surface.draw_image(image, size);
-                    surface.pop();
+                    draw_rgba_image(&mut surface, pixmap, x, y, img.w, img.h);
                 }
                 _ => {}
             }
@@ -313,7 +304,8 @@ pub fn print_pdf(
     pdf.finish().unwrap_or_default()
 }
 
-/// Draw one text run's glyphs at their laid-out positions.
+/// Draw one text run's glyphs at their laid-out positions, and the formula
+/// images of its inline math boxes.
 #[allow(clippy::too_many_arguments)]
 fn draw_text(
     surface: &mut Surface<'_>,
@@ -322,6 +314,8 @@ fn draw_text(
     column_x: f32,
     fonts: &mut std::collections::HashMap<u64, Font>,
     text: &str,
+    print_scale: f32,
+    raster_scale: f32,
 ) {
     // What krilla needs to map glyphs back to characters: the indexed source
     // text, or, for a paint-only run (a list marker), the text the layout
@@ -358,18 +352,38 @@ fn draw_text(
                             &mut clusters,
                             &ligatures,
                             run_text,
+                            t,
                             ox,
                             oy,
                             fonts,
                         );
                         next += 1;
                     }
-                    parley::PositionedLayoutItem::InlineBox(_) => {
+                    parley::PositionedLayoutItem::InlineBox(b) => {
                         // An inline box is a glyphless replacement character
                         // in the run's text: consume it so the next run starts
-                        // after it.
-                        if clusters.peek().is_some_and(|c| is_object(c.text_range(), run_text)) {
+                        // after it, and draw the formula it stands for.
+                        if clusters.peek().is_some_and(|c| {
+                            is_object(c.text_range(), run_text)
+                                || (t.paint_text.is_none()
+                                    && t.math.iter().any(|m| m.layout == c.text_range()))
+                        }) {
                             let _ = clusters.next();
+                        }
+                        if let Some(m) = t.math.iter().find(|m| m.id == b.id) {
+                            let (x, y) = (ox + b.x, oy + b.y);
+                            if !draw_svg_image(
+                                surface,
+                                &m.media.svg,
+                                x,
+                                y,
+                                b.width,
+                                b.height,
+                                print_scale,
+                                raster_scale,
+                            ) {
+                                media_placeholder(surface, x, y, b.width, b.height);
+                            }
                         }
                         next += 1;
                     }
@@ -378,6 +392,99 @@ fn draw_text(
             }
         }
     }
+}
+
+/// Draw an SVG as a PDF image XObject at `(x, y)`, `w` x `h` layout units,
+/// rasterized for print. Returns false when it cannot be rasterized.
+fn draw_svg_image(
+    surface: &mut Surface<'_>,
+    svg: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    print_scale: f32,
+    raster_scale: f32,
+) -> bool {
+    let (pw, ph) = print_raster_size(w * print_scale, h * print_scale, raster_scale);
+    let Some(pixmap) = super::media::rasterize_at(svg, pw, ph) else {
+        return false;
+    };
+    draw_rgba_image(surface, &pixmap, x, y, w, h)
+}
+
+/// Draw a rasterized image at `(x, y)`, `w` x `h` layout units. tiny-skia
+/// stores premultiplied RGBA; PDF images are straight alpha.
+fn draw_rgba_image(
+    surface: &mut Surface<'_>,
+    pixmap: &super::Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+) -> bool {
+    let mut data = pixmap.data().to_vec();
+    for px in data.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a != 0 && a != 255 {
+            for k in 0..3 {
+                px[k] = ((px[k] as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    let image = krilla::image::Image::from_rgba8(data, pixmap.width(), pixmap.height());
+    let Some(size) = krilla::geom::Size::from_wh(w, h) else {
+        return false;
+    };
+    // draw_image draws at the current origin, scaled to size.
+    surface.push_transform(&krilla::geom::Transform::from_translate(x, y));
+    surface.draw_image(image, size);
+    surface.pop();
+    true
+}
+
+/// The text range behind each positioned glyph of one glyph-run item, in
+/// visual order: one entry per glyph, the whole cluster's range for each of
+/// its glyphs (a ligature or a mark shares its base's range), mapped into the
+/// copy index when the layout text differs from it.
+fn glyph_text_ranges<'a>(
+    clusters: &mut std::iter::Peekable<impl Iterator<Item = parley::Cluster<'a, crate::native::Brush>>>,
+    style_index: u16,
+    ligatures: &[(usize, std::ops::Range<usize>)],
+    run_text: &str,
+    t: &PlacedText,
+) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    while let Some(cluster) = clusters.peek() {
+        let count = cluster.glyphs().count();
+        if count == 0 {
+            let object = is_object(cluster.text_range(), run_text)
+                || (t.paint_text.is_none()
+                    && t.math.iter().any(|m| m.layout == cluster.text_range()));
+            if object && !ranges.is_empty() {
+                break;
+            }
+            // A glyphless cluster doesn't break a run (parley's rule).
+            let _ = clusters.next();
+            continue;
+        }
+        if cluster.style_index() != style_index {
+            break;
+        }
+        let range = cluster.text_range();
+        let range = ligatures
+            .iter()
+            .find(|(start, _)| *start == range.start)
+            .map(|(_, merged)| merged.clone())
+            .unwrap_or(range);
+        // Inline math: the object character stands for the whole TeX source
+        // in the index. A paint-only run's clusters already index its
+        // painted text.
+        let range = if t.paint_text.is_none() { t.index_range(range) } else { range };
+        ranges.extend(std::iter::repeat_n(range, count));
+        let _ = clusters.next();
+    }
+    ranges
 }
 
 /// Draw one glyph-run item: its glyphs at their laid-out positions, each
@@ -389,36 +496,12 @@ fn draw_glyph_run<'a>(
     clusters: &mut std::iter::Peekable<impl Iterator<Item = parley::Cluster<'a, crate::native::Brush>>>,
     ligatures: &[(usize, std::ops::Range<usize>)],
     run_text: &str,
+    t: &PlacedText,
     ox: f32,
     oy: f32,
     fonts: &mut std::collections::HashMap<u64, Font>,
 ) {
-    // The text behind each positioned glyph, in the same visual order: one
-    // entry per glyph, the whole cluster's range for each of its glyphs (a
-    // ligature or a mark shares its base's range).
-    let mut ranges = Vec::new();
-    while let Some(cluster) = clusters.peek() {
-        let count = cluster.glyphs().count();
-        if count == 0 {
-            if is_object(cluster.text_range(), run_text) && !ranges.is_empty() {
-                break;
-            }
-            // A glyphless cluster doesn't break a run (parley's rule).
-            let _ = clusters.next();
-            continue;
-        }
-        if cluster.style_index() != run.style_index() {
-            break;
-        }
-        let range = cluster.text_range();
-        let range = ligatures
-            .iter()
-            .find(|(start, _)| *start == range.start)
-            .map(|(_, merged)| merged.clone())
-            .unwrap_or(range);
-        ranges.extend(std::iter::repeat_n(range, count));
-        let _ = clusters.next();
-    }
+    let ranges = glyph_text_ranges(clusters, run.style_index(), ligatures, run_text, t);
     let color = run.style().brush.color;
     let font = run.run().font().clone();
     let size = run.run().font_size();
@@ -478,24 +561,26 @@ fn ligature_ranges(
     run: &parley::Run<'_, crate::native::Brush>,
 ) -> Vec<(usize, std::ops::Range<usize>)> {
     let mut out = Vec::new();
-    let mut group: Option<std::ops::Range<usize>> = None;
+    // Open group: its range so far and whether a continuation joined it.
+    let mut group: Option<(std::ops::Range<usize>, bool)> = None;
     for cluster in run.clusters() {
         let range = cluster.text_range();
         if cluster.is_ligature_continuation() {
-            if let Some(group) = group.as_mut() {
+            if let Some((group, merged)) = group.as_mut() {
                 group.end = group.end.max(range.end);
+                *merged = true;
             }
             continue;
         }
-        if let Some(group) = group.take() {
-            if group.end > group.start {
+        if let Some((group, merged)) = group.take() {
+            if merged {
                 out.push((group.start, group));
             }
         }
-        group = Some(range);
+        group = Some((range, false));
     }
-    if let Some(group) = group {
-        if group.end > group.start {
+    if let Some((group, merged)) = group {
+        if merged {
             out.push((group.start, group));
         }
     }
@@ -511,6 +596,102 @@ mod tests {
         let document = Document::parse(md);
         let laid = Engine::new().layout(&document, 718.0, 1.0, None, &crate::native::Theme::light());
         (document, laid)
+    }
+
+    #[test]
+    fn each_cluster_feeds_exactly_one_glyph_run_item() {
+        // One shaped run feeds several glyph-run items (split at style
+        // changes). Each item's glyph count must equal the ranges it
+        // consumed, and no cluster may be left unconsumed: the bug this
+        // guards drew the whole run's glyphs in every item.
+        let (_doc, laid) = laid("plain **bold** plain *italic* plain `code` end\n");
+        let t = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Text(t) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        let run_text = &laid.text[t.range.clone()];
+        let mut items_seen = 0;
+        for line in t.layout.lines() {
+            let items: Vec<_> = line.items().collect();
+            let mut next = 0;
+            for run in line.runs() {
+                let key = run.text_range();
+                let ligatures = ligature_ranges(&run);
+                let mut clusters = run.visual_clusters().peekable();
+                while let Some(item) = items.get(next) {
+                    match item {
+                        parley::PositionedLayoutItem::GlyphRun(g)
+                            if g.run().text_range() == key =>
+                        {
+                            let ranges =
+                                glyph_text_ranges(&mut clusters, g.style_index(), &ligatures, run_text, t);
+                            assert_eq!(ranges.len(), g.positioned_glyphs().count());
+                            items_seen += 1;
+                            next += 1;
+                        }
+                        parley::PositionedLayoutItem::InlineBox(_) => next += 1,
+                        _ => break,
+                    }
+                }
+                assert_eq!(clusters.count(), 0, "clusters left unconsumed in {key:?}");
+            }
+        }
+        assert!(items_seen > 1, "the fixture did not split the run: {items_seen}");
+    }
+
+    #[test]
+    fn a_ligature_glyph_maps_to_every_character_it_stands_for() {
+        // "fi" shapes as one glyph: its text range must cover both
+        // characters, or copying the PDF's text loses one of them
+        // ("five" -> "fve", Kurdish lam-alef -> alef).
+        let (_doc, laid) = laid("five office\n");
+        let t = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Text(t) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        let mut checked = 0;
+        for line in t.layout.lines() {
+            for run in line.runs() {
+                for (start, merged) in ligature_ranges(&run) {
+                    assert_eq!(merged.start, start);
+                    assert!(merged.end > start + 1, "ligature covers one char: {merged:?}");
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0, "no ligature shaped");
+    }
+
+    #[test]
+    fn inline_math_is_an_image_in_the_pdf() {
+        let document = Document::parse("a $x^2 + y$ b\n");
+        let theme = crate::native::Theme::light();
+        let pdf = print_pdf(&document, PAPER_A4, None, &theme);
+        let laid = Engine::new().layout(&document, 718.0, 1.0, None, &theme);
+        let m = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Text(t) => t.math.first(),
+                _ => None,
+            })
+            .expect("inline math was laid out");
+        // The box draws at the print stylesheet's size, like display math.
+        let want = print_raster_size(
+            m.width * PRINT_FONT_PX / BODY,
+            m.height * PRINT_FONT_PX / BODY,
+            PRINT_RASTER_SCALE,
+        );
+        let dims = image_xobject_dims(&pdf);
+        assert!(dims.contains(&want), "no {want:?} XObject in {dims:?}");
     }
 
     #[test]
@@ -745,3 +926,5 @@ mod tests {
         }
     }
 }
+
+
