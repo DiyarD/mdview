@@ -173,7 +173,10 @@ fn svg_size(svg: &str) -> Option<(f32, f32)> {
 /// The retained bytes are bounded by [`RASTER_CACHE_BYTES`], not by what is
 /// on screen: the cache keeps recently rasterized media from other tabs and
 /// scroll positions too. Eviction is FIFO, which is enough for a cache whose
-/// entries are cheap to re-render deterministically.
+/// entries are cheap to re-render deterministically. One deliberate exception:
+/// an image larger than the whole budget is kept as the only entry (see
+/// [`RasterCache::insert_with_budget`]), so the bound is "the budget, or one
+/// image that exceeds it alone".
 #[derive(Default)]
 struct RasterCache {
     map: std::collections::HashMap<(u64, u32, u32), std::sync::Arc<Pixmap>>,
@@ -376,6 +379,9 @@ mod tests {
         assert!(cache.get(&(4, 1, 1)).is_some(), "an oversized entry was dropped");
         assert_eq!(cache.map.len(), 1, "an oversized entry must not share the cache");
         assert!(cache.get(&(2, 1, 1)).is_none() && cache.get(&(3, 1, 1)).is_none());
+        // The deliberate exception to the bound: one image too large for the
+        // budget stays as the only entry, exactly its own size.
+        assert_eq!(cache.bytes, 100 * 4, "the oversized entry's bytes are not exact");
     }
 
     #[test]

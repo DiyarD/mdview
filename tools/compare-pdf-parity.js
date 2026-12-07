@@ -68,9 +68,10 @@ const DELTAS = {
 
 // Extraction sees native's unordered list marker but not Chromium's: both
 // paint the dot (verified in rendered pixels), Chromium's has no text layer.
-// Stripped from the native side only, so a marker appearing in Chromium's
-// text would still fail.
-const stripMarkers = (text) => text.replace(/•/g, "");
+// Applied to the native side only - a marker in Chromium's text must still
+// fail - and not at all when the source itself contains a literal bullet,
+// which is content on both sides.
+const stripMarkers = (text, source) => (source.includes("•") ? text : text.replace(/•/g, ""));
 
 // poppler inserts bidi format controls into its UTF-8 output to make the
 // text reorderable; they are the extractor's, not the document's (the
@@ -78,7 +79,8 @@ const stripMarkers = (text) => text.replace(/•/g, "");
 // differ whenever a page boundary moves.
 const stripBidiControls = (text) => text.replace(/[\u202a-\u202e\u2066-\u2069]/g, "");
 
-const normalize = (text) => stripBidiControls(stripMarkers(text));
+const normalizeChrome = (text) => stripBidiControls(text);
+const normalizeNative = (text, source) => stripBidiControls(stripMarkers(text, source));
 
 function pdftotext(file) {
   // `-raw`: the text in content-stream order. The default mode re-sorts text
@@ -169,6 +171,19 @@ async function chromePdf(mdPath, mdText, mdDir, work) {
       if (!(await waitForRender(tab.send, 25000))) throw new Error("page never rendered");
       await sleep(1500);
       await waitForEnhancements(tab.send);
+      // The prose Chromium actually laid out, with math and diagrams marked:
+      // after enhancement their text is KaTeX/Mermaid output, which the
+      // native PDF replaces with images. The NUL separates the prose runs on
+      // either side of an inline formula, so each run can be required
+      // verbatim in BOTH PDFs (see the containment check).
+      const { result } = await tab.send("Runtime.evaluate", {
+        returnByValue: true,
+        expression: `(() => {
+          const body = document.querySelector('.markdown-body').cloneNode(true);
+          body.querySelectorAll('.math, .mermaid, .katex, .katex-display').forEach((n) => n.replaceWith('\\uE000'));
+          return body.innerText;
+        })()`,
+      });
       const { data } = await tab.send("Page.printToPDF", {
         printBackground: true,
         preferCSSPageSize: true,
@@ -176,7 +191,7 @@ async function chromePdf(mdPath, mdText, mdDir, work) {
       });
       const file = path.join(work, "chrome.pdf");
       fs.writeFileSync(file, Buffer.from(data, "base64"));
-      return file;
+      return { file, prose: result.value };
     } finally {
       ws.close();
     }
@@ -213,10 +228,13 @@ async function compare(fixture) {
   console.log(`\n=== ${name} (${hasMedia ? "containment" : "exact"} text) ===`);
 
   const chromeFile = await chromePdf(mdPath, mdText, mdDir, work);
+  const chromeProse = chromeFile.prose;
+  if (process.env.MDVIEW_PDF_DEBUG) fs.writeFileSync(path.join(work, "prose.txt"), chromeProse);
+  const chromePdfFile = chromeFile.file;
   const nativeFile = nativePdf(mdPath, work);
-  const chromeInfo = pdfinfo(chromeFile);
+  const chromeInfo = pdfinfo(chromePdfFile);
   const nativeInfo = pdfinfo(nativeFile);
-  const chromePages = pdftotext(chromeFile);
+  const chromePages = pdftotext(chromePdfFile);
   const nativePages = pdftotext(nativeFile);
 
   const problems = [];
@@ -227,11 +245,23 @@ async function compare(fixture) {
   if (chromeInfo.pages !== nativeInfo.pages) {
     problems.push(`page count: chrome ${chromeInfo.pages}, native ${nativeInfo.pages}`);
   }
-  if (chromeInfo.size && nativeInfo.size) {
-    const [cw, ch] = chromeInfo.size;
+  // A4 is 210 x 297 mm = 595.276 x 841.89 pt. The native export is asserted
+  // exactly; Chromium's paper is its own conversion.
+  const A4 = [595.276, 841.89];
+  if (nativeInfo.size) {
     const [nw, nh] = nativeInfo.size;
-    if (Math.abs(cw - nw) > 1 || Math.abs(ch - nh) > 1) {
-      problems.push(`page size: chrome ${cw}x${ch} pt, native ${nw}x${nh} pt`);
+    if (Math.abs(nw - A4[0]) > 0.05 || Math.abs(nh - A4[1]) > 0.05) {
+      problems.push(`native page is not A4: ${nw}x${nh} pt`);
+    }
+  }
+  if (chromeInfo.size) {
+    const [cw, ch] = chromeInfo.size;
+    // Measured: Chrome snaps the paper to whole 1/300-inch units - 594.96 pt
+    // is 2479 and 841.92 pt is 3508 of them, where exact A4 would be
+    // 2480.3 x 3507.9. That rounding is Chrome's print pipeline, not the
+    // document's, so it is bounded rather than matched.
+    if (Math.abs(cw - A4[0]) > 0.5 || Math.abs(ch - A4[1]) > 0.5) {
+      problems.push(`chrome page is not ~A4: ${cw}x${ch} pt`);
     }
   }
 
@@ -265,12 +295,67 @@ async function compare(fixture) {
     // subsequence of Chromium's text for the document as a whole. Same
     // normalizations as the prose comparison: the marker delta and poppler's
     // bidi controls are extraction artifacts, not content.
-    const miss = subsequenceAt(normalize(chromeAll), normalize(nativeAll));
+    const miss = subsequenceAt(normalizeChrome(chromeAll), normalizeNative(nativeAll, mdText));
     if (miss) {
       problems.push(
         `native text diverges from Chromium at ${JSON.stringify(miss.missing)} ` +
           `(offset ${miss.at}); context: ${JSON.stringify(miss.context)}`
       );
+    }
+    // Every prose run Chromium laid out (the text between formulas, split by
+    // the marker above) must appear in BOTH PDFs. A plain subsequence check
+    // would accept a document that silently dropped a whole section, and a
+    // plain containment fails because a PDF's content stream is painting
+    // order, not document order: Chromium draws some formula text between two
+    // halves of one prose run. So each run is aligned allowing insertions in
+    // the PDF text only: every 24-character stretch of a run must be found
+    // contiguously, in order, and no run text may be skipped. Runs are
+    // matched squashed and case-insensitively (the stylesheet uppercases
+    // table headers), and the fixture's documented deltas are applied to the
+    // native side.
+    const deltas = DELTAS[name] || [];
+    const nativeLine = (line) =>
+      deltas.reduce((t, [inChrome, inNative]) => t.split(inChrome).join(inNative), line);
+    const runs = chromeProse
+      .split("\uE000")
+      .map((line) => squash(line).toLowerCase())
+      .filter((line) => line.length >= 4);
+    // The first stretch of `run` that cannot be placed in `hay`, or null.
+    // Greedy: match forward while equal, and on a mismatch jump to the next
+    // occurrence of the following chunk (insertion in the hay).
+    const unplaced = (hay, run, chunk = 24) => {
+      let at = hay.indexOf(run.slice(0, Math.min(chunk, run.length)));
+      if (at < 0) return run.slice(0, chunk);
+      let n = 0;
+      while (n < run.length) {
+        while (n < run.length && at < hay.length && hay[at] === run[n]) {
+          at++;
+          n++;
+        }
+        if (n >= run.length) break;
+        const next = run.slice(n, n + chunk);
+        const found = hay.indexOf(next, at);
+        if (found < 0) return next;
+        at = found;
+      }
+      return null;
+    };
+    const chromeNorm = normalizeChrome(chromeAll).toLowerCase();
+    const nativeNorm = normalizeNative(nativeAll, mdText).toLowerCase();
+    for (const [side, hay, pieces] of [
+      ["chrome", chromeNorm, runs],
+      ["native", nativeNorm, runs.map((r) => squash(nativeLine(r)).toLowerCase())],
+    ]) {
+      for (const run of pieces) {
+        const miss = unplaced(hay, run);
+        if (miss !== null) {
+          problems.push(
+            `prose missing from the ${side} PDF at ${JSON.stringify(miss)} in run ` +
+              JSON.stringify(run.slice(0, 60))
+          );
+          break;
+        }
+      }
     }
   } else {
     // Prose: the whole document must carry exactly the same characters.
@@ -279,8 +364,8 @@ async function compare(fixture) {
     // page boundary to drift (it follows font metrics, which differ between
     // the two engines' fallback faces), while page count and total content
     // stay exact. A per-page shift is reported, not silently accepted.
-    let chromeText = normalize(chromeAll);
-    let nativeText = normalize(nativeAll);
+    let chromeText = normalizeChrome(chromeAll);
+    let nativeText = normalizeNative(nativeAll, mdText);
     for (const [inChrome, inNative] of DELTAS[name] || []) {
       for (const [side, s] of [["chrome", inChrome], ["native", inNative]]) {
         const text = side === "chrome" ? chromeText : nativeText;
@@ -301,17 +386,24 @@ async function compare(fixture) {
           `    native …${JSON.stringify(nativeText.slice(Math.max(0, k - 50), k + 70))}`
       );
     } else if (chromePages.length === nativePages.length) {
-      // Same content, different page assignment: report where it starts.
+      // Same content, different page assignment: report every page that
+      // differs and the running offset between the two paginations.
       const deltas = (DELTAS[name] || []).flat();
-      const perPage = (page) =>
-        deltas.reduce((t, s) => t.split(s).join(""), normalize(page));
+      const perPage = (page, native) => {
+        let t = native ? normalizeNative(page, mdText) : normalizeChrome(page);
+        for (const s of deltas) t = t.split(s).join("");
+        return squash(t);
+      };
+      let offset = 0;
       for (let i = 0; i < chromePages.length; i++) {
-        if (perPage(chromePages[i]) !== perPage(nativePages[i])) {
+        const c = perPage(chromePages[i], false);
+        const n = perPage(nativePages[i], true);
+        offset += n.length - c.length;
+        if (c !== n) {
           console.log(
-            `  note page boundary drift: page ${i + 1} differs ` +
-              `(chrome ${perPage(chromePages[i]).length} chars, native ${perPage(nativePages[i]).length})`
+            `  note page ${i + 1}: chrome ${c.length} chars, native ${n.length} ` +
+              `(cumulative native offset ${offset >= 0 ? "+" : ""}${offset})`
           );
-          break;
         }
       }
     }

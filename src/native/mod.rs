@@ -5426,6 +5426,43 @@ mod tests {
     }
 
     #[test]
+    fn thai_breaks_at_word_boundaries() {
+        // ICU4X's complex-script dictionaries (parley's `complex-scripts`
+        // feature) are what let a Thai line break between words; without them
+        // the segmenter logs "No segmentation model" and cuts mid-word, as
+        // this test's sentinels catch. The text has no spaces, so every break
+        // is a dictionary decision.
+        let md = "ภาษาไทยไม่มีช่องว่างระหว่างคำดังนั้นการตัดบรรทัดต้องอาศัยการแบ่งคำที่ถูกต้อง";
+        // Common Thai words that must never straddle a line boundary.
+        const WORDS: &[&str] = &["ระหว่าง", "บรรทัด", "ช่องว่าง", "ถูกต้อง"];
+        let theme = Theme::light();
+        // Narrow enough to wrap many times (the layout clamps its column to
+        // 160 px, so the exact width is not the knob).
+        let laid = Engine::new().layout(&Document::parse(md), 160.0, 1.0, None, &theme);
+        let t = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Text(t) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        // Every line boundary as an offset into the paragraph's text.
+        let bounds: Vec<usize> = t.layout.lines().map(|l| l.text_range().end).collect();
+        assert!(bounds.len() > 3, "the fixture did not wrap: {bounds:?}");
+        for bound in bounds {
+            for word in WORDS {
+                for (at, _) in md.match_indices(word) {
+                    assert!(
+                        bound <= at || bound >= at + word.len(),
+                        "line break at {bound} splits {word:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn block_geometry_is_ordered_and_complete() {
         let laid = laid(800.0);
         assert_eq!(laid.blocks.len(), fixture_document().blocks.len());

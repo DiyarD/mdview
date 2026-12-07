@@ -45,7 +45,10 @@ windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "W
 # Phase 4 native reading renderer (behind the `native` feature): pure-Rust text
 # layout, CPU raster and window presentation. None of it is in the default
 # build while the WebView path is still the shipping one.
-parley = { version = "0.14", optional = true }
+# `complex-scripts`: ICU4X dictionaries for Thai/Lao/Khmer/Myanmar and
+# Han/Kana word and line breaking - without them a Thai line breaks inside a
+# word (icu_segmenter logs "No segmentation model for complex script").
+parley = { version = "0.14", optional = true, features = ["complex-scripts"] }
 tiny-skia = { version = "0.12", optional = true }
 softbuffer = { version = "0.4", optional = true }
 # Glyph outlines for the native renderer come from the same skrifa copy parley
