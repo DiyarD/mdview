@@ -177,6 +177,8 @@ pub fn print_pdf(
     // is a DPI factor, never below 1, so the ratio lives in the width.)
     let print_scale = PRINT_FONT_PX / BODY;
     let mut engine = Engine::new();
+    // Absolute CSS lengths must stay physical under the print font scale.
+    engine.set_print_scale(print_scale);
     let laid = engine.layout(document, content_w / print_scale, 1.0, base, theme);
     let pages = paginate(document, &laid, (paper.1 - top - bottom) / print_scale);
     // `.page{ padding:0 }` in print: the reading column starts at the page

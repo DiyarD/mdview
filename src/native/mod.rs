@@ -482,6 +482,15 @@ pub struct Engine {
     layout_cx: LayoutContext<Brush>,
     /// DPI factor of the current layout; set by `layout`.
     scale: f32,
+    /// Ratio between screen layout units and the drawn size of a print job:
+    /// 1 normally, `PRINT_FONT_PX / BODY` when laying out for the PDF. The
+    /// drawing is shrunk by it to fit the 11pt print stylesheet, so absolute
+    /// CSS lengths (which are physical) are enlarged by its inverse.
+    print_scale: f32,
+    /// Round shaped metrics to whole layout pixels. True for the screen;
+    /// print turns it off so a line box splits its leading exactly as CSS
+    /// says (half above, half below) instead of flooring the ascent.
+    quantize: bool,
 }
 
 // The app's own CSS stacks, verbatim: parley parses a CSS family list, so the
@@ -566,6 +575,8 @@ impl Engine {
             font_cx: font_context(),
             layout_cx: LayoutContext::new(),
             scale: 1.0,
+            print_scale: 1.0,
+            quantize: true,
         }
     }
 
@@ -573,6 +584,14 @@ impl Engine {
     /// strip paints its own chrome through a bare engine).
     pub fn set_scale(&mut self, scale: f32) {
         self.scale = scale.max(1.0);
+    }
+
+    /// Lay out for a print job drawn at `print_scale`: absolute CSS lengths
+    /// are enlarged by its inverse (see [`Engine::print_scale`]) and metrics
+    /// stop being quantized, since the sheet is not a pixel grid.
+    pub fn set_print_scale(&mut self, print_scale: f32) {
+        self.print_scale = print_scale;
+        self.quantize = false;
     }
 
     /// Lay the whole document out at `width` physical pixels for a display
@@ -588,6 +607,7 @@ impl Engine {
     ) -> LaidOut {
         let scale = scale.max(1.0);
         self.scale = scale;
+        let abs = scale / self.print_scale;
         let mut cursor = Cursor {
             engine: self,
             out: LaidOut::default(),
@@ -596,6 +616,7 @@ impl Engine {
             theme,
             indent: 0.0,
             scale,
+            abs,
             base,
             quote: 0,
             footnotes: footnote_numbers(document),
@@ -701,7 +722,7 @@ impl Engine {
     ) -> Layout<Brush> {
         let mut builder = self
             .layout_cx
-            .ranged_builder(&mut self.font_cx, text, self.scale, true);
+            .ranged_builder(&mut self.font_cx, text, self.scale, self.quantize);
         builder.set_base_direction(base);
         builder.push_default(StyleProperty::FontFamily(FontFamily::Source(family.into())));
         builder.push_default(StyleProperty::FontSize(base_size));
@@ -1040,6 +1061,9 @@ struct Cursor<'a> {
     /// DPI factor: font sizes go through parley's scale, fixed spacings are
     /// multiplied here.
     scale: f32,
+    /// Absolute-length factor: `scale` normally, `scale / print_scale` for a
+    /// print layout, where a CSS px must stay a physical 1/96 inch.
+    abs: f32,
     /// Document base (directory or URL) for resolving relative media refs.
     base: Option<&'a str>,
     /// Blockquote nesting, for the inherited quote typography.
@@ -1343,6 +1367,44 @@ impl<'a> Cursor<'a> {
         self.text_block(text, x, width, size, family, brush, styles, line_height, false)
     }
 
+    /// The width `text-wrap:balance` picks: the narrowest width that keeps the
+    /// line count the available width gives, so the lines come out even. Like
+    /// Chromium, only for blocks of at most six lines. Break positions are
+    /// discrete, so any width inside the threshold interval gives the same
+    /// lines; the caller draws at the returned width.
+    #[allow(clippy::too_many_arguments)]
+    fn balanced_width(
+        &mut self,
+        text: &str,
+        width: f32,
+        size: f32,
+        family: &str,
+        brush: Brush,
+        styles: &[StyleRun],
+        line_height: f32,
+    ) -> f32 {
+        let count = |engine: &mut Engine, w| {
+            engine
+                .text_layout(text, w, size, family, brush, styles, line_height)
+                .lines()
+                .count()
+        };
+        let lines = count(self.engine, width);
+        if lines <= 1 || lines > 6 {
+            return width;
+        }
+        let (mut lo, mut hi) = (1.0f32, width);
+        for _ in 0..24 {
+            let mid = (lo + hi) / 2.0;
+            if count(self.engine, mid) <= lines {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        hi
+    }
+
     /// A paragraph-level run: its separator is a blank line, as Chromium
     /// copies block boundaries. `last` is true for a run followed by another
     /// block (headings, paragraphs).
@@ -1487,12 +1549,13 @@ impl<'a> Cursor<'a> {
             // Tight-list content is written without a <p>: no margin.
             Block::Inline(_) => (0.0, 0.0),
             // pre{ margin:0 0 1.4em } -- but a mermaid fence is replaced by a
-            // plain <div class="mermaid">, which has no margin at all.
+            // plain <div class="mermaid">, which has no margin at all. The em
+            // is the pre's own, at `font-size:84%`.
             Block::CodeBlock(code) => {
                 if is_mermaid(code) {
                     (0.0, 0.0)
                 } else {
-                    (0.0, 1.4 * body)
+                    (0.0, 1.4 * BODY * 0.84 * s)
                 }
             }
             // blockquote{ margin:0 0 1.4em } at its own 1.05em font size.
@@ -1519,6 +1582,9 @@ impl<'a> Cursor<'a> {
     fn block(&mut self, block: &Block, depth: usize) -> f32 {
         let theme = *self.theme;
         let s = self.scale;
+        // Absolute CSS lengths (px padding, borders, radii): physical on
+        // paper, so they don't shrink with the print font scale.
+        let abs = self.abs;
         let left = self.indent;
         let width = (self.width - left).max(80.0 * s);
         let (mut mt, mb) = self.css_margins(block);
@@ -1554,15 +1620,15 @@ impl<'a> Cursor<'a> {
             Block::Paragraph(inlines) => self.paragraph(inlines, true),
             Block::Inline(inlines) => self.paragraph(inlines, false),
             Block::CodeBlock(code) => {
-                let pad = 18.0 * s;
-                let pad_x = 20.0 * s;
+                let pad = 18.0 * abs;
+                let pad_x = 20.0 * abs;
                 let text = code.chunks.concat();
                 let mut layouts = Vec::new();
                 let mut total = 0.0f32;
                 for line in text.lines() {
                     let layout = self.engine.text_layout(
                         line,
-                        width - pad_x * 2.0,
+                        width - (pad_x + abs) * 2.0,
                         13.86,
                         MONO,
                         color(theme.fg),
@@ -1573,13 +1639,13 @@ impl<'a> Cursor<'a> {
                     layouts.push((line.to_string(), layout));
                 }
                 // `pre{ border:1px solid var(--border); padding:18px 20px }`
-                let h = total.max(18.2 * s) + pad * 2.0 + 2.0 * s;
-                self.rect(left, self.y, width, h, [theme.border[0], theme.border[1], theme.border[2], 255], 10.0 * s);
-                self.rect(left + s, self.y + s, width - 2.0 * s, h - 2.0 * s, [theme.pre_bg[0], theme.pre_bg[1], theme.pre_bg[2], 255], 9.0 * s);
-                let mut inner_y = self.y + pad + s;
+                let h = total.max(18.2 * s) + pad * 2.0 + 2.0 * abs;
+                self.rect(left, self.y, width, h, [theme.border[0], theme.border[1], theme.border[2], 255], 10.0 * abs);
+                self.rect(left + abs, self.y + abs, width - 2.0 * abs, h - 2.0 * abs, [theme.pre_bg[0], theme.pre_bg[1], theme.pre_bg[2], 255], 9.0 * abs);
+                let mut inner_y = self.y + pad + abs;
                 for (line, layout) in layouts {
                     let lh = layout.height();
-                    self.text_item(left + pad_x, inner_y, layout, &line);
+                    self.text_item(left + abs + pad_x, inner_y, layout, &line);
                     inner_y += lh;
                 }
                 self.y += h;
@@ -1593,7 +1659,7 @@ impl<'a> Cursor<'a> {
                 // font-size:1.05em; border-left:2px }` - every em resolves
                 // against the quote's own 1.05em font, not the body's.
                 let quote = BODY * 1.05;
-                let bar = 2.0 * s;
+                let bar = 2.0 * abs;
                 let pad_top = 0.2 * quote * s;
                 let pad_bottom = 0.2 * quote * s;
                 let pad_left = 1.1 * quote * s;
@@ -1697,15 +1763,16 @@ impl<'a> Cursor<'a> {
             Block::MetadataBlock { .. } => {}
             Block::Rule => {
                 // `hr{ height:1px; margin:2.6em auto }` - the margins are in
-                // the table; the rule itself is a 1px line.
+                // the table; the rule itself is a 1px-tall box.
                 self.line(
                     left,
                     self.y,
                     left + width,
                     self.y,
-                    s.max(1.0),
+                    abs.max(1.0),
                     [theme.border[0], theme.border[1], theme.border[2], 255],
                 );
+                self.y += abs;
             }
             Block::DisplayMath(text) => {
                 // `.katex-display{ margin:1em 0; text-align:center }` sits
@@ -1816,26 +1883,26 @@ impl<'a> Cursor<'a> {
     /// A checkbox input: a rounded box, filled with the accent and ticked
     /// when done. Advances the indent past the box, like the input's width.
     fn checkbox(&mut self, done: bool) {
-        let s = self.scale;
+        let abs = self.abs;
         let theme = *self.theme;
-        let size = 13.0 * s;
-        let y = self.y + (BODY * LINE * s - size) / 2.0;
+        let size = 13.0 * abs;
+        let y = self.y + (BODY * LINE * self.scale - size) / 2.0;
         let border = [theme.quote_bar[0], theme.quote_bar[1], theme.quote_bar[2], 255];
-        self.rect(self.indent, y, size, size, border, 3.0 * s);
+        self.rect(self.indent, y, size, size, border, 3.0 * abs);
         if done {
             let fill = [theme.accent[0], theme.accent[1], theme.accent[2], 255];
-            self.rect(self.indent + s, y + s, size - 2.0 * s, size - 2.0 * s, fill, 2.0 * s);
+            self.rect(self.indent + abs, y + abs, size - 2.0 * abs, size - 2.0 * abs, fill, 2.0 * abs);
             // The tick: two strokes inside the box.
             let (x0, x1, x2) = (
-                self.indent + 3.0 * s,
-                self.indent + 5.5 * s,
-                self.indent + 10.0 * s,
+                self.indent + 3.0 * abs,
+                self.indent + 5.5 * abs,
+                self.indent + 10.0 * abs,
             );
-            let (y1, y2) = (y + size / 2.0, y + size - 4.0 * s);
-            self.line(x0, y1, x1, y2, 1.6 * s, [255, 255, 255, 255]);
-            self.line(x1, y2, x2, y + 4.0 * s, 1.6 * s, [255, 255, 255, 255]);
+            let (y1, y2) = (y + size / 2.0, y + size - 4.0 * abs);
+            self.line(x0, y1, x1, y2, 1.6 * abs, [255, 255, 255, 255]);
+            self.line(x1, y2, x2, y + 4.0 * abs, 1.6 * abs, [255, 255, 255, 255]);
         }
-        self.indent += size + 6.0 * s;
+        self.indent += size + 6.0 * abs;
     }
 
     fn text_run(&mut self, inlines: &[Inline], para: bool) {
@@ -1901,10 +1968,12 @@ impl<'a> Cursor<'a> {
             return;
         };
         let max_w = (self.width - self.indent).max(40.0);
-        // Image pixels are CSS pixels: at 2x DPI the same image is twice as
-        // many physical pixels, exactly like the browser.
-        let natural_w = pixmap.width() as f32 * s;
-        let natural_h = pixmap.height() as f32 * s;
+        // Image pixels are CSS pixels - a physical unit - so they follow the
+        // absolute-length factor: twice as many device pixels at 2x DPI on
+        // screen, and unchanged in physical size under the print font scale.
+        let abs = self.abs;
+        let natural_w = pixmap.width() as f32 * abs;
+        let natural_h = pixmap.height() as f32 * abs;
         let w = natural_w.min(max_w);
         let h = natural_h * w / natural_w.max(1.0);
         let pixmap = fit_image(pixmap, w, h);
@@ -1941,8 +2010,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn heading(&mut self, heading: &Heading, left: f32, width: f32, _depth: usize) {
-        let size = heading_size(heading.level);
-        let flat = FlatInline::from_inlines(&heading.inlines, accent(*self.theme), &self.footnotes);
+        let size = heading_size(heading.level);        let flat = FlatInline::from_inlines(&heading.inlines, accent(*self.theme), &self.footnotes);
         let brush = if matches!(heading.level, pulldown_cmark::HeadingLevel::H6) {
             color(self.theme.quote)
         } else {
@@ -1950,6 +2018,8 @@ impl<'a> Cursor<'a> {
         };
         let mut styles = flat.styles.clone();
         styles.push(StyleRun::new(0..flat.text.len(), InlineStyle::Strong));
+        // `text-wrap:balance` on headings.
+        let width = self.balanced_width(&flat.text, width, size, SERIF, brush, &styles, 1.22);
         let h = self.text(&flat.text, left, width, size, SERIF, brush, &styles, 1.22);
         self.y += h;
         // h1/h2 carry a hairline rule in the app's stylesheet.
@@ -1966,9 +2036,11 @@ impl<'a> Cursor<'a> {
             self.y,
             left + width,
             self.y,
-            s.max(1.0),
+            self.abs.max(1.0),
             [theme.border[0], theme.border[1], theme.border[2], 255],
         );
+        // The hairline is the heading's border-bottom: part of its box.
+        self.y += self.abs;
     }
 
     /// A rendered media block (math or diagram): an image with its source in
@@ -2123,13 +2195,13 @@ impl<'a> Cursor<'a> {
 
     fn table(&mut self, table: &TableBlock, left: f32, width: f32) {
         let theme = *self.theme;
-        let s = self.scale;
+        let abs = self.abs;
         let columns = table
             .head
             .len()
             .max(table.rows.iter().map(|r| r.len()).max().unwrap_or(0))
             .max(1);
-        let pad = 16.0 * s;
+        let pad = 16.0 * abs;
         let body_size = 16.5 * 0.86;
         // `thead th{ font-size:.8em }`
         let head_size = body_size * 0.8;
@@ -2170,7 +2242,7 @@ impl<'a> Cursor<'a> {
         } else {
             natural
                 .iter()
-                .map(|w| (w * width / total).max(40.0 * s))
+                .map(|w| (w * width / total).max(40.0 * abs))
                 .collect()
         };
         // The width each cell wraps at: the column's text room, except that
@@ -2200,23 +2272,23 @@ impl<'a> Cursor<'a> {
             .collect();
         // Every row carries a 1px bottom border except the table's last row.
         let row_count = body_hs.len() + 1;
-        let borders = (row_count - 1) as f32 * s;
+        let borders = (row_count - 1) as f32 * abs;
         let inner: f32 = head_h + body_hs.iter().sum::<f32>() + borders;
         let border_color = [theme.border[0], theme.border[1], theme.border[2], 255];
         let card = [theme.card[0], theme.card[1], theme.card[2], 255];
-        self.rect(x, self.y, table_w, inner + 2.0 * s, border_color, 10.0 * s);
-        self.rect(x + s, self.y + s, table_w - 2.0 * s, inner, card, 9.0 * s);
-        self.y += s;
+        self.rect(x, self.y, table_w, inner + 2.0 * abs, border_color, 10.0 * abs);
+        self.rect(x + abs, self.y + abs, table_w - 2.0 * abs, inner, card, 9.0 * abs);
+        self.y += abs;
         self.table_row(&table.head, x, &widths, &wrap, &table.alignments, pad, true);
         self.line(
             x,
             self.y,
             x + table_w,
             self.y,
-            s.max(1.0),
+            abs.max(1.0),
             [theme.tbl_head_line[0], theme.tbl_head_line[1], theme.tbl_head_line[2], 255],
         );
-        self.y += s;
+        self.y += abs;
         for (i, row) in table.rows.iter().enumerate() {
             let h = body_hs[i];
             if i % 2 == 1 {
@@ -2231,11 +2303,11 @@ impl<'a> Cursor<'a> {
             }
             self.table_row(row, x, &widths, &wrap, &table.alignments, pad, false);
             if i + 1 < table.rows.len() {
-                self.line(x, self.y, x + table_w, self.y, s.max(1.0), border_color);
-                self.y += s;
+                self.line(x, self.y, x + table_w, self.y, abs.max(1.0), border_color);
+                self.y += abs;
             }
         }
-        self.y += s;
+        self.y += abs;
     }
 
     /// One cell's max-content text width, capped like
@@ -2286,7 +2358,7 @@ impl<'a> Cursor<'a> {
             );
             // `th,td{ padding:9px 16px }`; the line box keeps the cell font's
             // strut even when the only inline is smaller (e.g. code).
-            h = h.max(strut_height(&layout, size * 1.68) + 18.0 * s);
+            h = h.max(strut_height(&layout, size * 1.68) + 18.0 * self.abs);
         }
         h
     }
@@ -2341,8 +2413,8 @@ impl<'a> Cursor<'a> {
             );
             let size = if header { 16.5 * 0.86 * 0.8 } else { 16.5 * 0.86 };
             let h = strut_height(&layout, size * 1.68);
-            row_h = row_h.max(h + 18.0 * s);
-            let y = top + 9.0 * s;
+            row_h = row_h.max(h + 18.0 * self.abs);
+            let y = top + 9.0 * self.abs;
             if non_empty.contains(&i) {
                 if non_empty.first().copied() != Some(i) {
                     // The tab between cells is a separator, not owned text.
@@ -2352,7 +2424,7 @@ impl<'a> Cursor<'a> {
                 // offset-preserving, so cluster ranges still map 1:1 and copy
                 // yields the source casing; the painted text is the uppercase
                 // the layout drew, which the PDF uses for its glyph mapping.
-                self.text_item_display(x + pad, y, layout, &flat.text, &text, "");
+                self.text_item_display(x + self.abs + pad, y, layout, &flat.text, &text, "");
                 if Some(i) == last {
                     // The row terminator belongs to the row, not the cell:
                     // a triple click on a cell copies the cell text only.
@@ -2360,7 +2432,7 @@ impl<'a> Cursor<'a> {
                 }
             } else {
                 // An empty cell is still hit-testable, but copies nothing.
-                self.text_item_with(x + pad, y, layout, "", "");
+                self.text_item_with(x + self.abs + pad, y, layout, "", "");
             }
             x += col_w;
         }

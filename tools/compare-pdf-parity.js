@@ -112,6 +112,95 @@ function imageXObjects(file) {
   return (hay.match(/\/Subtype\/Image/g) || []).length;
 }
 
+// Per-word boxes with pdftotext's -bbox mode: one list of words per page.
+function wordBoxes(file) {
+  const out = execFileSync("pdftotext", ["-bbox", "-enc", "UTF-8", file, "-"], {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const pages = [];
+  let page = null;
+  const re =
+    /<page width="([\d.]+)" height="([\d.]+)">|<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">([^<]*)<\/word>/g;
+  for (const m of out.matchAll(re)) {
+    if (m[1]) {
+      page = { words: [] };
+      pages.push(page);
+    } else if (page) {
+      page.words.push({ x: +m[3], y: +m[4], x2: +m[5], y2: +m[6], t: m[7] });
+    }
+  }
+  return pages;
+}
+
+// Vertical and horizontal disagreement between the two PDFs' word positions:
+// words are aligned by their text on each page (a page count mismatch is
+// already a failure), with a two-pointer walk that follows the nearer next
+// match so a repeated word cannot skip a whole stretch. Only pairs within
+// 20 pt vertically count - a page-boundary shift pairs unrelated words, and
+// those are reported by the page-drift note instead.
+function positionDelta(chromeFile, nativeFile) {
+  const chrome = wordBoxes(chromeFile);
+  const native = wordBoxes(nativeFile);
+  const dy = [];
+  const dx = [];
+  // The worst pairs, for a useful failure message: a word paired with its
+  // neighbour a line away is an alignment artefact, a whole block offset is
+  // a real layout difference.
+  const pairs = [];
+  const note = (p, a, b) => {
+    pairs.push({ p, t: b.t, cy: a.y, ny: b.y, d: b.y - a.y });
+  };
+  for (let p = 0; p < Math.min(chrome.length, native.length); p++) {
+    const a = chrome[p].words;
+    const b = native[p].words;
+    let i = 0;
+    let j = 0;
+    while (i < a.length && j < b.length) {
+      if (a[i].t === b[j].t) {
+        const d = b[j].y - a[i].y;
+        if (Math.abs(d) < 20) {
+          dy.push(d);
+          dx.push(b[j].x - a[i].x);
+        }
+        note(p, a[i], b[j]);
+        i++;
+        j++;
+        continue;
+      }
+      // Next occurrence of each side's current word in the other list.
+      const ahead = (list, from, t) => {
+        for (let k = from; k < Math.min(list.length, from + 40); k++) {
+          if (list[k].t === t) return k - from;
+        }
+        return Infinity;
+      };
+      const ka = ahead(b, j, a[i].t);
+      const kb = ahead(a, i, b[j].t);
+      if (ka < kb) j += ka;
+      else if (kb < ka) i += kb;
+      else {
+        i++;
+        j++;
+      }
+    }
+  }
+  const nativeWords = native.reduce((n, p) => n + p.words.length, 0);
+  const stat = (list) => {
+    const s = [...list].map(Math.abs).sort((x, y) => x - y);
+    return s.length
+      ? {
+          n: s.length,
+          med: s[s.length >> 1],
+          p90: s[Math.floor(s.length * 0.9)],
+          max: s[s.length - 1],
+        }
+      : { n: 0, med: NaN, p90: NaN, max: NaN };
+  };
+  const worst = pairs.sort((x, y) => Math.abs(y.d) - Math.abs(x.d)).slice(0, 5);
+  return { aligned: dy.length / Math.max(1, nativeWords), dy: stat(dy), dx: stat(dx), worst };
+}
+
 // Is `needle` a subsequence of `hay`? Returns null or the index where it
 // diverges, for a useful failure message.
 function subsequenceAt(hay, needle) {
@@ -407,6 +496,36 @@ async function compare(fixture) {
         }
       }
     }
+  }
+
+  // Word positions, not just text: a PDF can carry every character and still
+  // draw it in the wrong place. The median bounds the text-flow drift left
+  // after the block-box fixes (absolute CSS lengths, rule heights, parley's
+  // half-leading - see refactor.md); what remains is Chromium's platform
+  // font-metric selection, which parley cannot match from the same font
+  // files without copying Chromium's heuristic. The max and p90 are
+  // reported, not gated: pdftotext's word y is the top of a glyph box, not
+  // the baseline, so words on one line disagree by ascender and font; and a
+  // replaced media engine (Mermaid vs Merman, KaTeX vs RaTeX) or a different
+  // fallback font shifts whole runs by a block height. Both are documented
+  // engine differences, not misplaced text - the per-block geometry tool is
+  // the oracle for block positions.
+  const pos = positionDelta(chromePdfFile, nativeFile);
+  console.log(
+    `positions: ${(pos.aligned * 100).toFixed(0)}% of words aligned, ` +
+      `dy median ${pos.dy.med.toFixed(2)} pt (p90 ${pos.dy.p90.toFixed(2)}, ` +
+      `max ${pos.dy.max.toFixed(2)}), dx median ${pos.dx.med.toFixed(2)} pt`
+  );
+  if (!(pos.dy.med <= 2.0)) {
+    problems.push(`vertical position median ${pos.dy.med.toFixed(2)} pt off Chromium`);
+    for (const w of pos.worst) {
+      console.log(
+        `  page ${w.p + 1} "${w.t}": chrome ${w.cy.toFixed(2)} native ${w.ny.toFixed(2)} (${w.d.toFixed(2)} pt)`
+      );
+    }
+  }
+  if (!(pos.dx.med <= 0.5)) {
+    problems.push(`horizontal position median ${pos.dx.med.toFixed(2)} pt off Chromium`);
   }
 
   if (problems.length) {
