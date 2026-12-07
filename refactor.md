@@ -756,19 +756,22 @@ and the same fit rule is what print needs.
 
 Inline math in running text is an inline box: the layout text carries a U+FFFC object at the
 formula's position and a parley `InlineBox` reserves its width, height and baseline, so the formula
-sits on the line's baseline like KaTeX's inline span. The box reserves the formula's ADVANCE only,
-with a zero-height box at the baseline: KaTeX builds its tall parts from `display:block;
-height:0; position:relative` spans, so a formula overhangs its line instead of growing it (a body
-line stays at its strut height in Chromium; native used to grow it by the formula's height, which
-made every math paragraph taller than the WebView's). The copy index keeps the TeX source, and the
-offset mapping between layout text and index (in both directions) drives the caret, hit-testing,
-selection and the PDF's glyph-to-text mapping: clicking anywhere on the box lands inside its
-source, and copying yields the source once. Table cells and headings lay out through the same flat
-path. A display formula inside a paragraph is a block of its own (`.math-display{display:block}`),
-centred with KaTeX's 1em margins, with the surrounding text continuing on a new line. Document text
-also keeps an LTR base direction in every block (the app sets no `direction` CSS): an Arabic-only
+sits on the line's baseline like KaTeX's inline span. The box is an inline-block exactly like
+KaTeX's `.base`: it has the formula's full extent, so a formula taller than the line's strut grows
+the line and a short one leaves it at the strut - the CSS rule, verified against Chromium (small
+formula and `\frac{1}{2}`: both lines 27.72 px; a nested fraction: Chromium 32.34 px, native
+32.36 px). Inline math is laid out in TeX text style and display math in display style, as KaTeX
+does (`$...$` is text style); laying inline math out in display style made every fraction
+display-sized and every math line far taller. The copy index keeps the TeX source, and the offset
+mapping between layout text and index (in both directions) drives the caret, hit-testing, selection
+and the PDF's glyph-to-text mapping: clicking anywhere on the box lands inside its source, and
+copying yields the source once. Table cells and headings lay out through the same flat path. A
+display formula inside a paragraph is a block of its own (`.math-display{display:block}`), centred
+with KaTeX's 1em margins, with the surrounding text continuing on a new line. Document text also
+keeps an LTR base direction in every block (the app sets no `direction` CSS): an Arabic-only
 paragraph is an RTL run in an LTR paragraph, left-aligned, exactly as in the WebView - an `Auto`
-base right-aligned the whole paragraph.
+base right-aligned the whole paragraph. Only the find bar's query, a text field that follows its
+content, uses `Auto`.
 
 **PDF block geometry (2026-12-07).** Word positions in the two PDFs are now measured, not just text
 (`pdftotext -bbox`, words aligned by text): before the fix the dy median was -3.5 pt and the error
@@ -782,12 +785,14 @@ print), rules advance by their box, `pre` margins use the pre font, and print di
 quantization. Headings implement `text-wrap:balance` (the app's CSS, Chromium applies it, native
 did not): the narrowest width that keeps the line count, at most six lines, probed through the same
 math-aware layout the draw uses. The H1 of field-notes wrapped at a different word before this and
-moved every line below it. After the fixes the dy median is 0.65 pt on field-notes and 1.4 pt on
+moved every line below it. After the fixes the dy median is 0.70 pt on field-notes and 1.23 pt on
 prose. The remaining tail is root-caused to engine differences, not hidden in a tolerance:
 Chromium's platform font-metric selection (parley cannot match its hhea/win-metrics heuristic from
-the same font files), Chromium's per-script fallback faces (Thai renders in Tahoma there and in
-Leelawedee UI here, which changes a line count), and replaced media engines whose block heights
-differ (Mermaid vs Merman, KaTeX vs RaTeX). The tool gates the median and reports p90/max.
+the same font files), Chromium's per-script fallback faces (Thai renders in Tahoma; the native
+fallback stack now prefers Tahoma too, ahead of Leelawadee UI, and a Thai paragraph wraps at the
+same width as Chromium's), and replaced media engines whose block heights differ (Mermaid vs
+Merman, KaTeX vs RaTeX). The tool gates the median, gates the p90 against per-fixture pins whose
+causes are the same engine deltas, caps any single word, and fails on any pair it had to drop.
 
 **PDF export parity (2026-12-07).** `tools/compare-pdf-parity.js` prints the real app page in
 headless Chrome and compares it with the native export of the same markdown: page count and paper
@@ -815,10 +820,14 @@ boundary was drawn on both sheets (clipped at the bottom of one, whole at the to
 sheets are half-open now, with an invariant test that every painted item belongs to exactly one;
 and a media document's page count is decided by the media engines' box heights, so corpus.md's
 4-vs-3 sheets are pinned and asserted on both sides rather than silently accepted. Word positions
-are measured too: the median vertical error is gated (0.65 pt on field-notes, 1.4 pt on prose, 1.3
-pt on unicode-parity), while the tail is reported because media text replaced by images, fallback
-faces and font-metric selection shift whole runs - each documented with its cause above. Tests:
-**227 native**, **111 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
+are measured too: the median vertical error is gated (0.70 pt on field-notes, 1.23 pt on prose, 1.23
+pt on unicode-parity), the p90 is gated against a per-fixture pin whose cause is the replaced-media
+block-height deltas (17.4 pt on field-notes, 3.6 on the others), and any single word over 30 pt or
+any word pair over 500 pt apart on the same page fails. Emoji words are the one documented
+exception to the vertical check: poppler computes their box from the Type 3 bitmap font's 63 pt
+bbox while both PDFs paint them on the line (PyMuPDF extracts both at y 567/568, the x advance
+matches and the ink matches); their x position is still gated. Tests: **227 native**, **111
+default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)
 - Swap the default; keep the old path behind `--webview` for one release; delete `wry`/`tao`, CM6, and

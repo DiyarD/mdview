@@ -62,6 +62,26 @@ const PINNED_PAGES = {
   "corpus.md": { chrome: 4, native: 3 },
 };
 
+// Bound on the 90th percentile vertical word error, per fixture. The median
+// (2 pt) checks the global text flow; the p90 catches a whole block displaced
+// by a line, which is a minority of the words and leaves the median at zero.
+// It is not one uniform bound because replaced media engines (Mermaid vs
+// Merman, KaTeX vs RaTeX) shift every word after them on a page by their
+// box-height delta - the same deltas compare-native-geometry.js pins per
+// block. Measured: field-notes 17.4 pt (regions behind Mermaid diagrams on
+// pages 3-5), prose 3.6, unicode 3.6. Documents without replaced media get
+// the default 8 pt.
+const POSITION_P90 = {
+  "field-notes.md": 22,
+  "prose.md": 8,
+  "unicode-parity.md": 8,
+};
+
+// A single word two lines away from its Chromium position is a real
+// displacement (a line is ~15-17 pt), not the ascender difference between two
+// fonts' glyph boxes.
+const MAX_WORD_SHIFT = 30;
+
 const CDP_PORT = 9417;
 
 const read = (p) => fs.readFileSync(p, "utf8");
@@ -160,6 +180,20 @@ function positionDelta(chromeFile, nativeFile) {
   const native = wordBoxes(nativeFile);
   const dy = [];
   const dx = [];
+  // Pairs too far apart to be the same word placed slightly differently: a
+  // same-page pair 500 pt apart is a misalignment (repeated word text) or a
+  // gross error. Counted, never silently dropped.
+  let dropped = 0;
+  // Emoji glyph boxes are not comparable vertically: poppler computes a word
+  // box from the font's descriptor, and the native PDF draws color emoji from
+  // a Type 3 bitmap font whose bbox is 63 pt tall at an 11 pt size (pdftotext
+  // reports 👩‍💻 at y 522..586 while the line is at 567). PyMuPDF, which uses
+  // the glyph's real metrics, extracts both emoji at y 567/568 in BOTH PDFs,
+  // the x advance matches to 0.1 pt, and the rendered ink matches (native
+  // 567.3..578.1, Chromium 568.1..579.0). Their horizontal position is still
+  // checked.
+  const emoji = [];
+  const isEmoji = (t) => /[\u{1F000}-\u{1FAFF}]/u.test(t);
   // The worst pairs, for a useful failure message: a word paired with its
   // neighbour a line away is an alignment artefact, a whole block offset is
   // a real layout difference.
@@ -175,11 +209,15 @@ function positionDelta(chromeFile, nativeFile) {
     while (i < a.length && j < b.length) {
       if (a[i].t === b[j].t) {
         const d = b[j].y - a[i].y;
-        // Keep every pair on the same page: a word moved to another page is
-        // about a page height away and is page-drift, not a position error.
-        if (Math.abs(d) < 500) {
+        // Both words are on the same page (the walk is per page), so the
+        // distance is a position difference, not pagination drift.
+        if (isEmoji(a[i].t)) {
+          emoji.push({ t: a[i].t, dx: b[j].x - a[i].x });
+        } else if (Math.abs(d) < 500) {
           dy.push(d);
           dx.push(b[j].x - a[i].x);
+        } else {
+          dropped++;
         }
         note(p, a[i], b[j]);
         i++;
@@ -216,7 +254,7 @@ function positionDelta(chromeFile, nativeFile) {
       : { n: 0, med: NaN, p90: NaN, max: NaN };
   };
   const worst = pairs.sort((x, y) => Math.abs(y.d) - Math.abs(x.d)).slice(0, 5);
-  return { aligned: dy.length / Math.max(1, nativeWords), dy: stat(dy), dx: stat(dx), worst };
+  return { aligned: dy.length / Math.max(1, nativeWords), dy: stat(dy), dx: stat(dx), worst, dropped, emoji };
 }
 
 // Is `needle` a subsequence of `hay`? Returns null or the index where it
@@ -554,26 +592,40 @@ async function compare(fixture) {
       `max ${pos.dy.max.toFixed(2)}), dx median ${pos.dx.med.toFixed(2)} pt`
   );
   // Pairing is a prerequisite for the measurement: when media replaces most
-  // of the text, most native words have no counterpart and the median is not
-  // a statement about positions. It is reported, not gated. The median is the
-  // gate: it catches a global text-flow drift (the class this tool found and
-  // fixed: 4.4 pt before, 0.7-1.2 pt now). p90 and max are reported, not
-  // gated: a replaced media engine (Mermaid vs Merman, KaTeX vs RaTeX) shifts
-  // everything after it by its box-height delta - a documented engine
-  // difference - and pdftotext's word y is the top of a glyph box, so a word
-  // with tall glyphs disagrees by its ascender. Block positions are gated
-  // per block by compare-native-geometry.js, which is the oracle for them.
+  // of the text, most native words have no counterpart and the statistics say
+  // nothing about positions. They are reported, not gated.
   if (pos.aligned >= 0.8) {
     if (!(pos.dy.med <= 2.0)) {
       problems.push(`vertical position median ${pos.dy.med.toFixed(2)} pt off Chromium`);
+    }
+    if (!(pos.dx.med <= 0.5)) {
+      problems.push(`horizontal position median ${pos.dx.med.toFixed(2)} pt off Chromium`);
+    }
+    const p90Bound = POSITION_P90[name] ?? 8;
+    if (!(pos.dy.p90 <= p90Bound)) {
+      problems.push(`vertical position p90 ${pos.dy.p90.toFixed(2)} pt off Chromium (bound ${p90Bound})`);
+    }
+    if (!(pos.dy.max <= MAX_WORD_SHIFT)) {
+      problems.push(`a word is ${pos.dy.max.toFixed(2)} pt off Chromium`);
+    }
+    if (pos.dropped > 0) {
+      problems.push(`${pos.dropped} same-page word pairs are over 500 pt apart`);
+    }
+    if (pos.emoji.length) {
+      const bad = pos.emoji.filter((e) => Math.abs(e.dx) > 1);
+      if (bad.length) {
+        problems.push(`emoji word(s) shifted horizontally: ${bad.map((e) => `"${e.t}" ${e.dx.toFixed(1)} pt`).join(", ")}`);
+      }
+      console.log(
+        `  note ${pos.emoji.length} emoji words: vertical check skipped (Type 3 glyph box), x matches within 1 pt`
+      );
+    }
+    if (problems.length) {
       for (const w of pos.worst) {
         console.log(
           `  page ${w.p + 1} "${w.t}": chrome ${w.cy.toFixed(2)} native ${w.ny.toFixed(2)} (${w.d.toFixed(2)} pt)`
         );
       }
-    }
-    if (!(pos.dx.med <= 0.5)) {
-      problems.push(`horizontal position median ${pos.dx.med.toFixed(2)} pt off Chromium`);
     }
   } else {
     console.log("  note positions not comparable: media text is replaced by images natively");

@@ -10,8 +10,8 @@ use tiny_skia::Pixmap;
 /// Rendered SVG text, shared across layouts: the same formula or diagram is
 /// re-rendered on every resize, theme change and tab switch, and Merman's
 /// layout is the expensive part. The key is everything the output depends
-/// on: kind, source, font size and ink colour.
-type SvgKey = (u8, String, u32, [u8; 3]);
+/// on: kind, source, font size, ink colour and (for math) TeX math style.
+type SvgKey = (u8, String, u32, [u8; 3], u8);
 
 /// A rendered media SVG with its logical size. Size and text are cached
 /// together: layout needs the size of every math/diagram block, and parsing
@@ -62,14 +62,27 @@ fn store_svg(key: SvgKey, svg: String, baseline: Option<f32>) -> Option<MediaSvg
 /// logical size. RaTeX measures in the same em the browser gives KaTeX
 /// (1.21em of the inherited font size), so callers pass the CSS size;
 /// rasterizing at a DPI scale happens later, in [`cached_raster`]/
-/// [`rasterize_at`].
-pub fn math_media(latex: &str, font_size: f32, color: [u8; 3]) -> Option<MediaSvg> {
-    let key = (0u8, latex.to_string(), font_size.to_bits(), color);
+/// [`rasterize_at`]. `style` is TeX's math style: inline math is `Text`
+/// (KaTeX sets `$...$` in text style), a display block is `Display`.
+pub fn math_media(
+    latex: &str,
+    font_size: f32,
+    color: [u8; 3],
+    style: ratex_types::MathStyle,
+) -> Option<MediaSvg> {
+    let key = (
+        0u8,
+        latex.to_string(),
+        font_size.to_bits(),
+        color,
+        style as u8,
+    );
     if let Some(media) = cached_svg(&key) {
         return Some(media);
     }
     let nodes = ratex_parser::parse(latex).ok()?;
     let options = ratex_layout::LayoutOptions {
+        style,
         color: ratex_types::Color::new(
             color[0] as f32 / 255.0,
             color[1] as f32 / 255.0,
@@ -120,7 +133,7 @@ fn relabel_root_units(svg: &str) -> String {
 /// is resvg, which has no HTML layout, and Mermaid's own text-label mode is
 /// the canonical headless rendering.
 pub fn diagram_media(source: &str) -> Option<MediaSvg> {
-    let key = (1u8, source.to_string(), 0, [0u8; 3]);
+    let key = (1u8, source.to_string(), 0, [0u8; 3], 0);
     if let Some(media) = cached_svg(&key) {
         return Some(media);
     }
@@ -305,7 +318,7 @@ mod tests {
 
     #[test]
     fn math_typesets_to_a_drawable_svg() {
-        let svg = math_media("x^2 + \\frac{1}{2}", 19.965, [34, 28, 22]).unwrap().svg;
+        let svg = math_media("x^2 + \\frac{1}{2}", 19.965, [34, 28, 22], ratex_types::MathStyle::Text).unwrap().svg;
         assert!(svg.contains("<svg"), "not an SVG: {}", &svg[..svg.len().min(80)]);
         // Glyphs come from the embedded KaTeX fonts as outlines. A <text>
         // with a KaTeX font family would be a silent system-font substitute.
@@ -330,11 +343,11 @@ mod tests {
         assert!(px.width() > 10 && px.height() > 5, "{}x{}", px.width(), px.height());
         assert!(has_ink(&px), "blank math image");
         // A fraction is taller than a bare symbol at the same size.
-        let tall = rasterize(&math_media("\\frac{a}{b}", 19.965, [0, 0, 0]).unwrap().svg, 400.0, 1.0).unwrap();
-        let short = rasterize(&math_media("x", 19.965, [0, 0, 0]).unwrap().svg, 400.0, 1.0).unwrap();
+        let tall = rasterize(&math_media("\\frac{a}{b}", 19.965, [0, 0, 0], ratex_types::MathStyle::Text).unwrap().svg, 400.0, 1.0).unwrap();
+        let short = rasterize(&math_media("x", 19.965, [0, 0, 0], ratex_types::MathStyle::Text).unwrap().svg, 400.0, 1.0).unwrap();
         assert!(tall.height() > short.height(), "{} vs {}", tall.height(), short.height());
         // Invalid LaTeX is a clean None, not a panic.
-        assert!(math_media("\\frac{", 19.965, [0, 0, 0]).is_none());
+        assert!(math_media("\\frac{", 19.965, [0, 0, 0], ratex_types::MathStyle::Text).is_none());
     }
 
     #[test]
@@ -366,7 +379,7 @@ mod tests {
 
     #[test]
     fn the_raster_cache_is_bounded_and_reuses_entries() {
-        let svg = math_media("x^2 + y^2", 19.965, [0, 0, 0]).unwrap().svg;
+        let svg = math_media("x^2 + y^2", 19.965, [0, 0, 0], ratex_types::MathStyle::Text).unwrap().svg;
         let a = cached_raster(&svg, 100, 50).unwrap();
         let b = cached_raster(&svg, 100, 50).unwrap();
         assert!(std::sync::Arc::ptr_eq(&a, &b), "a repeated raster was re-rendered");
@@ -395,7 +408,7 @@ mod tests {
 
     #[test]
     fn rasterizing_scales_with_dpi() {
-        let svg = math_media("x", 19.965, [0, 0, 0]).unwrap().svg;
+        let svg = math_media("x", 19.965, [0, 0, 0], ratex_types::MathStyle::Text).unwrap().svg;
         let one = rasterize(&svg, 100.0, 1.0).unwrap();
         let two = rasterize(&svg, 100.0, 2.0).unwrap();
         assert!(two.width() >= one.width() * 2 - 1, "{} vs {}", two.width(), one.width());

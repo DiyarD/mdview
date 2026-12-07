@@ -818,7 +818,7 @@ impl Engine {
             // is LTR, so an Arabic-only paragraph is an RTL run in an LTR
             // paragraph (left-aligned), exactly as in the WebView. `Auto`
             // would flip the whole paragraph to RTL and right-align it.
-            parley::BaseDirection::Auto,
+            parley::BaseDirection::Ltr,
         )
     }
 
@@ -929,18 +929,16 @@ impl Engine {
             }
         }
         for b in boxes {
-            // The box reserves the formula's ADVANCE only: KaTeX builds its
-            // tall parts from `display:block; height:0; position:relative`
-            // spans, so a formula never grows its line box - it overhangs it.
-            // A zero-height box with its baseline at the top reproduces that:
-            // parley then places it with `y = line baseline`, and the paint
-            // draws the media at its true size around that baseline.
+            // The box is an inline-block, exactly like KaTeX's `.base`: it
+            // reserves the formula's full extent with its baseline on the
+            // line's, so a formula taller than the line's strut grows the
+            // line (a short one leaves it at the strut).
             builder.push_inline_box(parley::InlineBox {
                 id: b.id,
                 index: b.layout.start,
                 width: b.width,
-                height: 0.0,
-                baseline: Some(0.0),
+                height: b.height,
+                baseline: Some(b.baseline),
                 vertical_align: parley::VerticalAlign::BASELINE,
             });
         }
@@ -1178,8 +1176,14 @@ impl FlatInline {
         let mut boxes = Vec::new();
         let mut last = 0;
         for (k, range) in self.math.iter().enumerate() {
-            let Some(media) = media::math_media(&self.text[range.clone()], 1.21 * size, color)
-            else {
+            // Inline math is text style: KaTeX sets `$...$` in TeX text
+            // style, where fractions and scripts are smaller than display.
+            let Some(media) = media::math_media(
+                &self.text[range.clone()],
+                1.21 * size,
+                color,
+                ratex_types::MathStyle::Text,
+            ) else {
                 continue;
             };
             out.push_str(&base[last..range.start]);
@@ -1706,14 +1710,11 @@ impl<'a> Cursor<'a> {
         height
     }
 
-    /// One flattened inline run with its math as atomic inline boxes: the
-    /// layout carries a U+FFFC object where the copy index keeps the TeX
-    /// source. `suffix` is the run's copy separator.
-    #[allow(clippy::too_many_arguments)]
     /// Lay out document text. The app's CSS sets no `direction`, so every
     /// block's base direction is LTR: an Arabic-only paragraph is an RTL run
     /// inside an LTR paragraph (left-aligned), exactly as in the WebView.
-    /// `Auto` would flip the whole paragraph to RTL and right-align it.
+    /// `Auto` would flip the whole paragraph to RTL and right-align it; only
+    /// the find bar (a text field that follows its content) uses `Auto`.
     #[allow(clippy::too_many_arguments)]
     fn text_layout(
         &mut self,
@@ -1738,6 +1739,10 @@ impl<'a> Cursor<'a> {
         )
     }
 
+    /// One flattened inline run with its math as atomic inline boxes: the
+    /// layout carries a U+FFFC object where the copy index keeps the TeX
+    /// source. `suffix` is the run's copy separator.
+    #[allow(clippy::too_many_arguments)]
     fn text_flat(
         &mut self,
         flat: &FlatInline,
@@ -2126,10 +2131,15 @@ impl<'a> Cursor<'a> {
                 // inside the `overflow-x:auto` math span: its margins are
                 // part of the block and never collapse out of it.
                 let margin = BODY * s;
-                let rendered =
-                    media::math_media(text, 1.21 * BODY, theme.fg).is_some_and(|m| {
-                        self.media_block(&m, &math_copy_text(text), "\n", true, margin)
-                    });
+                let rendered = media::math_media(
+                    text,
+                    1.21 * BODY,
+                    theme.fg,
+                    ratex_types::MathStyle::Display,
+                )
+                .is_some_and(|m| {
+                    self.media_block(&m, &math_copy_text(text), "\n", true, margin)
+                });
                 if !rendered {
                     self.y += margin;
                     let h = self.placeholder(
@@ -2159,7 +2169,13 @@ impl<'a> Cursor<'a> {
         // margins never collapse out).
         if let Some(text) = sole_display_math(inlines) {
             let margin = BODY * s;
-            let rendered = media::math_media(text, 1.21 * BODY, self.theme.fg).is_some_and(|m| {
+            let rendered = media::math_media(
+                text,
+                1.21 * BODY,
+                self.theme.fg,
+                ratex_types::MathStyle::Display,
+            )
+            .is_some_and(|m| {
                 self.media_block(
                     &m,
                     &math_copy_text(text),
@@ -2226,10 +2242,15 @@ impl<'a> Cursor<'a> {
                     let Inline::DisplayMath(text) = &inlines[*start] else { continue };
                     let margin = BODY * s;
                     let suffix = if last { if para { "\n\n" } else { "\n" } } else { "\n" };
-                    let rendered = media::math_media(text, 1.21 * BODY, self.theme.fg)
-                        .is_some_and(|m| {
-                            self.media_block(&m, &math_copy_text(text), suffix, true, margin)
-                        });
+                    let rendered = media::math_media(
+                        text,
+                        1.21 * BODY,
+                        self.theme.fg,
+                        ratex_types::MathStyle::Display,
+                    )
+                    .is_some_and(|m| {
+                        self.media_block(&m, &math_copy_text(text), suffix, true, margin)
+                    });
                     if !rendered {
                         self.y += margin;
                         let h = self.placeholder(
@@ -3549,31 +3570,30 @@ fn paint_text(
                     }
                 }
                 // Inline math: an atomic box whose pixels are the formula's
-                // SVG. The layout box is zero-height (the formula overhangs
-                // its line like KaTeX), so the box's y is the line baseline
-                // and the media draws at its true size around it.
+                // SVG. The box is an inline-block (b.y is its top), so the
+                // media draws exactly at the box's position and size.
                 PositionedLayoutItem::InlineBox(b) => {
                     let Some(m) = text.math.iter().find(|m| m.id == b.id) else {
                         continue;
                     };
                     let ox = text.x + b.x;
-                    let oy = text.y + b.y - m.baseline - scroll;
-                    if oy + m.height < 0.0 || oy > viewport {
+                    let oy = text.y + b.y - scroll;
+                    if oy + b.height < 0.0 || oy > viewport {
                         continue;
                     }
                     if let Some((lo, hi)) = clip {
-                        if ox + m.width < lo || ox > hi {
+                        if ox + b.width < lo || ox > hi {
                             continue;
                         }
                     }
                     let (pw, ph) = (
-                        m.width.round().max(1.0) as u32,
-                        m.height.round().max(1.0) as u32,
+                        b.width.round().max(1.0) as u32,
+                        b.height.round().max(1.0) as u32,
                     );
                     let Some(pixmap) = media::cached_raster(&m.media.svg, pw, ph) else {
                         continue;
                     };
-                    draw_pixmap_scaled(out, ox, oy, m.width, m.height, &pixmap);
+                    draw_pixmap_scaled(out, ox, oy, b.width, b.height, &pixmap);
                     painted += 1;
                 }
             }
@@ -5053,9 +5073,19 @@ impl NativeView {
                 .map(|c| if c == '\n' { ' ' } else { c })
                 .collect()
         };
-        let query = self
-            .engine
-            .text_layout(&shown, 1.0e6, 14.0, SANS, brush, &[], 1.4);
+        // The query is a text field: it follows its content's direction
+        // (`Auto`), unlike document text, whose base is the app's LTR.
+        let query = self.engine.text_layout_full(
+            &shown,
+            1.0e6,
+            14.0,
+            SANS,
+            brush,
+            &[],
+            1.4,
+            Alignment::Start,
+            parley::BaseDirection::Auto,
+        );
         let query_ink = query.width();
         // A Start-aligned line offset is zero for LTR but the full remaining
         // width for RTL (the paragraph starts at the right edge), so anchor by
@@ -5890,31 +5920,54 @@ mod tests {
     #[test]
     fn display_math_inside_a_paragraph_is_a_block() {
         // `.math-display{display:block}`: a display formula mid-sentence
-        // takes its own centred line, and the text after it continues on a
-        // new line below.
-        let laid = Engine::new().layout(
+        // takes its own centred line with KaTeX's 1em margins, and the text
+        // after it continues on a new line below - the same geometry as a
+        // standalone display block.
+        let inline = Engine::new().layout(
             &Document::parse("before $$\\frac{1}{2}$$ after\n"),
             800.0,
             1.0,
             None,
             &Theme::light(),
         );
-        let (mut image, mut after) = (None, None);
-        for item in &laid.items {
-            match item {
-                Placed::Image(i) => image = Some((i.y, i.h)),
-                Placed::Text(t) if laid.text[t.range.clone()].trim().starts_with("after") => {
-                    after = Some(t.y)
+        let standalone = Engine::new().layout(
+            &Document::parse("before\n\n$$\\frac{1}{2}$$\n\nafter\n"),
+            800.0,
+            1.0,
+            None,
+            &Theme::light(),
+        );
+        let parts = |laid: &LaidOut| {
+            let (mut before, mut image, mut after) = (None, None, None);
+            for item in &laid.items {
+                match item {
+                    Placed::Image(i) => image = Some((i.x, i.y, i.w, i.h)),
+                    Placed::Text(t) if laid.text[t.range.clone()].trim().starts_with("before") => {
+                        before = Some((t.y, t.layout.height()))
+                    }
+                    Placed::Text(t) if laid.text[t.range.clone()].trim().starts_with("after") => {
+                        after = Some(t.y)
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        let (y, h) = image.expect("the formula is an image");
-        let after = after.expect("the text after the formula is placed");
-        assert!(after >= y + h, "text after the formula starts at {after}, formula ends at {}", y + h);
+            (before.unwrap(), image.unwrap(), after.unwrap())
+        };
+        let ((by, bh), (x, y, w, h), after) = parts(&inline);
+        let ((_, _), (sx, _, sw, sh), _) = parts(&standalone);
+        // The formula is centred in the column exactly where the standalone
+        // block puts it, at the same size.
+        assert!((x - sx).abs() < 0.5, "centred at {x}, standalone {sx}");
+        assert!((w - sw).abs() < 0.5 && (h - sh).abs() < 0.5, "size {w}x{h}, standalone {sw}x{sh}");
+        // The text before the formula ends above it, the text after starts
+        // below it, and both gaps are KaTeX's 1em margins (the line box may
+        // add its own leading below the text).
+        assert!(by + bh <= y, "text before ends at {}, formula starts at {y}", by + bh);
+        assert!(y - (by + bh) >= BODY - 1.0, "top margin {}", y - (by + bh));
+        assert!(after >= y + h + BODY - 1.0, "text after starts at {after}, formula ends at {}", y + h);
         // The copy index carries the TeX source once, between the words.
-        assert_eq!(laid.text.matches("\\frac{1}{2}").count(), 1);
-        assert!(laid.text.starts_with("before"));
+        assert_eq!(inline.text.matches("\\frac{1}{2}").count(), 1);
+        assert!(inline.text.starts_with("before"));
     }
 
     #[test]
@@ -6069,11 +6122,15 @@ mod tests {
             }
         }
         let (x, y, w, h) = rect.expect("the box is positioned");
-        // Anywhere on the box lands inside the TeX source it stands for...
+        // Anywhere on the box - across and down; the box is the formula's
+        // full inline-block extent - lands inside the TeX source it stands
+        // for...
         for fx in [0.1, 0.5, 0.9] {
-            let at = view.position_at(x + w * fx, y + h / 2.0).unwrap();
-            let local = at - base;
-            assert!(local >= index.start && local <= index.end, "{at} outside {index:?}");
+            for fy in [0.1, 0.5, 0.9] {
+                let at = view.position_at(x + w * fx, y + h * fy).unwrap();
+                let local = at - base;
+                assert!(local >= index.start && local <= index.end, "{at} outside {index:?}");
+            }
         }
         // ...and a point past the box is past the source too.
         let at = view.position_at(x + w + 40.0, y + h / 2.0).unwrap();
@@ -6093,15 +6150,20 @@ mod tests {
             for line in t.layout.lines() {
                 for item in line.items() {
                     if let PositionedLayoutItem::InlineBox(b) = item {
-                        // The layout box is zero-height; the formula's true
-                        // extent hangs above and below the line baseline.
-                        let m = t.math.iter().find(|m| m.id == b.id).unwrap();
-                        rect = Some((t.x + b.x, t.y + b.y - m.baseline, m.width, m.height));
+                        rect = Some((t.x + b.x, t.y + b.y, b.width, b.height, b.y + b.baseline.unwrap(), line.metrics().baseline));
                     }
                 }
             }
         }
-        let (x, y, w, h) = rect.expect("the box is positioned");
+        let (x, y, w, h, box_baseline, line_baseline) = rect.expect("the box is positioned");
+        // The box is an inline-block: it has the formula's extent, and its
+        // baseline sits on the line's baseline (one line, so the line's
+        // baseline is measured from the same origin as the box's y).
+        assert!(h > 4.0, "the box reserves the formula's height ({h})");
+        assert!(
+            (box_baseline - line_baseline).abs() < 0.5,
+            "box baseline {box_baseline} is not on the line baseline {line_baseline}"
+        );
         let bg = [theme.bg[0], theme.bg[1], theme.bg[2]];
         let ink = |x0: f32, y0: f32, x1: f32, y1: f32| {
             let mut n = 0;
@@ -6117,8 +6179,11 @@ mod tests {
             n
         };
         assert!(ink(x, y, x + w, y + h) > 20, "the formula drew nothing");
-        // The line above the box is empty paper: the ink is the box's.
-        assert_eq!(ink(x, y - h - 20.0, x + w, y - 20.0), 0);
+        // One line of text: everything above and below the box is empty
+        // paper, so all the ink is the box's (one pixel of slack for
+        // antialiasing at the edges).
+        assert_eq!(ink(x, 0.0, x + w, y - 1.0), 0, "ink above the box");
+        assert_eq!(ink(x, y + h + 1.0, x + w, 200.0), 0, "ink below the box");
     }
 
     #[test]

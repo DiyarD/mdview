@@ -26,13 +26,16 @@ const {
 
 const CDP_PORT = 9335;
 // Analysed divergences: a block whose difference is fully explained, pinned by
-// document and index with a bound, so a regression or a new divergence fails.
-// Each cause names the evidence (a browser rect dump, a spec rule).
+// document and index with an asymmetric bound (`lo` <= relative height error
+// <= `hi`; negative means native is shorter), so a regression in either
+// direction or a new divergence fails. Each cause names the evidence (a
+// browser rect dump, a spec rule).
 const PINNED = {
   "field-notes.md": [
     {
       index: 31,
-      maxRel: 0.12,
+      lo: -0.14,
+      hi: -0.08,
       cause:
         "Mermaid vs Merman flowchart metrics for the same graph at 16 px: Mermaid's " +
         "HTML-label SVG is 1284x70, its own SVG-text mode 1287x65, Merman's text-label " +
@@ -45,7 +48,8 @@ const PINNED = {
   "prose.md": [
     {
       index: 54,
-      maxRel: 0.34,
+      lo: -0.36,
+      hi: -0.30,
       cause:
         "one wrapped line for a 108-char unbreakable URL: Chromium's " +
         "overflow-wrap:break-word first moves the word to a fresh line and only " +
@@ -58,7 +62,8 @@ const PINNED = {
   "unicode-parity.md": [
     {
       index: 17,
-      maxRel: 0.4,
+      lo: -0.36,
+      hi: -0.30,
       cause:
         "one-line wrap difference on an unbreakable 96-char URL token: Chromium " +
         "fills the line with an emergency break (line rects 136.7/780.6/99 px, " +
@@ -70,17 +75,19 @@ const PINNED = {
   "corpus.md": [
     {
       index: 9,
-      maxRel: 0.25,
+      lo: -0.12,
+      hi: -0.06,
       cause:
-        "a heading containing inline math: KaTeX gives its formula a 1.2em strut " +
-        "at 1.21em, taller than an h3's 1.22 line box, so Chromium's heading line " +
-        "grows; native reserves only the formula's advance (a zero-height inline " +
-        "box, which is exactly the body-text rule: KaTeX's strut fits a body line " +
-        "and does not grow it). The formula overhangs its line in both.",
+        "a heading containing inline math: both engines grow the heading line to " +
+        "the formula's inline-block (Chromium h3 31.22 px vs plain 24.55, KaTeX " +
+        "base 31.22; native 28.39), but RaTeX's box for E=mc^2 is 28.39 px where " +
+        "KaTeX's base is 31.22 - an engine metric difference, not a layout rule. " +
+        "Body lines are at the strut in both (the formula fits it).",
     },
     {
       index: 18,
-      maxRel: 0.12,
+      lo: -0.14,
+      hi: -0.08,
       cause:
         "Mermaid vs Merman flowchart metrics, same class as field-notes #31: " +
         "Merman measures labels deterministically instead of shaping them with " +
@@ -88,7 +95,8 @@ const PINNED = {
     },
     {
       index: 22,
-      maxRel: 0.52,
+      lo: -0.52,
+      hi: -0.46,
       cause:
         "the deliberately broken mermaid fence: Mermaid paints its error graphic " +
         "(116 px) in Chromium, while native falls back to the source code block " +
@@ -96,26 +104,63 @@ const PINNED = {
     },
     {
       index: 25,
-      maxRel: 0.2,
+      lo: -0.21,
+      hi: -0.15,
       cause:
         "Mermaid vs Merman graph-TD metrics with multilingual labels, same class " +
         "as #18: deterministic text measurement without browser shaping.",
+    },
+    {
+      index: 2,
+      lo: 0.04,
+      hi: 0.10,
+      cause:
+        "the quadratic formula: RaTeX's radical (\\sqrt{b^2-4ac}) is ~3 px taller " +
+        "than KaTeX's, so the line grows 3 px more (web 29, native 32). Same " +
+        "inline-block rule on both sides; the residual is font/engine metrics.",
+    },
+    {
+      index: 7,
+      lo: -0.12,
+      hi: -0.06,
+      cause:
+        "a display equation inside a paragraph ($$x + y = z$$): both render it " +
+        "as a centred block with 1em margins, but RaTeX's display-style box is " +
+        "10 px shorter than KaTeX's (web 114, native 104).",
+    },
+    {
+      index: 26,
+      lo: 0.07,
+      hi: 0.13,
+      cause:
+        "a display fraction of CJK \\text{} groups: KaTeX sets \\text{} in its own " +
+        "font with browser fallback for Han, RaTeX embeds a system CJK face, and " +
+        "the difference in those glyph metrics makes the box 7 px taller " +
+        "(web 74, native 81).",
+    },
+    {
+      index: 13,
+      lo: 0.02,
+      hi: 0.08,
+      cause:
+        "mixed-script inline math (\\text{مرحبا}+日本語=ok): the two engines pick " +
+        "different fallback faces for Arabic and Han inside \\text{}, a 1 px " +
+        "box-height difference (web 28, native 29).",
     },
   ],
 };
 // Documented tolerances. The engines differ in margin collapsing and line
 // rounding, but a block at the wrong place, doubled or dropped must fail.
 // Every block is compared (math and diagrams included); an analysed
-// divergence is pinned above with its cause and a bound, so these bounds
-// measure unexplained layout error only. The current field-notes run is
-// max start drift 7 px, median height error 0 %, worst block 2 %, total
-// height 0.1 %.
-// Starts allow a line of drift per dozen blocks; the worst block allows 3x
-// the largest measured real error.
-const MAX_START_DRIFT_REL = 0.01;
-const MAX_START_DRIFT_MIN = 48;
-const MEDIAN_BOUND = 0.05;
-const WORST_BOUND = 0.25;
+// divergence is pinned above with its cause and a tight asymmetric bound, so
+// these bounds measure unexplained layout error only. Current runs: max start
+// drift 7 px (field-notes), median height error 1.3 % (corpus, the only
+// fixture with many replaced-media blocks), worst unpinned block 2 %
+// (field-notes), total height 3.7 % (corpus).
+const MAX_START_DRIFT_REL = 0.004;
+const MAX_START_DRIFT_MIN = 16;
+const MEDIAN_BOUND = 0.02;
+const WORST_BOUND = 0.05;
 const TOTAL_HEIGHT_BOUND = 0.05;
 
 async function main() {
@@ -268,10 +313,10 @@ async function main() {
     const nh = Math.max(1, n.y1 - n.y0);
     const rel = (nh - wh) / wh;
     const pin = pins.find((p) => p.index === i);
-    if (pin && Math.abs(rel) <= pin.maxRel) {
+    if (pin && rel >= pin.lo && rel <= pin.hi) {
       pinned++;
       console.log(
-        `pinned #${i}: ${(rel * 100).toFixed(0)}% (bound ${(pin.maxRel * 100).toFixed(0)}%) - ${pin.cause}`
+        `pinned #${i}: ${(rel * 100).toFixed(0)}% (bound ${(pin.lo * 100).toFixed(0)}..${(pin.hi * 100).toFixed(0)}%) - ${pin.cause}`
       );
       explained += nh - wh;
       continue;

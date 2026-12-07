@@ -387,9 +387,8 @@ fn draw_text(
                             let _ = clusters.next();
                         }
                         if let Some(m) = t.math.iter().find(|m| m.id == b.id) {
-                            // The layout box is zero-height: `b.y` is the
-                            // line baseline; the formula overhangs it.
-                            let (x, y) = (ox + b.x, oy + b.y - m.baseline);
+                            // The box is an inline-block: `b.y` is its top.
+                            let (x, y) = (ox + b.x, oy + b.y);
                             if !draw_svg_image(
                                 surface,
                                 &m.media.svg,
