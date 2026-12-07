@@ -2781,6 +2781,9 @@ pub struct NativeView {
     /// operation and dropped when the layout changes: a drag re-segments
     /// nothing, it binary searches (4 bytes a segment, not per char).
     words: Option<(u64, Vec<u32>)>,
+    /// Grapheme starts for `laid.text`, same lifetime as `words`: caret
+    /// stepping is a binary search, not a re-segmentation.
+    graphemes: Option<(u64, Vec<u32>)>,
     /// Annotation anchors to resolve, and the ranges they resolve to for the
     /// current layout (re-resolved whenever the text is laid out again).
     anchors: Vec<(AnnotationAnchor, [u8; 4])>,
@@ -3298,6 +3301,7 @@ impl NativeView {
             laid: None,
             laid_gen: 0,
             words: None,
+            graphemes: None,
             anchors: Vec::new(),
             annotations: Vec::new(),
             annotation_gen: 0,
@@ -3544,6 +3548,82 @@ impl NativeView {
         let starts = &self.words.as_ref().unwrap().1;
         let text = &self.laid.as_ref().unwrap().text;
         word_at_in(starts, text, offset)
+    }
+
+    /* ------------------------------- caret ------------------------------- */
+
+    /// Build the grapheme table if the layout changed.
+    fn ensure_graphemes(&mut self) {
+        self.layout();
+        let gen = self.laid_gen;
+        if self.graphemes.as_ref().is_some_and(|(g, _)| *g == gen) {
+            return;
+        }
+        let starts = self
+            .laid
+            .as_ref()
+            .map(|l| {
+                use unicode_segmentation::UnicodeSegmentation;
+                l.text.grapheme_indices(true).map(|(i, _)| i as u32).collect()
+            })
+            .unwrap_or_default();
+        self.graphemes = Some((gen, starts));
+    }
+
+    /// Move the caret to `to`: keeping the anchor when extending (Shift),
+    /// collapsing otherwise.
+    fn set_caret(&mut self, to: usize, extend: bool) {
+        self.layout();
+        let len = self.laid.as_ref().map_or(0, |l| l.text.len());
+        let to = to.min(len);
+        self.selection = Some(match (self.selection, extend) {
+            (Some(sel), true) => Selection { anchor: sel.anchor, focus: to },
+            _ => Selection { anchor: to, focus: to },
+        });
+    }
+
+    /// Left/right (`dir` -1/1) by one grapheme, in logical order. Without
+    /// Shift a selection collapses to the edge the move goes from.
+    pub fn caret_step(&mut self, dir: i32, extend: bool) {
+        let Some(sel) = self.selection else { return };
+        self.ensure_graphemes();
+        let starts = &self.graphemes.as_ref().unwrap().1;
+        let from = if !extend && !sel.is_empty() {
+            if dir < 0 {
+                sel.range().start
+            } else {
+                sel.range().end
+            }
+        } else {
+            sel.focus
+        };
+        let i = starts.partition_point(|&s| (s as usize) < from);
+        let len = self.laid.as_ref().unwrap().text.len();
+        let to = if dir < 0 {
+            if i == 0 { 0 } else { starts[i - 1] as usize }
+        } else {
+            starts.get(i + 1).map_or(len, |&s| s as usize)
+        };
+        self.set_caret(to, extend);
+    }
+
+    /// Home/end of the logical line (the index's `\n` boundaries), or of the
+    /// whole document with `document`.
+    pub fn caret_home_end(&mut self, end: bool, extend: bool, document: bool) {
+        let Some(sel) = self.selection else { return };
+        self.layout();
+        let text = &self.laid.as_ref().unwrap().text;
+        let to = if document {
+            if end { text.len() } else { 0 }
+        } else {
+            let at = sel.focus.min(text.len());
+            if end {
+                text[at..].find('\n').map_or(text.len(), |i| at + i)
+            } else {
+                text[..at].rfind('\n').map_or(0, |i| i + 1)
+            }
+        };
+        self.set_caret(to, extend);
     }
 
     /// Double click: select the word around `offset`.
@@ -3816,6 +3896,7 @@ impl NativeView {
         self.laid_gen += 1;
         // The segment table belongs to the old text.
         self.words = None;
+        self.graphemes = None;
     }
 
     pub fn paint(&mut self, pixmap: &mut Pixmap) {
@@ -4199,7 +4280,16 @@ pub fn run(
                         }
                         let step = SCROLL_STEP * view.scale;
                         let page = view.height as f32 * 0.9;
+                        // With a caret, arrows and home/end move it (Shift
+                        // extends); without one they keep scrolling, as in a
+                        // browser's reading mode.
+                        let shift = modifiers.shift_key();
+                        let caret = view.selection.is_some();
                         match event.physical_key {
+                            KeyCode::ArrowLeft if caret => view.caret_step(-1, shift),
+                            KeyCode::ArrowRight if caret => view.caret_step(1, shift),
+                            KeyCode::Home if caret => view.caret_home_end(false, shift, ctrl),
+                            KeyCode::End if caret => view.caret_home_end(true, shift, ctrl),
                             KeyCode::ArrowDown => view.scroll_by(-step),
                             KeyCode::ArrowUp => view.scroll_by(step),
                             KeyCode::PageDown | KeyCode::Space => view.scroll_by(-page),
@@ -6175,6 +6265,81 @@ mod tests {
         assert!(drag_scroll_delta(0.0, h, edge) > 0.0);
         assert!(drag_scroll_delta(h - 1.0, h, edge) < 0.0);
         assert!(drag_scroll_delta(h - 1.0, h, edge) < drag_scroll_delta(h - 30.0, h, edge));
+    }
+
+    /* ------------------------------- caret ------------------------------- */
+
+    fn focus(view: &NativeView) -> usize {
+        view.selection.expect("caret").focus
+    }
+
+    #[test]
+    fn caret_steps_by_grapheme() {
+        // a | é | space | e + combining acute | x | newline
+        let mut view = NativeView::new("aé e\u{301}x\n", String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        // No selection: nothing to move (arrows keep scrolling).
+        view.caret_step(1, false);
+        assert_eq!(view.selection, None);
+        view.set_selection(0, 0);
+        for want in [1, 3, 4, 7] {
+            view.caret_step(1, false);
+            assert_eq!(focus(&view), want);
+        }
+        view.caret_step(-1, false);
+        assert_eq!(focus(&view), 4);
+        // Clamps at both ends.
+        view.set_selection(0, 0);
+        view.caret_step(-1, false);
+        assert_eq!(focus(&view), 0);
+        let len = view.laid.as_ref().unwrap().text.len();
+        view.set_selection(len, len);
+        view.caret_step(1, false);
+        assert_eq!(focus(&view), len);
+    }
+
+    #[test]
+    fn caret_extends_and_collapses() {
+        let mut view = NativeView::new("alpha beta\n", String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        // Without Shift a step collapses the selection to that edge first.
+        view.set_selection(0, 5);
+        view.caret_step(1, false);
+        let sel = view.selection.unwrap();
+        assert_eq!((sel.anchor, sel.focus), (6, 6));
+        view.set_selection(2, 8);
+        view.caret_step(-1, false);
+        let sel = view.selection.unwrap();
+        assert_eq!((sel.anchor, sel.focus), (1, 1));
+        // With Shift the anchor stays.
+        view.set_selection(0, 10);
+        view.caret_step(-1, true);
+        let sel = view.selection.unwrap();
+        assert_eq!((sel.anchor, sel.focus), (0, 9));
+    }
+
+    #[test]
+    fn caret_home_and_end() {
+        let md = "first line\n\nsecond line here\n\nthird\n";
+        let mut view = NativeView::new(md, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        let text = view.laid.as_ref().unwrap().text.clone();
+        let at = text.find("line here").unwrap() + 2;
+        view.set_selection(at, at);
+        // The logical line, then the whole document with `document`.
+        view.caret_home_end(false, false, false);
+        assert_eq!(focus(&view), text[..at].rfind('\n').unwrap() + 1);
+        view.caret_home_end(true, false, false);
+        assert_eq!(focus(&view), at + text[at..].find('\n').unwrap());
+        // Shift keeps the anchor.
+        view.caret_home_end(false, true, true);
+        let sel = view.selection.unwrap();
+        assert_eq!((sel.anchor, sel.focus), (at + text[at..].find('\n').unwrap(), 0));
+        view.caret_home_end(true, false, true);
+        assert_eq!(focus(&view), text.len());
     }
 
     #[test]
