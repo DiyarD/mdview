@@ -729,6 +729,18 @@ renumbered (test-only) and `footnote_numbers_are_document_wide_in_both_renderers
 - **Exit:** the JS bundles and KaTeX fonts are deleted; the parity report lists zero unexplained
   differences on the corpus.
 
+**Status (2026-12-07) — first slice landed.** Math is laid out by RaTeX and diagrams by Merman, both
+to SVG rasterized with `resvg` into the native layout: display equations are centred at KaTeX's
+1.21em with its 1em margins, and a mermaid fence draws as its diagram (falling back to the code block
+when Merman rejects it). The PDF export reuses the same layout, so math and diagrams print too. Copy
+parity now runs on the full document with no math/diagram stripping: the index copies the
+TeX/Mermaid source once, which is what Chromium copies before its presentation-only enhancement
+rewrites the DOM. Geometry against Chromium is **PASS** (median height error 0 %, worst 2 %, max
+start drift 7 px, total 0.1 %) with two pinned, explained media deltas: KaTeX keeps its 1em margins
+inside the math span's overflow box, and Merman measures labels deterministically instead of with
+the browser's system font. Inline math in running text is still painted as its TeX source; rendering
+it as an inline box is the next slice.
+
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)
 - Swap the default; keep the old path behind `--webview` for one release; delete `wry`/`tao`, CM6, and
   the remaining JS.

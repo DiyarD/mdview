@@ -41,6 +41,25 @@ function buildPage(html, { initial, prefs, bootScript = "" }) {
     .split("http://mdview.localhost/local/").join("/local/");
 }
 
+// Stage the vendored JS bundles the page loads for math and diagrams, plus
+// KaTeX's fonts, into the server's work directory. Without this a harness page
+// shows the raw `.math` spans and the mermaid source: the enhancements never
+// load, and any geometry or copy comparison against them is meaningless.
+function stageWebAssets(work) {
+  const katex = path.join(work, "katex");
+  fs.mkdirSync(katex, { recursive: true });
+  for (const name of ["katex.min.js", "katex.min.css"]) {
+    fs.writeFileSync(path.join(katex, name), gunzip(path.join(VENDOR, "katex", name + ".gz")));
+  }
+  fs.cpSync(path.join(VENDOR, "katex", "fonts"), path.join(katex, "fonts"), { recursive: true });
+  const mermaid = path.join(work, "mermaid");
+  fs.mkdirSync(mermaid, { recursive: true });
+  fs.writeFileSync(
+    path.join(mermaid, "mermaid.min.js"),
+    gunzip(path.join(VENDOR, "mermaid", "mermaid.min.js.gz"))
+  );
+}
+
 // ---- loopback static server -------------------------------------------------
 function startServer({ work, rootForLocal }) {
   return http.createServer((req, res) => {
@@ -60,6 +79,24 @@ function startServer({ work, rootForLocal }) {
       res.writeHead(200, { "Content-Type": MIME[path.extname(file).toLowerCase()] || "application/octet-stream" });
       res.end(buf);
     });
+  });
+}
+
+// The page enhances math and diagrams asynchronously after the markdown
+// render (vendored JS bundles loaded on demand). Wait, bounded, until every
+// math span has its KaTeX child and every mermaid div an SVG: a fixed sleep is
+// a race on slow machines, and a failed enhancement must not hang the caller.
+async function waitForEnhancements(send, timeoutMs = 15000) {
+  await send("Runtime.evaluate", {
+    awaitPromise: true,
+    expression: `new Promise((resolve) => {
+      const deadline = Date.now() + ${timeoutMs};
+      const ready = () =>
+        [...document.querySelectorAll('.math')].every((el) => el.firstElementChild) &&
+        [...document.querySelectorAll('.mermaid')].every((el) => el.querySelector('svg'));
+      const tick = () => { if (ready() || Date.now() > deadline) resolve(true); else setTimeout(tick, 50); };
+      tick();
+    })`,
   });
 }
 
@@ -153,6 +190,6 @@ async function spawnChrome({ userDir, cdpPort }) {
 module.exports = {
   ROOT, VENDOR, CHROME, VIEW_W, MIME, sleep,
   gunzip, codeHighlightCss, HARNESS_IPC_TOKEN,
-  buildPage, startServer,
+  buildPage, startServer, stageWebAssets, waitForEnhancements,
   cdp, newPage, waitFor, waitForRender, settle, docHeight, spawnChrome,
 };

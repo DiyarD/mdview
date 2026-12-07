@@ -15,8 +15,6 @@ use crate::doc::{Block, Document};
 
 /// A4 in CSS pixels (96 dpi): 210 x 297 mm.
 pub const PAPER_A4: (f32, f32) = (793.7, 1122.5);
-/// US Letter in CSS pixels (96 dpi).
-pub const PAPER_LETTER: (f32, f32) = (816.0, 1056.0);
 
 /// `@page{ margin:16mm 14mm 18mm }`, in CSS pixels: (top, side, bottom).
 pub fn print_margins() -> (f32, f32, f32) {

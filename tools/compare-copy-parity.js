@@ -11,6 +11,13 @@
 //      `LaidOut.text` (what Ctrl+A/Ctrl+C yields);
 //   4. the two strings are compared after normalizing CRLF to LF.
 //
+// The page's math/diagram enhancement is deliberately NOT loaded here: KaTeX
+// and Mermaid are presentation-only, and once they run, Chromium's copy is
+// their DOM fragments (one line per glyph span, diagram labels) rather than
+// the document text. The native index copies the TeX/Mermaid source once,
+// which is the text the document model contains - so the oracle is the page
+// as rendered from that model, before the JS enhancement rewrites it.
+//
 // Any difference is printed as a context window around the first mismatch.
 
 const { execFileSync } = require("child_process");
@@ -24,77 +31,16 @@ const {
 
 const CDP_PORT = 9343;
 
-// Math and diagrams are rendered by JS engines in the WebView path and are
-// placeholders in the native renderer until Phase 7. Rather than tolerating
-// their differences in the comparison (which could hide real bugs), they are
-// removed from the INPUT: both engines then render the same reduced document
-// and every remaining difference is a genuine parity bug. When Phase 7 lands,
-// delete this and the math/diagram text must match too.
-function stripPhase7(md) {
-  let out = "";
-  let i = 0;
-  while (i < md.length) {
-    // Fenced code block (``` or ~~~): keep unless it is a mermaid fence.
-    const fence = md.slice(i).match(/^(\s*)(`{3,}|~{3,})([^\n]*)\n/);
-    if (i === 0 || md[i - 1] === "\n") {
-      if (fence) {
-        const marker = fence[2];
-        const info = fence[3].trim().toLowerCase();
-        const end = md.indexOf("\n" + fence[1] + marker, i + fence[0].length);
-        const blockEnd = end === -1 ? md.length : md.indexOf("\n", end + 1) + 1 || md.length;
-        const body = md.slice(i, blockEnd);
-        if (info.startsWith("mermaid")) {
-          i = blockEnd;
-          continue;
-        }
-        out += body;
-        i = blockEnd;
-        continue;
-      }
-    }
-    // Inline code span: keep verbatim (a `$` inside backticks is not math).
-    if (md[i] === "`") {
-      const ticks = md.slice(i).match(/^`+/)[0];
-      const close = md.indexOf(ticks, i + ticks.length);
-      const end = close === -1 ? md.length : close + ticks.length;
-      out += md.slice(i, end);
-      i = end;
-      continue;
-    }
-    // Escaped dollar: not math.
-    if (md[i] === "\\" && md[i + 1] === "$") {
-      out += "\\$";
-      i += 2;
-      continue;
-    }
-    // Display math $$...$$ then inline math $...$ (no blank line inside).
-    if (md[i] === "$") {
-      const display = md.startsWith("$$", i);
-      const delim = display ? "$$" : "$";
-      const close = md.indexOf(delim, i + delim.length);
-      if (close !== -1 && !/\n\s*\n/.test(md.slice(i, close))) {
-        i = close + delim.length;
-        continue;
-      }
-    }
-    out += md[i];
-    i++;
-  }
-  return out;
-}
-
 async function main() {
   const mdPath = path.resolve(process.argv[2] || path.join(ROOT, "docs", "demo", "field-notes.md"));
   const mdDir = path.dirname(mdPath);
-  const mdText = stripPhase7(fs.readFileSync(mdPath, "utf8"));
+  const mdText = fs.readFileSync(mdPath, "utf8");
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "mdview-copy-"));
-  // Both engines read the same stripped source; media still resolve against
-  // the original document's folder.
-  const strippedPath = path.join(work, "document.md");
-  fs.writeFileSync(strippedPath, mdText);
+  // Both engines read the same source; media still resolve against the
+  // original document's folder.
   const fixtureEnv = {
     ...process.env,
-    MDVIEW_FIXTURE_MD: strippedPath,
+    MDVIEW_FIXTURE_MD: mdPath,
     MDVIEW_FIXTURE_BASE: mdDir,
   };
   const bodyFile = path.join(work, "body.html");

@@ -20,8 +20,8 @@ const os = require("os");
 const path = require("path");
 
 const {
-  ROOT, VIEW_W, buildPage, startServer, spawnChrome, newPage, waitForRender,
-  settle, cdp,
+  ROOT, VIEW_W, buildPage, startServer, stageWebAssets, waitForEnhancements, spawnChrome,
+  newPage, waitForRender, settle, cdp,
 } = require("./page-harness");
 
 const CDP_PORT = 9335;
@@ -29,6 +29,27 @@ const CDP_PORT = 9335;
 // document and index with a bound, so a regression or a new divergence fails.
 // Each cause names the evidence (a browser rect dump, a spec rule).
 const PINNED = {
+  "field-notes.md": [
+    {
+      index: 26,
+      maxRel: 0.45,
+      cause:
+        "display equation: KaTeX's `margin:1em 0` lives inside the math span's " +
+        "overflow BFC, so the web block box is the formula (47.6 px) plus 33 px of " +
+        "margins, while native attributes the same margins to the block flow " +
+        "around a 48 px image. The space is identical: the next block starts " +
+        "within 2 px of Chromium's position.",
+    },
+    {
+      index: 31,
+      maxRel: 0.15,
+      cause:
+        "Mermaid vs Merman label metrics: Merman measures text deterministically " +
+        "instead of with the browser's system font, so its SVG is 1320x57 where " +
+        "Mermaid's is 1284x70. Both are scaled to the column; refactor.md records " +
+        "host-dependent Mermaid measurement as a documented Merman delta.",
+    },
+  ],
   "unicode-parity.md": [
     {
       index: 17,
@@ -44,12 +65,12 @@ const PINNED = {
 };
 // Documented tolerances. The engines differ in margin collapsing and line
 // rounding, but a block at the wrong place, doubled or dropped must fail.
-// Placeholder blocks (math/diagrams) are excluded from the comparison and
-// their height delta is compensated out of later starts, so these bounds
-// measure real layout error only: measured 23px / 0.4% and one 8% block (a
-// wide table, which Chromium scrolls sideways and native shrinks). Starts
-// allow a line of drift per dozen blocks; the worst block allows 3x the
-// largest measured real error.
+// Every block is compared (math and diagrams included); an analysed
+// divergence is pinned above with its cause and a bound, so these bounds
+// measure unexplained layout error only: measured 23px / 0.4% and one 8%
+// block (a wide table, which Chromium scrolls sideways and native shrinks).
+// Starts allow a line of drift per dozen blocks; the worst block allows 3x
+// the largest measured real error.
 const MAX_START_DRIFT_REL = 0.01;
 const MAX_START_DRIFT_MIN = 48;
 const MEDIAN_BOUND = 0.05;
@@ -63,6 +84,7 @@ async function main() {
   const mdDir = path.dirname(mdPath);
   const mdText = fs.readFileSync(mdPath, "utf8");
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "mdview-geometry-"));
+  stageWebAssets(work);
   const bodyFile = path.join(work, "body.html");
   const nativeFile = path.join(work, "native.json");
 
@@ -118,6 +140,7 @@ async function main() {
     throw new Error("page never rendered");
   }
   await settle(tab.send, 1500);
+  await waitForEnhancements(tab.send);
 
   const { result } = await tab.send("Runtime.evaluate", {
     returnByValue: true,
@@ -137,12 +160,10 @@ async function main() {
       };
       const blocks = [...document.querySelectorAll('.md-block')].map((el, i) => {
         const r = union(el);
-        const placeholder = !!el.querySelector('.mermaid, .math');
         return {
           index: i,
           y0: r.top - top,
           y1: r.bottom - top,
-          placeholder,
           text: (el.textContent || '').trim().slice(0, 40),
         };
       });
@@ -182,23 +203,11 @@ async function main() {
     );
   }
   const errors = [];
-  let excluded = 0;
   let pinned = 0;
   const pins = PINNED[path.basename(mdPath)] || [];
-  // An excluded placeholder still occupies space, so its height error shifts
-  // every later block. Subtract the accumulated placeholder delta from later
-  // starts: otherwise the excluded blocks silently absorb real errors.
-  let placeholderDelta = 0;
   for (let i = 0; i < web.blocks.length; i++) {
     const w = web.blocks[i];
     const n = native.blocks[i];
-    // Diagrams and math are placeholders in the native renderer until Phase 7,
-    // so their sizes are not expected to match.
-    if (w.placeholder) {
-      excluded++;
-      placeholderDelta += (n.y1 - n.y0) - (w.y1 - w.y0);
-      continue;
-    }
     const wh = Math.max(1, w.y1 - w.y0);
     const nh = Math.max(1, n.y1 - n.y0);
     const rel = (nh - wh) / wh;
@@ -212,7 +221,7 @@ async function main() {
     }
     errors.push({
       index: i,
-      start: n.y0 - w.y0 - placeholderDelta,
+      start: n.y0 - w.y0,
       rel,
       label: w.text,
       web: wh,
@@ -220,7 +229,7 @@ async function main() {
     });
   }
   const byAbs = [...errors].sort((a, b) => Math.abs(b.rel) - Math.abs(a.rel));
-  console.log(`excluded ${excluded} placeholder blocks (math/diagram), pinned ${pinned}`);
+  console.log(`pinned ${pinned}`);
   console.log("worst blocks (index, start delta px, height error %):");
   for (const e of byAbs.slice(0, 8)) {
     console.log(

@@ -3,10 +3,9 @@
 //! The document model (`crate::doc`) is laid out with `parley` (pure-Rust text
 //! shaping/line breaking), rasterized with `tiny-skia` into a CPU pixmap, and
 //! presented through `softbuffer` on a plain `tao` window. No WebView2, no
-//! JavaScript. This first slice covers the reading path: headings,
-//! paragraphs, lists, quotes, code, rules, tables and footnotes; math and
-//! diagrams draw a labelled placeholder until Phase 7, and images render as
-//! their alt text until the media slice.
+//! JavaScript. The reading path covers headings, paragraphs, lists, quotes,
+//! code, rules, tables and footnotes; math is typeset by RaTeX and diagrams
+//! by Merman (Phase 7, `media`), and images render inline.
 
 use std::num::NonZeroU32;
 
@@ -27,7 +26,7 @@ use tao::{
 };
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
-use crate::doc::{Block, Document, Heading, ImageInline, Inline, TableBlock};
+use crate::doc::{Block, CodeBlock, Document, Heading, ImageInline, Inline, TableBlock};
 
 /// Phase 6: pagination for printing, and the PDF backend that follows.
 pub mod print;
@@ -542,9 +541,17 @@ impl Engine {
         cursor.out.height = cursor.y;
         // Separators trail the last block too; a selection to the document
         // end must not carry them (measured: Chromium copies no trailing
-        // newline). No run range covers them, so trimming is safe.
-        let trimmed = cursor.out.text.trim_end_matches('\n').len();
-        cursor.out.text.truncate(trimmed);
+        // newline). A run may own trailing newlines of its own source (math
+        // copied from its annotation), so only unowned ones are trimmed.
+        let mut keep = cursor.out.text.trim_end_matches('\n').len();
+        for item in &cursor.out.items {
+            match item {
+                Placed::Text(t) if !t.range.is_empty() => keep = keep.max(t.range.end),
+                Placed::IndexOnly(i) => keep = keep.max(i.range.end),
+                _ => {}
+            }
+        }
+        cursor.out.text.truncate(keep);
         cursor.out
     }
 
@@ -796,11 +803,10 @@ impl FlatInline {
                 Job::Inline(inline, inherited) => match inline {
                     Inline::Text(t) => stack.push(Job::Text(t, inherited)),
                     Inline::Code(t) => stack.push(Job::Text(t, Some(InlineStyle::Code))),
-                    Inline::InlineMath(t) => {
-                        stack.push(Job::Owned(format!("${t}$"), None))
-                    }
-                    Inline::DisplayMath(t) => {
-                        stack.push(Job::Owned(format!("$${t}$$"), None))
+                    // Chromium copies the TeX source of a KaTeX formula
+                    // (the MathML annotation), without the delimiters.
+                    Inline::InlineMath(t) | Inline::DisplayMath(t) => {
+                        stack.push(Job::Owned(math_copy_text(t), None))
                     }
                     Inline::InlineHtml(html) | Inline::Html(html) => {
                         // An allowed <br> is a line break in copied text and
@@ -1368,8 +1374,15 @@ impl<'a> Cursor<'a> {
             ),
             // Tight-list content is written without a <p>: no margin.
             Block::Inline(_) => (0.0, 0.0),
-            // pre{ margin:0 0 1.4em }
-            Block::CodeBlock(_) => (0.0, 1.4 * body),
+            // pre{ margin:0 0 1.4em } -- but a mermaid fence is replaced by a
+            // plain <div class="mermaid">, which has no margin at all.
+            Block::CodeBlock(code) => {
+                if is_mermaid(code) {
+                    (0.0, 0.0)
+                } else {
+                    (0.0, 1.4 * body)
+                }
+            }
             // blockquote{ margin:0 0 1.4em } at its own 1.05em font size.
             Block::BlockQuote { .. } => (0.0, 1.4 * BODY * 1.05 * s),
             // ul,ol{ margin:0 0 1.05em }
@@ -1412,6 +1425,14 @@ impl<'a> Cursor<'a> {
             self.y += h;
             self.pending = 10.0 * s;
             return start;
+        }
+        // A mermaid fence is a diagram, not code: draw it when Merman can,
+        // and otherwise fall through to the highlighted code block.
+        if let Block::CodeBlock(code) = block {
+            if is_mermaid(code) && self.diagram(code) {
+                self.pending = self.pending.max(mb);
+                return start;
+            }
         }
         match block {
             Block::Heading(heading) => {
@@ -1573,8 +1594,23 @@ impl<'a> Cursor<'a> {
                 );
             }
             Block::DisplayMath(text) => {
-                let h = self.placeholder(&format!("math: {}", first_line(text)), left, width, 72.0 * s);
-                self.y += h;
+                // `.katex-display{ margin:1em 0; text-align:center }` sits
+                // inside the `overflow-x:auto` math span: its margins are
+                // part of the block and never collapse out of it.
+                let margin = BODY * s;
+                self.y += margin;
+                let rendered = media::math_svg(text, 1.21 * BODY, theme.fg)
+                    .is_some_and(|svg| self.media_block(&svg, &math_copy_text(text), "\n", true));
+                if !rendered {
+                    let h = self.placeholder(
+                        &format!("math: {}", first_line(text)),
+                        left,
+                        width,
+                        72.0 * s,
+                    );
+                    self.y += h;
+                }
+                self.y += margin;
             }
         }
         // Collapse this block's bottom margin with anything its children left.
@@ -1588,6 +1624,33 @@ impl<'a> Cursor<'a> {
     /// copies as one line plus one break.
     fn paragraph(&mut self, inlines: &[Inline], para: bool) {
         let s = self.scale;
+        // A paragraph that is nothing but display math is the display block
+        // KaTeX renders as a centred line: one media block, with KaTeX's
+        // `margin:1em 0` kept inside it (the span is an overflow BFC, so the
+        // margins never collapse out).
+        if let Some(text) = sole_display_math(inlines) {
+            let margin = BODY * s;
+            self.y += margin;
+            let rendered = media::math_svg(text, 1.21 * BODY, self.theme.fg).is_some_and(|svg| {
+                self.media_block(
+                    &svg,
+                    &math_copy_text(text),
+                    if para { "\n\n" } else { "\n" },
+                    true,
+                )
+            });
+            if !rendered {
+                let h = self.placeholder(
+                    &format!("math: {}", first_line(text)),
+                    self.indent,
+                    self.width - self.indent,
+                    72.0 * s,
+                );
+                self.y += h;
+            }
+            self.y += margin;
+            return;
+        }
         // Segment starts: an image owns its row, a checkbox is a painted
         // decoration and the following run starts at the marker itself (its
         // text contribution is the space).
@@ -1790,6 +1853,114 @@ impl<'a> Cursor<'a> {
             s.max(1.0),
             [theme.border[0], theme.border[1], theme.border[2], 255],
         );
+    }
+
+    /// A rendered media block (math or diagram): an image with its source in
+    /// the copy index. The document text of a formula or diagram is its
+    /// TeX/Mermaid source (Chromium copies exactly that before the
+    /// presentation-only KaTeX/Mermaid enhancement rewrites the DOM), so the
+    /// index keeps it even though the paint is a picture. Centred blocks
+    /// follow `text-align:center`. Returns false when the media could not be
+    /// rendered.
+    fn media_block(&mut self, svg: &str, source: &str, suffix: &str, center: bool) -> bool {
+        let s = self.scale;
+        let column = (self.width - self.indent).max(1.0);
+        let Some(pixmap) = media::rasterize(svg, column / s, s) else {
+            return false;
+        };
+        let w = pixmap.width() as f32 / s;
+        let h = pixmap.height() as f32 / s;
+        let x = if center {
+            self.indent + ((column - w) / 2.0).max(0.0)
+        } else {
+            self.indent
+        };
+        self.push(Placed::Image(PlacedImage {
+            x,
+            y: self.y,
+            w,
+            h,
+            descent: 0.0,
+            pixmap,
+        }));
+        if !source.is_empty() {
+            let start = self.out.text.len();
+            self.out.text.push_str(source);
+            self.out.text.push_str(suffix);
+            // Trailing newlines are separators, not owned text (the index
+            // trims trailing separators; runs never include their suffix).
+            let owned = source.trim_end_matches('\n').len();
+            if owned > 0 {
+                self.push(Placed::IndexOnly(PlacedIndex {
+                    range: start..start + owned,
+                    x,
+                    y: self.y,
+                    w,
+                    h,
+                }));
+            }
+        }
+        self.y += h;
+        true
+    }
+
+    /// A mermaid fence drawn as a diagram. The paint is Merman's SVG; the
+    /// copy index is exactly the code block's (one run per line, each owning
+    /// its newline), because Chromium copies the Mermaid source. Returns
+    /// false when it cannot render, leaving the caller the code block.
+    fn diagram(&mut self, code: &CodeBlock) -> bool {
+        let source = code.chunks.concat();
+        let Some(svg) = media::diagram_svg(&source) else {
+            return false;
+        };
+        let s = self.scale;
+        let Some(pixmap) = media::rasterize(&svg, (self.width - self.indent) / s, s) else {
+            return false;
+        };
+        let w = pixmap.width() as f32 / s;
+        let h = pixmap.height() as f32 / s;
+        // The SVG is inline in its div: the line box keeps the strut's
+        // descent below it, exactly like an <img> on a baseline.
+        let probe = self.engine.text_layout(
+            "x",
+            1000.0,
+            BODY,
+            SERIF,
+            color(self.theme.fg),
+            &[],
+            LINE,
+        );
+        let descent = baseline_descent(&probe);
+        let x = self.indent;
+        self.push(Placed::Image(PlacedImage {
+            x,
+            y: self.y,
+            w,
+            h,
+            descent,
+            pixmap,
+        }));
+        let mut indexed = String::new();
+        for line in source.lines() {
+            indexed.push_str(line);
+            indexed.push('\n');
+        }
+        if !indexed.is_empty() {
+            let start = self.out.text.len();
+            self.out.text.push_str(&indexed);
+            // The final newline is a separator, not owned text (the index
+            // trims trailing separators; runs never include their suffix).
+            let owned = indexed.trim_end_matches('\n').len();
+            self.push(Placed::IndexOnly(PlacedIndex {
+                range: start..start + owned,
+                x,
+                y: self.y,
+                w,
+                h,
+            }));
+        }
+        self.y += h + descent;
+        true
     }
 
     fn placeholder(&mut self, label: &str, left: f32, width: f32, height: f32) -> f32 {
@@ -2144,6 +2315,36 @@ fn first_line(text: &str) -> String {    let line = text.lines().next().unwrap_o
     } else {
         line.to_string()
     }
+}
+
+/// The text of a paragraph whose only content is one display math span
+/// (whitespace text aside) -- the shape pulldown gives a `$$...$$` block.
+fn sole_display_math(inlines: &[Inline]) -> Option<&str> {
+    let mut found = None;
+    for inline in inlines {
+        match inline {
+            Inline::Text(t) if t.trim().is_empty() => {}
+            Inline::DisplayMath(t) if found.is_none() => found = Some(t.as_str()),
+            _ => return None,
+        }
+    }
+    found
+}
+
+/// The text Chromium copies for a KaTeX formula: the TeX source as KaTeX
+/// stores it in its MathML annotation -- trimmed, with every whitespace run
+/// folded to one space (measured from the WebView's clipboard).
+fn math_copy_text(tex: &str) -> String {
+    tex.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A fenced block whose info string asks for Mermaid. The WebView matches
+/// `code.language-mermaid`, which is the first word of the info string,
+/// case-insensitively.
+fn is_mermaid(code: &CodeBlock) -> bool {
+    code.info
+        .as_deref()
+        .is_some_and(|info| info.trim_start().to_ascii_lowercase().starts_with("mermaid"))
 }
 
 /* ================================ painting =============================== */
@@ -5591,6 +5792,11 @@ mod tests {
             let mut last = 0;
             let mut runs = 0;
             for item in &laid.items {
+                let tag = match item {
+                    Placed::Text(_) => "text",
+                    Placed::IndexOnly(_) => "index",
+                    _ => "other",
+                };
                 let range = match item {
                     Placed::Text(t) => {
                         if t.range.is_empty() {
@@ -5612,7 +5818,13 @@ mod tests {
                 runs += 1;
                 assert!(range.start >= last, "runs overlap: {:?} after {last}", range);
                 assert!(!range.is_empty(), "indexed run owns nothing");
-                assert!(range.end <= laid.text.len());
+                assert!(
+                    range.end <= laid.text.len(),
+                    "{tag} range {:?} beyond the index ({} bytes), tail {:?}",
+                    range,
+                    laid.text.len(),
+                    &laid.text[range.start.min(laid.text.len())..]
+                );
                 let gap = &laid.text[last..range.start];
                 assert!(
                     gap.chars().all(|c| c == '\n' || c == '\t'),
@@ -7497,11 +7709,21 @@ mod tests {
                 .iter()
                 .map(|i| item_extent(i).1)
                 .fold(f32::MIN, f32::max);
+            // The page's bottom padding is added after the layout, never
+            // inside it. Trailing margins inside the last block (a display
+            // equation's centred margins) are content: they may stay empty
+            // below the last painted item, but they are part of the height.
             assert!(
-                (bottom + PAGE_PAD_BOTTOM * s - view.content_height).abs() <= 1.0,
-                "width {width}: content height {} != last item {bottom} + {}",
+                (view.content_height - (laid.height + PAGE_PAD_BOTTOM * s)).abs() <= 1.0,
+                "width {width}: content height {} != layout {} + {}",
                 view.content_height,
+                laid.height,
                 PAGE_PAD_BOTTOM * s
+            );
+            assert!(
+                bottom <= laid.height + 0.5,
+                "width {width}: item bottom {bottom} paints past the layout {}",
+                laid.height
             );
             let page = (PAGE_MAX_WIDTH * s).min(width as f32);
             let center = ((width as f32 - page) / 2.0).max(0.0);
