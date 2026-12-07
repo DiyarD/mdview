@@ -1056,7 +1056,18 @@ pub struct AnnotationAnchor {
 /// An annotation resolved to the current text, ready to paint.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaintedAnnotation {
+    /// The store row it came from, when it was loaded from the store.
+    pub id: Option<i64>,
     pub range: std::ops::Range<usize>,
+    pub color: [u8; 4],
+}
+
+/// One annotation the view keeps: its stored anchor, colour, and - when it
+/// came from the store - the row id used to delete it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedAnnotation {
+    pub id: Option<i64>,
+    pub anchor: AnnotationAnchor,
     pub color: [u8; 4],
 }
 
@@ -2789,7 +2800,7 @@ pub struct NativeView {
     graphemes: Option<(u64, Vec<u32>)>,
     /// Annotation anchors to resolve, and the ranges they resolve to for the
     /// current layout (re-resolved whenever the text is laid out again).
-    anchors: Vec<(AnnotationAnchor, [u8; 4])>,
+    anchors: Vec<LoadedAnnotation>,
     pub annotations: Vec<PaintedAnnotation>,
     annotation_gen: u64,
     cache: GlyphCache,
@@ -3398,7 +3409,7 @@ impl NativeView {
     /// now, and again whenever the layout changes (the anchor model is what
     /// survives edits, the resolved range is not).
     #[allow(dead_code)] // The native annotation UI wires these to the store next.
-    pub fn set_annotations(&mut self, anchors: &[(AnnotationAnchor, [u8; 4])]) {
+    pub fn set_annotations(&mut self, anchors: &[LoadedAnnotation]) {
         self.anchors = anchors.to_vec();
         self.reanchor();
     }
@@ -3409,6 +3420,59 @@ impl NativeView {
         &self.annotations
     }
 
+    /// The anchor for the current selection, shaped like the WebView's: the
+    /// exact text, up to 64 UTF-16 units of context each side and the selected
+    /// offsets in UTF-16 units (the store's units).
+    pub fn anchor_selection(&mut self) -> Option<AnnotationAnchor> {
+        self.layout();
+        let laid = self.laid.as_ref()?;
+        let range = clamp_range(&laid.text, self.selection?.range());
+        if range.is_empty() {
+            return None;
+        }
+        let text = &laid.text;
+        // 64 UTF-16 units of context, like the WebView's ANN_CONTEXT. The
+        // window is whole chars: a char straddling the limit is included
+        // (the JS would keep a lone surrogate, which can never match).
+        let mut before = range.start;
+        let mut units = 0;
+        for (i, c) in text[..range.start].char_indices().rev() {
+            units += c.len_utf16();
+            before = i;
+            if units >= 64 {
+                break;
+            }
+        }
+        let mut after = range.end;
+        let mut units = 0;
+        for (i, c) in text[range.end..].char_indices() {
+            units += c.len_utf16();
+            after = range.end + i + c.len_utf8();
+            if units >= 64 {
+                break;
+            }
+        }
+        Some(AnnotationAnchor {
+            exact: text[range.clone()].to_string(),
+            prefix: text[before..range.start].to_string(),
+            suffix: text[range.end..after].to_string(),
+            start: text[..range.start].encode_utf16().count(),
+            end: text[..range.end].encode_utf16().count(),
+        })
+    }
+
+    /// Store ids of the annotations overlapping the selection.
+    pub fn annotation_ids_in_selection(&self) -> Vec<i64> {
+        let Some(sel) = self.selection_range() else {
+            return Vec::new();
+        };
+        self.annotations
+            .iter()
+            .filter(|a| a.range.start < sel.end && a.range.end > sel.start)
+            .filter_map(|a| a.id)
+            .collect()
+    }
+
     /// Resolve every stored anchor against the current text.
     fn reanchor(&mut self) {
         self.layout();
@@ -3416,9 +3480,9 @@ impl NativeView {
         self.annotations = self
             .anchors
             .iter()
-            .filter_map(|(a, color)| {
-                resolve_anchor(&laid.text, a)
-                    .map(|range| PaintedAnnotation { range, color: *color })
+            .filter_map(|a| {
+                resolve_anchor(&laid.text, &a.anchor)
+                    .map(|range| PaintedAnnotation { id: a.id, range, color: a.color })
             })
             .collect();
         self.annotation_gen = self.laid_gen;
@@ -4395,12 +4459,46 @@ fn paint_tabs(
     h
 }
 
+/// Stored annotations for a document (empty without an id or a store).
+fn stored_annotations(document_id: Option<i64>) -> Vec<crate::db::Annotation> {
+    let Some(id) = document_id else {
+        return Vec::new();
+    };
+    let Ok(store) = crate::db::store() else {
+        return Vec::new();
+    };
+    let Ok(store) = store.lock() else {
+        return Vec::new();
+    };
+    store.annotation_list(id).unwrap_or_default()
+}
+
+/// Reload the document's annotations into the view (after opening, saving or
+/// deleting): the store is the source of truth for their ids.
+fn load_annotations(view: &mut NativeView, document_id: Option<i64>, dark: bool) {
+    let items: Vec<LoadedAnnotation> = stored_annotations(document_id)
+        .iter()
+        .map(|a| LoadedAnnotation {
+            id: Some(a.id),
+            anchor: AnnotationAnchor {
+                exact: a.exact.clone(),
+                prefix: a.prefix.clone(),
+                suffix: a.suffix.clone(),
+                start: a.start.max(0) as usize,
+                end: a.end.max(0) as usize,
+            },
+            color: annotation_color(&a.color, dark),
+        })
+        .collect();
+    view.set_annotations(&items);
+}
+
 pub fn run(
     initial_text: &str,
     name: String,
     base: String,
     background: (u8, u8, u8, u8),
-    annotations: Vec<crate::db::Annotation>,
+    document_id: Option<i64>,
 ) {
     let event_loop = EventLoop::new();
     let title = if name.is_empty() {
@@ -4431,22 +4529,7 @@ pub fn run(
     // Stored annotations: anchors re-resolve against the laid-out text, so
     // they paint at the passage even when offsets have drifted.
     let dark = Theme::is_dark([background.0, background.1, background.2]);
-    let anchors: Vec<(AnnotationAnchor, [u8; 4])> = annotations
-        .iter()
-        .map(|a| {
-            (
-                AnnotationAnchor {
-                    exact: a.exact.clone(),
-                    prefix: a.prefix.clone(),
-                    suffix: a.suffix.clone(),
-                    start: a.start.max(0) as usize,
-                    end: a.end.max(0) as usize,
-                },
-                annotation_color(&a.color, dark),
-            )
-        })
-        .collect();
-    view.set_annotations(&anchors);
+    load_annotations(&mut view, document_id, dark);
 
     let mut cursor = (0.0f64, 0.0f64);
     let mut dragging = false;
@@ -4628,6 +4711,47 @@ pub fn run(
                                 Key::Character(c) if c.eq_ignore_ascii_case("c") => {
                                     if let Some(Err(err)) = view.copy_selection() {
                                         eprintln!("mdview: copy failed: {err}");
+                                    }
+                                    return;
+                                }
+                                Key::Character(c) if c.eq_ignore_ascii_case("h") && modifiers.alt_key() => {
+                                    // Ctrl+Alt+H: highlight the selection.
+                                    if let Some(anchor) = view.anchor_selection() {
+                                        if let Some(id) = document_id {
+                                            if let Ok(store) = crate::db::store() {
+                                                if let Ok(store) = store.lock() {
+                                                    let _ = store.annotation_add(
+                                                        id,
+                                                        &anchor.exact,
+                                                        &anchor.prefix,
+                                                        &anchor.suffix,
+                                                        anchor.start as i64,
+                                                        anchor.end as i64,
+                                                        "yellow",
+                                                        "",
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        load_annotations(&mut view, document_id, dark);
+                                        window.request_redraw();
+                                    }
+                                    return;
+                                }
+                                Key::Character(c) if c.eq_ignore_ascii_case("d") && modifiers.alt_key() => {
+                                    // Ctrl+Alt+D: remove the annotations the
+                                    // selection touches.
+                                    let ids = view.annotation_ids_in_selection();
+                                    if !ids.is_empty() {
+                                        if let Ok(store) = crate::db::store() {
+                                            if let Ok(store) = store.lock() {
+                                                for id in ids {
+                                                    let _ = store.annotation_delete(id);
+                                                }
+                                            }
+                                        }
+                                        load_annotations(&mut view, document_id, dark);
+                                        window.request_redraw();
                                     }
                                     return;
                                 }
@@ -6121,7 +6245,6 @@ mod tests {
 
     #[test]
     fn annotations_reanchor_across_edits_and_paint() {
-        let theme = Theme::light();
         let md = "intro line\n\nthe marked passage here\n";
         let mut view = NativeView::new(&md, String::new(), (250, 247, 241, 255));
         view.resize(1100, 750);
@@ -6129,7 +6252,7 @@ mod tests {
         let text = view.laid.as_ref().unwrap().text.clone();
         let start = text.find("marked").unwrap();
         let a = anchor("marked passage", &text[..start], " here", start, start + 14);
-        view.set_annotations(&[(a, [255, 200, 0, 120])]);
+        view.set_annotations(&[LoadedAnnotation { id: None, anchor: a, color: [255, 200, 0, 120] }]);
         assert_eq!(view.annotations()[0].range, start..start + 14);
         // An edit before the passage moves it; the anchor follows on paint.
         view.set_document("a much longer introduction line\n\nthe marked passage here\n", String::new());
@@ -6145,7 +6268,11 @@ mod tests {
         let mut plain = Pixmap::new(1100, 750).unwrap();
         view.set_annotations(&[]);
         view.paint(&mut plain);
-        view.set_annotations(&[(anchor("marked passage", "", "", moved, moved + 14), [255, 200, 0, 120])]);
+        view.set_annotations(&[LoadedAnnotation {
+            id: None,
+            anchor: anchor("marked passage", "", "", moved, moved + 14),
+            color: [255, 200, 0, 120],
+        }]);
         let mut painted = Pixmap::new(1100, 750).unwrap();
         view.paint(&mut painted);
         let changed = |a: &Pixmap, b: &Pixmap| -> Vec<usize> {
@@ -6175,7 +6302,7 @@ mod tests {
         let laid = Engine::new().layout(&document, 800.0, 1.0, None, &theme);
         let world = laid.text.find("world").unwrap();
         let range = world..world + "world".len();
-        let ann = |r: std::ops::Range<usize>| PaintedAnnotation { range: r, color: [255, 0, 0, 255] };
+        let ann = |r: std::ops::Range<usize>| PaintedAnnotation { id: None, range: r, color: [255, 0, 0, 255] };
         let mut plain = Pixmap::new(400, 120).unwrap();
         paint(&mut plain, &laid, &theme, 0.0, &mut GlyphCache::new());
         // An empty range paints nothing - even inside one cluster, where the
@@ -6902,6 +7029,56 @@ mod tests {
         };
         assert_eq!(at(&card(1)), theme.card, "the active card is not raised");
         assert_eq!(at(&card(0)), theme.bg, "an inactive card is raised");
+    }
+
+    #[test]
+    fn anchor_selection_matches_the_store_shape() {
+        let md = "😀 alpha beta gamma\n";
+        let mut view = NativeView::new(md, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        let text = view.laid.as_ref().unwrap().text.clone();
+        let start = text.find("beta").unwrap();
+        view.set_selection(start, start + 4);
+        let a = view.anchor_selection().unwrap();
+        assert_eq!(a.exact, "beta");
+        assert_eq!(a.prefix, text[..start]);
+        assert!(a.suffix.starts_with(" gamma"), "{:?}", a.suffix);
+        // Offsets are UTF-16 units, the store's positions: the emoji before
+        // is one char but two units (four bytes).
+        assert_eq!(a.start, text[..start].encode_utf16().count());
+        assert_eq!(a.start, start - 2, "the emoji is 2 UTF-16 units, 4 bytes");
+        assert_eq!(a.end - a.start, 4);
+        // An empty selection has no anchor.
+        view.set_selection(start, start);
+        assert_eq!(view.anchor_selection(), None);
+    }
+
+    #[test]
+    fn annotation_ids_come_from_the_selection() {
+        let md = "alpha beta gamma\n";
+        let mut view = NativeView::new(md, String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.set_annotations(&[
+            LoadedAnnotation {
+                id: Some(7),
+                anchor: anchor("beta", "", "", 6, 10),
+                color: [1, 2, 3, 4],
+            },
+            LoadedAnnotation {
+                id: Some(8),
+                anchor: anchor("gamma", "", "", 11, 16),
+                color: [1, 2, 3, 4],
+            },
+        ]);
+        view.set_selection(7, 8);
+        assert_eq!(view.annotation_ids_in_selection(), vec![7]);
+        // A selection spanning two annotations takes both.
+        view.set_selection(9, 12);
+        assert_eq!(view.annotation_ids_in_selection(), vec![7, 8]);
+        // One outside them takes none.
+        view.set_selection(0, 1);
+        assert!(view.annotation_ids_in_selection().is_empty());
     }
 
     #[test]

@@ -152,13 +152,13 @@ fn main() {
                 base: String::new(),
                 source: String::new(),
             });
-        let annotations = native_annotations(&initial.source, &initial.base);
+        let document_id = native_document_id(&initial.source, &initial.base);
         native::run(
             &initial.text,
             initial.name,
             initial.base,
             startup_bg(),
-            annotations,
+            document_id,
         );
         return;
     }
@@ -1667,7 +1667,7 @@ fn db_lock() -> Result<std::sync::MutexGuard<'static, db::Store>, String> {
 /// like the WebView's auto-save (source kind + reference) so both windows find
 /// the same document row.
 #[cfg(feature = "native")]
-fn native_annotations(source: &str, base: &str) -> Vec<db::Annotation> {
+fn native_document_id(source: &str, base: &str) -> Option<i64> {
     let is_url = |s: &str| s.starts_with("http") || s.starts_with("file://");
     let (kind, reference) = if !source.is_empty() {
         (if is_url(source) { "url" } else { "file" }, source)
@@ -1676,18 +1676,11 @@ fn native_annotations(source: &str, base: &str) -> Vec<db::Annotation> {
     } else if !base.is_empty() {
         ("file", base)
     } else {
-        return Vec::new();
+        return None;
     };
-    let Ok(store) = db::store() else {
-        return Vec::new();
-    };
-    let Ok(store) = store.lock() else {
-        return Vec::new();
-    };
-    let Ok(Some(id)) = store.document_id(kind, reference) else {
-        return Vec::new();
-    };
-    store.annotation_list(id).unwrap_or_default()
+    let store = db::store().ok()?;
+    let store = store.lock().ok()?;
+    store.document_id(kind, reference).ok().flatten()
 }
 
 fn handle_ipc(body: &str, proxy: &tao::event_loop::EventLoopProxy<UserEvent>) {
