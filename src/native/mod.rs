@@ -198,14 +198,25 @@ pub struct PlacedIndex {
     pub h: f32,
 }
 
+/// What an image item holds. Math and diagrams keep their SVG text and are
+/// rasterized on demand (`media::cached_raster`): a window re-lays out on
+/// every resize, and only visible media should pay for pixels.
+pub enum ImageData {
+    Pixels(Pixmap),
+    Svg(String),
+}
+
 pub struct PlacedImage {
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// Space the image's line box keeps above it (leading), like `descent`
+    /// keeps below: a display equation's 1em margins belong to its box.
+    pub pad_top: f32,
     /// Space the baseline's descent keeps below the image in its line box.
     pub descent: f32,
-    pub pixmap: Pixmap,
+    pub data: ImageData,
 }
 
 #[derive(Default)]
@@ -413,7 +424,7 @@ fn item_extent(item: &Placed) -> (f32, f32) {
             l.y1.min(l.y2) - l.width / 2.0,
             l.y1.max(l.y2) + l.width / 2.0,
         ),
-        Placed::Image(i) => (i.y, i.y + i.h + i.descent),
+        Placed::Image(i) => (i.y - i.pad_top, i.y + i.h + i.descent),
         // Index-only items paint nothing; they must not stretch a block box.
         Placed::IndexOnly(_) => (f32::MAX, f32::MIN),
     }
@@ -803,8 +814,9 @@ impl FlatInline {
                 Job::Inline(inline, inherited) => match inline {
                     Inline::Text(t) => stack.push(Job::Text(t, inherited)),
                     Inline::Code(t) => stack.push(Job::Text(t, Some(InlineStyle::Code))),
-                    // Chromium copies the TeX source of a KaTeX formula
-                    // (the MathML annotation), without the delimiters.
+                    // The math span's document text is its TeX source
+                    // (without the delimiters), whitespace folded like
+                    // Chromium's copy serializer.
                     Inline::InlineMath(t) | Inline::DisplayMath(t) => {
                         stack.push(Job::Owned(math_copy_text(t), None))
                     }
@@ -1598,19 +1610,20 @@ impl<'a> Cursor<'a> {
                 // inside the `overflow-x:auto` math span: its margins are
                 // part of the block and never collapse out of it.
                 let margin = BODY * s;
-                self.y += margin;
-                let rendered = media::math_svg(text, 1.21 * BODY, theme.fg)
-                    .is_some_and(|svg| self.media_block(&svg, &math_copy_text(text), "\n", true));
+                let rendered =
+                    media::math_media(text, 1.21 * BODY, theme.fg).is_some_and(|m| {
+                        self.media_block(&m, &math_copy_text(text), "\n", true, margin)
+                    });
                 if !rendered {
+                    self.y += margin;
                     let h = self.placeholder(
                         &format!("math: {}", first_line(text)),
                         left,
                         width,
                         72.0 * s,
                     );
-                    self.y += h;
+                    self.y += h + margin;
                 }
-                self.y += margin;
             }
         }
         // Collapse this block's bottom margin with anything its children left.
@@ -1630,25 +1643,25 @@ impl<'a> Cursor<'a> {
         // margins never collapse out).
         if let Some(text) = sole_display_math(inlines) {
             let margin = BODY * s;
-            self.y += margin;
-            let rendered = media::math_svg(text, 1.21 * BODY, self.theme.fg).is_some_and(|svg| {
+            let rendered = media::math_media(text, 1.21 * BODY, self.theme.fg).is_some_and(|m| {
                 self.media_block(
-                    &svg,
+                    &m,
                     &math_copy_text(text),
                     if para { "\n\n" } else { "\n" },
                     true,
+                    margin,
                 )
             });
             if !rendered {
+                self.y += margin;
                 let h = self.placeholder(
                     &format!("math: {}", first_line(text)),
                     self.indent,
                     self.width - self.indent,
                     72.0 * s,
                 );
-                self.y += h;
+                self.y += h + margin;
             }
-            self.y += margin;
             return;
         }
         // Segment starts: an image owns its row, a checkbox is a painted
@@ -1806,8 +1819,9 @@ impl<'a> Cursor<'a> {
             y: self.y,
             w,
             h,
+            pad_top: 0.0,
             descent,
-            pixmap,
+            data: ImageData::Pixels(pixmap),
         }));
         if !alt.text.is_empty() {
             let start = self.out.text.len();
@@ -1857,31 +1871,43 @@ impl<'a> Cursor<'a> {
 
     /// A rendered media block (math or diagram): an image with its source in
     /// the copy index. The document text of a formula or diagram is its
-    /// TeX/Mermaid source (Chromium copies exactly that before the
-    /// presentation-only KaTeX/Mermaid enhancement rewrites the DOM), so the
-    /// index keeps it even though the paint is a picture. Centred blocks
-    /// follow `text-align:center`. Returns false when the media could not be
-    /// rendered.
-    fn media_block(&mut self, svg: &str, source: &str, suffix: &str, center: bool) -> bool {
+    /// TeX/Mermaid source, so the index keeps it even though the paint is a
+    /// picture. `margin` is leading kept inside the block box on both sides
+    /// (KaTeX's `margin:1em 0` lives inside the overflow box of the math
+    /// span, so it belongs to the block, not to the flow between blocks).
+    /// Centred blocks follow `text-align:center`. Returns false when the
+    /// media could not be rendered.
+    fn media_block(
+        &mut self,
+        media: &media::MediaSvg,
+        source: &str,
+        suffix: &str,
+        center: bool,
+        margin: f32,
+    ) -> bool {
         let s = self.scale;
         let column = (self.width - self.indent).max(1.0);
-        let Some(pixmap) = media::rasterize(svg, column / s, s) else {
-            return false;
-        };
-        let w = pixmap.width() as f32 / s;
-        let h = pixmap.height() as f32 / s;
+        let (natural_w, natural_h) = media.size;
+        // Physical size, like every other item: cap the logical width to the
+        // column, keep the aspect ratio, then scale for the display DPI.
+        let logical = natural_w.max(1.0).min(column / s);
+        let factor = logical / natural_w.max(1.0);
+        let w = logical * s;
+        let h = natural_h * factor * s;
         let x = if center {
             self.indent + ((column - w) / 2.0).max(0.0)
         } else {
             self.indent
         };
+        let y = self.y + margin;
         self.push(Placed::Image(PlacedImage {
             x,
-            y: self.y,
+            y,
             w,
             h,
-            descent: 0.0,
-            pixmap,
+            pad_top: margin,
+            descent: margin,
+            data: ImageData::Svg(media.svg.clone()),
         }));
         if !source.is_empty() {
             let start = self.out.text.len();
@@ -1894,13 +1920,13 @@ impl<'a> Cursor<'a> {
                 self.push(Placed::IndexOnly(PlacedIndex {
                     range: start..start + owned,
                     x,
-                    y: self.y,
+                    y,
                     w,
                     h,
                 }));
             }
         }
-        self.y += h;
+        self.y = y + h + margin;
         true
     }
 
@@ -1910,15 +1936,16 @@ impl<'a> Cursor<'a> {
     /// false when it cannot render, leaving the caller the code block.
     fn diagram(&mut self, code: &CodeBlock) -> bool {
         let source = code.chunks.concat();
-        let Some(svg) = media::diagram_svg(&source) else {
+        let Some(media) = media::diagram_media(&source) else {
             return false;
         };
         let s = self.scale;
-        let Some(pixmap) = media::rasterize(&svg, (self.width - self.indent) / s, s) else {
-            return false;
-        };
-        let w = pixmap.width() as f32 / s;
-        let h = pixmap.height() as f32 / s;
+        let column = (self.width - self.indent).max(1.0);
+        let (natural_w, natural_h) = media.size;
+        let logical = natural_w.max(1.0).min(column / s);
+        let factor = logical / natural_w.max(1.0);
+        let w = logical * s;
+        let h = natural_h * factor * s;
         // The SVG is inline in its div: the line box keeps the strut's
         // descent below it, exactly like an <img> on a baseline.
         let probe = self.engine.text_layout(
@@ -1937,8 +1964,9 @@ impl<'a> Cursor<'a> {
             y: self.y,
             w,
             h,
+            pad_top: 0.0,
             descent,
-            pixmap,
+            data: ImageData::Svg(media.svg),
         }));
         let mut indexed = String::new();
         for line in source.lines() {
@@ -2331,9 +2359,12 @@ fn sole_display_math(inlines: &[Inline]) -> Option<&str> {
     found
 }
 
-/// The text Chromium copies for a KaTeX formula: the TeX source as KaTeX
-/// stores it in its MathML annotation -- trimmed, with every whitespace run
-/// folded to one space (measured from the WebView's clipboard).
+/// The TeX source of a math span as the document index carries it: trimmed,
+/// with every whitespace run folded to one space. That is exactly what
+/// Chromium's text serializer copies from the un-enhanced math span (the
+/// enhanced page copies KaTeX's glyph fragments instead), so the native
+/// index -- which copies the source once -- stays comparable to the WebView
+/// document text.
 fn math_copy_text(tex: &str) -> String {
     tex.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -2610,10 +2641,26 @@ pub fn paint_highlights(
                     continue;
                 }
                 stats.items_visited += 1;
+                // SVGs are rasterized here, at their laid-out size and only
+                // when actually visible: layout runs on every resize, pixels
+                // are only worth paying for what is on screen.
+                let resolved;
+                let pixmap = match &img.data {
+                    ImageData::Pixels(p) => p,
+                    ImageData::Svg(svg) => {
+                        let (pw, ph) =
+                            (img.w.round().max(1.0) as u32, img.h.round().max(1.0) as u32);
+                        let Some(p) = media::cached_raster(svg, pw, ph) else {
+                            continue;
+                        };
+                        resolved = p;
+                        resolved.as_ref()
+                    }
+                };
                 let mut paint = tiny_skia::PixmapPaint::default();
                 paint.quality = tiny_skia::FilterQuality::Bilinear;
-                let sx = img.w / img.pixmap.width().max(1) as f32;
-                let sy = img.h / img.pixmap.height().max(1) as f32;
+                let sx = img.w / pixmap.width().max(1) as f32;
+                let sy = img.h / pixmap.height().max(1) as f32;
                 let transform = if (sx - 1.0).abs() < 0.001 && (sy - 1.0).abs() < 0.001 {
                     Transform::identity()
                 } else {
@@ -2625,7 +2672,7 @@ pub fn paint_highlights(
                 out.draw_pixmap(
                     img.x.floor() as i32,
                     (img.y - scroll).floor() as i32,
-                    img.pixmap.as_ref(),
+                    pixmap.as_ref(),
                     &paint,
                     transform,
                     None,
@@ -5250,8 +5297,11 @@ mod tests {
             .expect("image placed");
         assert!((image.w - 160.0).abs() < 1.0, "width {}", image.w);
         assert!((image.h - 80.0).abs() < 1.0, "height {}", image.h);
+        let ImageData::Pixels(pixels) = &image.data else {
+            panic!("a decoded image is pixels");
+        };
         assert_eq!(
-            (image.pixmap.width(), image.pixmap.height()),
+            (pixels.width(), pixels.height()),
             (160, 80),
             "full-resolution image kept alive"
         );
@@ -8293,8 +8343,9 @@ mod tests {
             y: 99.5,
             w: 1.0,
             h: 2.0,
+            pad_top: 0.0,
             descent: 0.0,
-            pixmap: sprite,
+            data: ImageData::Pixels(sprite),
         }));
         let mut out = Pixmap::new(1, 2).unwrap();
         paint(&mut out, &laid, &theme, 100.0, &mut GlyphCache::new());

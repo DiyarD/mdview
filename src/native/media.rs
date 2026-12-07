@@ -7,11 +7,60 @@
 
 use tiny_skia::Pixmap;
 
-/// SVG for a LaTeX math source, set at `font_size` CSS pixels per em in
-/// `color`. RaTeX measures in the same em the browser gives KaTeX (1.21em of
-/// the inherited font size), so callers pass the CSS size; rasterizing at a
-/// DPI scale happens later, in [`rasterize`].
-pub fn math_svg(latex: &str, font_size: f32, color: [u8; 3]) -> Option<String> {
+/// Rendered SVG text, shared across layouts: the same formula or diagram is
+/// re-rendered on every resize, theme change and tab switch, and Merman's
+/// layout is the expensive part. The key is everything the output depends
+/// on: kind, source, font size and ink colour.
+type SvgKey = (u8, String, u32, [u8; 3]);
+
+/// A rendered media SVG with its logical size. Size and text are cached
+/// together: layout needs the size of every math/diagram block, and parsing
+/// the SVG again on every relayout was the remaining resize cost.
+#[derive(Clone)]
+pub struct MediaSvg {
+    pub svg: String,
+    pub size: (f32, f32),
+}
+
+static SVG_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<SvgKey, MediaSvg>>> =
+    std::sync::OnceLock::new();
+
+/// Bound on retained SVG bytes; over it the cache is cleared wholesale, the
+/// same simple policy as the raster cache.
+const SVG_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+fn svg_cache() -> std::sync::MutexGuard<'static, std::collections::HashMap<SvgKey, MediaSvg>> {
+    SVG_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+fn cached_svg(key: &SvgKey) -> Option<MediaSvg> {
+    svg_cache().get(key).cloned()
+}
+
+fn store_svg(key: SvgKey, svg: String) -> Option<MediaSvg> {
+    let size = svg_size(&svg)?;
+    let media = MediaSvg { svg, size };
+    let mut cache = svg_cache();
+    let bytes: usize = cache.values().map(|m| m.svg.len()).sum();
+    if bytes + media.svg.len() > SVG_CACHE_BYTES {
+        cache.clear();
+    }
+    cache.insert(key, media.clone());
+    Some(media)
+}
+
+/// LaTeX math set at `font_size` CSS pixels per em in `color`, with its
+/// logical size. RaTeX measures in the same em the browser gives KaTeX
+/// (1.21em of the inherited font size), so callers pass the CSS size;
+/// rasterizing at a DPI scale happens later, in [`rasterize`].
+pub fn math_media(latex: &str, font_size: f32, color: [u8; 3]) -> Option<MediaSvg> {
+    let key = (0u8, latex.to_string(), font_size.to_bits(), color);
+    if let Some(media) = cached_svg(&key) {
+        return Some(media);
+    }
     let nodes = ratex_parser::parse(latex).ok()?;
     let options = ratex_layout::LayoutOptions {
         color: ratex_types::Color::new(
@@ -31,7 +80,28 @@ pub fn math_svg(latex: &str, font_size: f32, color: [u8; 3]) -> Option<String> {
         embed_glyphs: true,
         ..Default::default()
     };
-    Some(ratex_svg::render_to_svg(&list, &svg))
+    let svg = relabel_root_units(&ratex_svg::render_to_svg(&list, &svg));
+    store_svg(key, svg)
+}
+
+/// RaTeX's SVG root labels its box `pt` although the numbers are CSS pixels
+/// (`font_size` is documented as user units per em, i.e. pixels at DPR 1).
+/// Relabel exactly the root width/height as `px`: a 96 dpi rasterizer would
+/// otherwise scale the formula by 96/72.
+fn relabel_root_units(svg: &str) -> String {
+    let Some(end) = svg.find('>') else {
+        return svg.to_string();
+    };
+    let (tag, rest) = svg.split_at(end);
+    let mut tag = tag.to_string();
+    for attr in ["width=\"", "height=\""] {
+        let Some(at) = tag.find(attr) else { continue };
+        let from = at + attr.len();
+        let Some(len) = tag[from..].find("pt\"") else { continue };
+        let to = from + len;
+        tag.replace_range(to..to + 2, "px");
+    }
+    tag + rest
 }
 
 /// SVG for a Mermaid source, rendered headless by Merman.
@@ -39,9 +109,19 @@ pub fn math_svg(latex: &str, font_size: f32, color: [u8; 3]) -> Option<String> {
 /// Labels are emitted as SVG text, not `<foreignObject>` HTML: the rasterizer
 /// is resvg, which has no HTML layout, and Mermaid's own text-label mode is
 /// the canonical headless rendering.
-pub fn diagram_svg(source: &str) -> Option<String> {
+pub fn diagram_media(source: &str) -> Option<MediaSvg> {
+    let key = (1u8, source.to_string(), 0, [0u8; 3]);
+    if let Some(media) = cached_svg(&key) {
+        return Some(media);
+    }
     let config = merman::SourcePresentationConfig::from_value(serde_json::json!({
         "htmlLabels": false,
+        // Mermaid's own typography defaults (theme base), so labels are
+        // measured and painted at the size the WebView uses.
+        "themeVariables": {
+            "fontSize": "16px",
+            "fontFamily": "trebuchet ms, verdana, arial, sans-serif",
+        },
     }));
     let engine = merman::MermaidEngine::new().with_site_config(config);
     let renderer = merman::Renderer::new().with_presentation_engine(engine);
@@ -53,7 +133,7 @@ pub fn diagram_svg(source: &str) -> Option<String> {
         ))
         .ok()?;
     match output {
-        merman::RenderOutput::Svg(Some(svg)) => Some(svg.svg().to_string()),
+        merman::RenderOutput::Svg(Some(svg)) => store_svg(key, svg.svg().to_string()),
         _ => None,
     }
 }
@@ -71,17 +151,75 @@ fn fontdb() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
     .clone()
 }
 
-/// Rasterize an SVG at up to `max_width` logical pixels (its height follows
-/// the SVG's aspect ratio), scaled by `scale` for the display DPI.
-pub fn rasterize(svg: &str, max_width: f32, scale: f32) -> Option<Pixmap> {
-    let options = resvg::usvg::Options {
+fn options() -> resvg::usvg::Options<'static> {
+    resvg::usvg::Options {
         fontdb: fontdb(),
-        // RaTeX writes its box in points (the SVG height is `47.608pt` for a
-        // 47.608 CSS-pixel formula), so 1pt must map to 1px, not 96/72.
-        dpi: 72.0,
         ..Default::default()
-    };
-    let tree = resvg::usvg::Tree::from_str(svg, &options).ok()?;
+    }
+}
+
+/// Logical size of an SVG in CSS pixels, without rasterizing it.
+fn svg_size(svg: &str) -> Option<(f32, f32)> {
+    let tree = resvg::usvg::Tree::from_str(svg, &options()).ok()?;
+    let size = tree.size();
+    Some((size.width(), size.height()))
+}
+
+/// Rasterized SVGs, shared across layouts. A window re-lays out on every
+/// resize, theme change and tab switch; without this every media block would
+/// be rasterized again each time, even when nothing visible changed.
+static RASTER_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(u64, u32, u32), std::sync::Arc<Pixmap>>>,
+> = std::sync::OnceLock::new();
+
+/// Bound on retained rasterized SVG bytes. When exceeded the cache is
+/// cleared wholesale: diagrams repeat within a document, and a clear has the
+/// same worst case as an LRU with far less bookkeeping.
+const RASTER_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Rasterize `svg` at exactly `width` x `height` physical pixels, memoized.
+/// Returns `None` for an unparsable SVG or an impossible size.
+pub fn cached_raster(svg: &str, width: u32, height: u32) -> Option<std::sync::Arc<Pixmap>> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    svg.hash(&mut hasher);
+    let key = (hasher.finish(), width, height);
+    let cache = RASTER_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let lock = || cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = lock().get(&key) {
+        return Some(hit.clone());
+    }
+    let tree = resvg::usvg::Tree::from_str(svg, &options()).ok()?;
+    let size = tree.size();
+    let mut pixmap = Pixmap::new(width, height)?;
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(
+            width as f32 / size.width().max(1.0),
+            height as f32 / size.height().max(1.0),
+        ),
+        &mut pixmap.as_mut(),
+    );
+    let pixmap = std::sync::Arc::new(pixmap);
+    let mut map = lock();
+    let bytes: usize = map
+        .values()
+        .map(|p| p.width() as usize * p.height() as usize * 4)
+        .sum();
+    if bytes + width as usize * height as usize * 4 > RASTER_CACHE_BYTES {
+        map.clear();
+    }
+    map.insert(key, pixmap.clone());
+    Some(pixmap)
+}
+
+/// Rasterize an SVG at up to `max_width` logical pixels (its height follows
+/// the SVG's aspect ratio), scaled by `scale` for the display DPI. The app
+/// rasterizes lazily through [`cached_raster`]; this is the simple form for
+/// tests.
+#[cfg(test)]
+pub fn rasterize(svg: &str, max_width: f32, scale: f32) -> Option<Pixmap> {
+    let tree = resvg::usvg::Tree::from_str(svg, &options()).ok()?;
     let size = tree.size();
     let logical = size.width().max(1.0).min(max_width.max(1.0));
     let w = logical * scale;
@@ -106,30 +244,56 @@ mod tests {
 
     #[test]
     fn math_typesets_to_a_drawable_svg() {
-        let svg = math_svg("x^2 + \\frac{1}{2}", 19.965, [34, 28, 22]).unwrap();
+        let svg = math_media("x^2 + \\frac{1}{2}", 19.965, [34, 28, 22]).unwrap().svg;
         assert!(svg.contains("<svg"), "not an SVG: {}", &svg[..svg.len().min(80)]);
+        // Glyphs come from the embedded KaTeX fonts as outlines. A <text>
+        // with a KaTeX font family would be a silent system-font substitute.
+        assert!(!svg.contains("font-family=\"KaTeX_"), "glyphs not embedded");
+        assert!(svg.contains("<path"), "no glyph outlines");
+        // The root box is CSS pixels, whatever unit RaTeX labels it with: the
+        // rasterized size must equal the declared size at the default 96 dpi.
+        let root = &svg[..svg.find('>').unwrap()];
+        assert!(!root.contains("pt\""), "root box is not in px: {root}");
+        let declared: f32 = root
+            .split("height=\"")
+            .nth(1)
+            .and_then(|v| v.split('"').next())
+            .and_then(|v| v.trim_end_matches("px").parse().ok())
+            .expect("height attribute");
         let px = rasterize(&svg, 400.0, 1.0).unwrap();
+        assert!(
+            (px.height() as f32 - declared).abs() <= 1.0,
+            "rasterized {} vs declared {declared}",
+            px.height()
+        );
         assert!(px.width() > 10 && px.height() > 5, "{}x{}", px.width(), px.height());
         assert!(has_ink(&px), "blank math image");
         // A fraction is taller than a bare symbol at the same size.
-        let tall = rasterize(&math_svg("\\frac{a}{b}", 19.965, [0, 0, 0]).unwrap(), 400.0, 1.0).unwrap();
-        let short = rasterize(&math_svg("x", 19.965, [0, 0, 0]).unwrap(), 400.0, 1.0).unwrap();
+        let tall = rasterize(&math_media("\\frac{a}{b}", 19.965, [0, 0, 0]).unwrap().svg, 400.0, 1.0).unwrap();
+        let short = rasterize(&math_media("x", 19.965, [0, 0, 0]).unwrap().svg, 400.0, 1.0).unwrap();
         assert!(tall.height() > short.height(), "{} vs {}", tall.height(), short.height());
         // Invalid LaTeX is a clean None, not a panic.
-        assert!(math_svg("\\frac{", 19.965, [0, 0, 0]).is_none());
+        assert!(math_media("\\frac{", 19.965, [0, 0, 0]).is_none());
     }
 
     #[test]
     fn mermaid_diagrams_render_to_a_drawable_svg() {
-        let svg = diagram_svg("flowchart TD\n  A[Start] --> B{Choice}\n  B --> C[End]\n").unwrap();
+        let svg = diagram_media("flowchart TD\n  A[Start] --> B{Choice}\n  B --> C[End]\n").unwrap().svg;
         assert!(svg.contains("<svg"));
         // Labels must be real text, not <foreignObject> HTML that resvg drops.
         assert!(!svg.contains("foreignObject"), "HTML labels cannot rasterize");
         let px = rasterize(&svg, 600.0, 1.0).unwrap();
         assert!(px.width() > 10 && px.height() > 10);
         assert!(has_ink(&px), "blank diagram image");
+        // The SVG declares width="100%": the placed image must keep the
+        // viewBox aspect ratio instead of reading 100% as a default viewport.
+        let vb = svg.split("viewBox=\"").nth(1).unwrap().split('"').next().unwrap();
+        let nums: Vec<f32> = vb.split_whitespace().map(|v| v.parse().unwrap()).collect();
+        let aspect = nums[2] / nums[3];
+        let ratio = px.width() as f32 / px.height() as f32;
+        assert!((ratio - aspect).abs() / aspect < 0.01, "aspect {ratio} vs {aspect}");
         // Garbage is a clean None, not a panic.
-        assert!(diagram_svg("this is not mermaid").is_none());
+        assert!(diagram_media("this is not mermaid").is_none());
     }
 
     #[test]
@@ -141,7 +305,7 @@ mod tests {
 
     #[test]
     fn rasterizing_scales_with_dpi() {
-        let svg = math_svg("x", 19.965, [0, 0, 0]).unwrap();
+        let svg = math_media("x", 19.965, [0, 0, 0]).unwrap().svg;
         let one = rasterize(&svg, 100.0, 1.0).unwrap();
         let two = rasterize(&svg, 100.0, 2.0).unwrap();
         assert!(two.width() >= one.width() * 2 - 1, "{} vs {}", two.width(), one.width());

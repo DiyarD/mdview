@@ -162,9 +162,24 @@ pub fn print_pdf(
                     }
                 }
                 Placed::Image(img) if on_page(img.y) => {
+                    // SVGs rasterize here too: the PDF is a static consumer,
+                    // so every media block on the page needs its pixels.
+                    let resolved;
+                    let pixmap = match &img.data {
+                        super::ImageData::Pixels(p) => p,
+                        super::ImageData::Svg(svg) => {
+                            let (pw, ph) =
+                                (img.w.round().max(1.0) as u32, img.h.round().max(1.0) as u32);
+                            let Some(p) = super::media::cached_raster(svg, pw, ph) else {
+                                continue;
+                            };
+                            resolved = p;
+                            resolved.as_ref()
+                        }
+                    };
                     // tiny-skia stores premultiplied RGBA; PDF images are
                     // straight alpha.
-                    let mut data = img.pixmap.data().to_vec();
+                    let mut data = pixmap.data().to_vec();
                     for px in data.chunks_exact_mut(4) {
                         let a = px[3] as u32;
                         if a != 0 && a != 255 {
@@ -175,8 +190,8 @@ pub fn print_pdf(
                     }
                     let image = krilla::image::Image::from_rgba8(
                         data,
-                        img.pixmap.width(),
-                        img.pixmap.height(),
+                        pixmap.width(),
+                        pixmap.height(),
                     );
                     let Some(size) = krilla::geom::Size::from_wh(img.w, img.h) else {
                         continue;

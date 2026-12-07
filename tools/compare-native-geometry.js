@@ -31,22 +31,14 @@ const CDP_PORT = 9335;
 const PINNED = {
   "field-notes.md": [
     {
-      index: 26,
-      maxRel: 0.45,
-      cause:
-        "display equation: KaTeX's `margin:1em 0` lives inside the math span's " +
-        "overflow BFC, so the web block box is the formula (47.6 px) plus 33 px of " +
-        "margins, while native attributes the same margins to the block flow " +
-        "around a 48 px image. The space is identical: the next block starts " +
-        "within 2 px of Chromium's position.",
-    },
-    {
       index: 31,
-      maxRel: 0.15,
+      maxRel: 0.12,
       cause:
-        "Mermaid vs Merman label metrics: Merman measures text deterministically " +
-        "instead of with the browser's system font, so its SVG is 1320x57 where " +
-        "Mermaid's is 1284x70. Both are scaled to the column; refactor.md records " +
+        "Mermaid vs Merman flowchart metrics for the same graph at 16 px: Mermaid's " +
+        "HTML-label SVG is 1284x70, its own SVG-text mode 1287x65, Merman's text-label " +
+        "SVG 1320x57. resvg cannot rasterize foreignObject, so the native path uses text " +
+        "labels; the residual is Merman's deterministic text measurement (no browser font " +
+        "shaping) sizing nodes and rank spacing differently. refactor.md records " +
         "host-dependent Mermaid measurement as a documented Merman delta.",
     },
   ],

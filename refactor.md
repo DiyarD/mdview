@@ -736,10 +736,13 @@ when Merman rejects it). The PDF export reuses the same layout, so math and diag
 parity now runs on the full document with no math/diagram stripping: the index copies the
 TeX/Mermaid source once, which is what Chromium copies before its presentation-only enhancement
 rewrites the DOM. Geometry against Chromium is **PASS** (median height error 0 %, worst 2 %, max
-start drift 7 px, total 0.1 %) with two pinned, explained media deltas: KaTeX keeps its 1em margins
-inside the math span's overflow box, and Merman measures labels deterministically instead of with
-the browser's system font. Inline math in running text is still painted as its TeX source; rendering
-it as an inline box is the next slice.
+start drift 7 px, total 0.1 %) with one pinned, explained media delta: Merman measures labels
+deterministically instead of with the browser's system font (refactor.md already records
+host-dependent Mermaid measurement as a documented Merman delta). Math glyphs are outlined from the
+embedded KaTeX fonts, and media is kept as SVG text in the layout, rasterized lazily for visible
+blocks with bounded caches: re-laying out a 20-diagram document at a new width costs ~4 ms instead
+of re-rendering and re-rasterizing every diagram. Inline math in running text is still painted as
+its TeX source; rendering it as an inline box is the next slice.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)
 - Swap the default; keep the old path behind `--webview` for one release; delete `wry`/`tao`, CM6, and

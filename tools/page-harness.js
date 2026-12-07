@@ -51,7 +51,9 @@ function stageWebAssets(work) {
   for (const name of ["katex.min.js", "katex.min.css"]) {
     fs.writeFileSync(path.join(katex, name), gunzip(path.join(VENDOR, "katex", name + ".gz")));
   }
-  fs.cpSync(path.join(VENDOR, "katex", "fonts"), path.join(katex, "fonts"), { recursive: true });
+  // The page injects the CSS as a <style>, so its relative `fonts/...` URLs
+  // resolve against the document root, not /katex/.
+  fs.cpSync(path.join(VENDOR, "katex", "fonts"), path.join(work, "fonts"), { recursive: true });
   const mermaid = path.join(work, "mermaid");
   fs.mkdirSync(mermaid, { recursive: true });
   fs.writeFileSync(
@@ -87,17 +89,34 @@ function startServer({ work, rootForLocal }) {
 // math span has its KaTeX child and every mermaid div an SVG: a fixed sleep is
 // a race on slow machines, and a failed enhancement must not hang the caller.
 async function waitForEnhancements(send, timeoutMs = 15000) {
-  await send("Runtime.evaluate", {
+  const { result } = await send("Runtime.evaluate", {
     awaitPromise: true,
+    returnByValue: true,
     expression: `new Promise((resolve) => {
       const deadline = Date.now() + ${timeoutMs};
-      const ready = () =>
+      const enhanced = () =>
         [...document.querySelectorAll('.math')].every((el) => el.firstElementChild) &&
         [...document.querySelectorAll('.mermaid')].every((el) => el.querySelector('svg'));
-      const tick = () => { if (ready() || Date.now() > deadline) resolve(true); else setTimeout(tick, 50); };
+      // KaTeX's CSS refers to its fonts relatively; if they are not served,
+      // Chrome silently substitutes and every glyph comparison is invalid.
+      const fonts = () =>
+        !document.querySelector('.math') || document.fonts.check('16px KaTeX_Main');
+      const tick = () => {
+        if (enhanced() && fonts()) resolve("ok");
+        else if (Date.now() > deadline) resolve(enhanced() ? "fonts" : "enhancement");
+        else setTimeout(tick, 50);
+      };
       tick();
     })`,
   });
+  if (result.value !== "ok") {
+    throw new Error(
+      result.value === "fonts"
+        ? "KaTeX fonts are not available: the harness must serve them or glyph comparisons are invalid"
+        : `math/diagram enhancement did not finish within ${timeoutMs}ms: ` +
+          "a missing or broken vendored bundle must fail loudly, not silently"
+    );
+  }
 }
 
 // ---- minimal CDP client -----------------------------------------------------

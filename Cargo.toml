@@ -57,7 +57,7 @@ krilla = { version = "0.8.2", optional = true, features = ["raster-images"] }
 ratex-parser = { version = "0.1.16", optional = true }
 ratex-types = { version = "0.1.16", optional = true }
 ratex-layout = { version = "0.1.16", optional = true }
-ratex-svg = { version = "0.1.16", optional = true }
+ratex-svg = { version = "0.1.16", optional = true, features = ["embed-fonts"] }
 merman = { version = "0.11.0", optional = true }
 resvg = { version = "0.50", optional = true }
 
