@@ -7775,6 +7775,14 @@ mod tests {
                 "width {width}: item bottom {bottom} paints past the layout {}",
                 laid.height
             );
+            // The only trailing space the last block may leave is a display
+            // equation's 1em margin (it lives inside the block, see the math
+            // arm); anything more would be a doubled or stray margin.
+            assert!(
+                laid.height - bottom <= BODY * s + 0.5,
+                "width {width}: {} px of empty space below the last item",
+                laid.height - bottom
+            );
             let page = (PAGE_MAX_WIDTH * s).min(width as f32);
             let center = ((width as f32 - page) / 2.0).max(0.0);
             let first_text_x = laid
