@@ -107,12 +107,16 @@ pub fn output_path(base: Option<&str>, name: &str) -> std::path::PathBuf {
 /// A printable PDF of the document: laid out at the paper's content width,
 /// paginated by `paginate`, and drawn sheet by sheet - text glyph runs, rules,
 /// table frames and lines. Images are the next slice.
-pub fn print_pdf(document: &Document, paper: (f32, f32), base: Option<&str>) -> Vec<u8> {
+pub fn print_pdf(
+    document: &Document,
+    paper: (f32, f32),
+    base: Option<&str>,
+    theme: &Theme,
+) -> Vec<u8> {
     let (top, side, bottom) = print_margins();
     let content_w = paper.0 - side * 2.0;
-    let theme = Theme::light();
     let mut engine = Engine::new();
-    let laid = engine.layout(document, content_w, 1.0, base, &theme);
+    let laid = engine.layout(document, content_w, 1.0, base, theme);
     let pages = paginate(document, &laid, paper.1 - top - bottom);
     // Left edge of the reading column inside the layout: the centred page
     // plus its padding, the same box `NativeView::layout` builds.
@@ -283,7 +287,7 @@ mod tests {
         let document = Document::parse(
             "# Title\n\nA paragraph with **bold** and `code`.\n\n```\nfn main() {}\n```\n\n> quote\n\n| a | b |\n|---|---|\n| 1 | 2 |\n",
         );
-        let pdf = print_pdf(&document, PAPER_A4, None);
+        let pdf = print_pdf(&document, PAPER_A4, None, &crate::native::Theme::light());
         assert!(pdf.starts_with(b"%PDF-"), "not a PDF");
         assert!(pdf.ends_with(b"%%EOF\n") || pdf.ends_with(b"%%EOF"), "no EOF marker");
         assert!(pdf.len() > 1000, "suspiciously small: {}", pdf.len());
@@ -299,11 +303,11 @@ mod tests {
         crate::grant_open_root(dir.to_str().unwrap());
         let base = dir.to_str().unwrap();
         let document = Document::parse("before\n\n![alt](pic.png)\n\nafter\n");
-        let pdf = print_pdf(&document, PAPER_A4, Some(base));
+        let pdf = print_pdf(&document, PAPER_A4, Some(base), &crate::native::Theme::light());
         let hay = String::from_utf8_lossy(&pdf);
         assert!(hay.contains("/Image"), "the image XObject is missing");
         // The same document without a resolvable image is smaller.
-        let plain = print_pdf(&Document::parse("before\n\nafter\n"), PAPER_A4, Some(base));
+        let plain = print_pdf(&Document::parse("before\n\nafter\n"), PAPER_A4, Some(base), &crate::native::Theme::light());
         assert!(pdf.len() > plain.len(), "{} vs {}", pdf.len(), plain.len());
     }
 

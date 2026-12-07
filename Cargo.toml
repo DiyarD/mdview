@@ -54,13 +54,18 @@ skrifa = { version = "0.33", optional = true }
 # Image decoding for the native renderer only (PNG/JPEG/GIF/WebP).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
 krilla = { version = "0.8.2", optional = true, features = ["raster-images"] }
+ratex-parser = { version = "0.1.16", optional = true }
+ratex-types = { version = "0.1.16", optional = true }
+ratex-layout = { version = "0.1.16", optional = true }
+ratex-svg = { version = "0.1.16", optional = true }
+merman = { version = "0.11.0", optional = true }
+resvg = { version = "0.50", optional = true }
 
 [features]
 default = []
 # Native reading renderer (Phase 4): `mdview --native` opens a window painted by
 # our own layout engine instead of WebView2.
-native = ["dep:parley", "dep:tiny-skia", "dep:softbuffer", "dep:skrifa", "dep:image", "dep:krilla"]
-krilla = ["dep:krilla"]
+native = ["dep:parley", "dep:tiny-skia", "dep:softbuffer", "dep:skrifa", "dep:image", "dep:krilla", "dep:ratex-parser", "dep:ratex-types", "dep:ratex-layout", "dep:ratex-svg", "dep:merman", "dep:resvg"]
 
 [profile.release]
 opt-level = "z"

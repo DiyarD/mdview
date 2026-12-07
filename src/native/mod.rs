@@ -32,6 +32,9 @@ use crate::doc::{Block, Document, Heading, ImageInline, Inline, TableBlock};
 /// Phase 6: pagination for printing, and the PDF backend that follows.
 pub mod print;
 
+/// Phase 7: math and diagrams (RaTeX, Merman, resvg).
+pub mod media;
+
 /* ================================= theme ================================= */
 
 #[derive(Clone, Copy)]
@@ -4721,7 +4724,7 @@ pub fn run(
                                     // Print: paginate and write a PDF beside
                                     // the document (there is no native print
                                     // dialog yet).
-                                    let pdf = print::print_pdf(&view.document, print::PAPER_A4, view.base.as_deref());
+                                    let pdf = print::print_pdf(&view.document, print::PAPER_A4, view.base.as_deref(), &view.theme);
                                     let path = print::output_path(view.base.as_deref(), &view.name);
                                     match std::fs::write(&path, &pdf) {
                                         Ok(()) => {
