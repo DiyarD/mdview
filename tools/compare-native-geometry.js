@@ -36,7 +36,7 @@ const PINNED = {
       cause:
         "Mermaid vs Merman flowchart metrics for the same graph at 16 px: Mermaid's " +
         "HTML-label SVG is 1284x70, its own SVG-text mode 1287x65, Merman's text-label " +
-        "SVG 1320x57. resvg cannot rasterize foreignObject, so the native path uses text " +
+        "SVG 1320x59. resvg cannot rasterize foreignObject, so the native path uses text " +
         "labels; the residual is Merman's deterministic text measurement (no browser font " +
         "shaping) sizing nodes and rank spacing differently. refactor.md records " +
         "host-dependent Mermaid measurement as a documented Merman delta.",

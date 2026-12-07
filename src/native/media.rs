@@ -168,13 +168,56 @@ fn svg_size(svg: &str) -> Option<(f32, f32)> {
 /// Rasterized SVGs, shared across layouts. A window re-lays out on every
 /// resize, theme change and tab switch; without this every media block would
 /// be rasterized again each time, even when nothing visible changed.
-static RASTER_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<(u64, u32, u32), std::sync::Arc<Pixmap>>>,
-> = std::sync::OnceLock::new();
+///
+/// The retained bytes are bounded by [`RASTER_CACHE_BYTES`], not by what is
+/// on screen: the cache keeps recently rasterized media from other tabs and
+/// scroll positions too. Eviction is FIFO, which is enough for a cache whose
+/// entries are cheap to re-render deterministically.
+#[derive(Default)]
+struct RasterCache {
+    map: std::collections::HashMap<(u64, u32, u32), std::sync::Arc<Pixmap>>,
+    order: std::collections::VecDeque<(u64, u32, u32)>,
+    bytes: usize,
+}
 
-/// Bound on retained rasterized SVG bytes. When exceeded the cache is
-/// cleared wholesale: diagrams repeat within a document, and a clear has the
-/// same worst case as an LRU with far less bookkeeping.
+impl RasterCache {
+    fn get(&self, key: &(u64, u32, u32)) -> Option<std::sync::Arc<Pixmap>> {
+        self.map.get(key).cloned()
+    }
+
+    /// Store one entry, evicting oldest entries until it fits. An image
+    /// larger than the whole budget is not kept: it would evict everything
+    /// else and still exceed the cap.
+    fn insert_with_budget(&mut self, key: (u64, u32, u32), pixmap: std::sync::Arc<Pixmap>, budget: usize) {
+        let size = pixmap.width() as usize * pixmap.height() as usize * 4;
+        if size > budget {
+            return;
+        }
+        while self.bytes + size > budget {
+            let Some(old) = self.order.pop_front() else { break };
+            if let Some(dropped) = self.map.remove(&old) {
+                self.bytes -= dropped.width() as usize * dropped.height() as usize * 4;
+            }
+        }
+        if let Some(previous) = self.map.insert(key, pixmap) {
+            self.bytes -= previous.width() as usize * previous.height() as usize * 4;
+        } else {
+            self.order.push_back(key);
+        }
+        self.bytes += size;
+    }
+}
+
+// Rasterizations performed on this thread, for tests that distinguish
+// layout (must not rasterize) from paint (must).
+#[cfg(test)]
+thread_local! {
+    pub static RASTERIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+static RASTER_CACHE: std::sync::OnceLock<std::sync::Mutex<RasterCache>> = std::sync::OnceLock::new();
+
+/// Bound on retained rasterized SVG bytes.
 const RASTER_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Rasterize `svg` at exactly `width` x `height` physical pixels, memoized.
@@ -184,11 +227,21 @@ pub fn cached_raster(svg: &str, width: u32, height: u32) -> Option<std::sync::Ar
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     svg.hash(&mut hasher);
     let key = (hasher.finish(), width, height);
-    let cache = RASTER_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let cache = RASTER_CACHE.get_or_init(|| std::sync::Mutex::new(RasterCache::default()));
     let lock = || cache.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(hit) = lock().get(&key) {
-        return Some(hit.clone());
+        return Some(hit);
     }
+    #[cfg(test)]
+    RASTERIZATIONS.with(|n| n.set(n.get() + 1));
+    let pixmap = std::sync::Arc::new(rasterize_at(svg, width, height)?);
+    lock().insert_with_budget(key, pixmap.clone(), RASTER_CACHE_BYTES);
+    Some(pixmap)
+}
+
+/// Rasterize `svg` into exactly `width` x `height` physical pixels. Returns
+/// `None` for an unparsable SVG or an impossible size.
+pub fn rasterize_at(svg: &str, width: u32, height: u32) -> Option<Pixmap> {
     let tree = resvg::usvg::Tree::from_str(svg, &options()).ok()?;
     let size = tree.size();
     let mut pixmap = Pixmap::new(width, height)?;
@@ -200,16 +253,6 @@ pub fn cached_raster(svg: &str, width: u32, height: u32) -> Option<std::sync::Ar
         ),
         &mut pixmap.as_mut(),
     );
-    let pixmap = std::sync::Arc::new(pixmap);
-    let mut map = lock();
-    let bytes: usize = map
-        .values()
-        .map(|p| p.width() as usize * p.height() as usize * 4)
-        .sum();
-    if bytes + width as usize * height as usize * 4 > RASTER_CACHE_BYTES {
-        map.clear();
-    }
-    map.insert(key, pixmap.clone());
     Some(pixmap)
 }
 
@@ -301,6 +344,29 @@ mod tests {
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="24"><text x="2" y="18" font-size="16" font-family="Arial">Hello</text></svg>"#;
         let px = rasterize(svg, 200.0, 1.0).unwrap();
         assert!(has_ink(&px), "text did not paint: the font database is empty");
+    }
+
+    #[test]
+    fn the_raster_cache_is_bounded_and_reuses_entries() {
+        let svg = math_media("x^2 + y^2", 19.965, [0, 0, 0]).unwrap().svg;
+        let a = cached_raster(&svg, 100, 50).unwrap();
+        let b = cached_raster(&svg, 100, 50).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "a repeated raster was re-rendered");
+        // A different size is a different entry.
+        let c = cached_raster(&svg, 50, 25).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a, &c));
+        // FIFO eviction, and a single image larger than the whole budget is
+        // not kept (it would evict everything and still exceed the cap).
+        let sprite = |n: u32| std::sync::Arc::new(Pixmap::new(n, 1).unwrap());
+        let mut cache = RasterCache::default();
+        cache.insert_with_budget((1, 1, 1), sprite(10), 80); // 10 px = 40 B
+        cache.insert_with_budget((2, 1, 1), sprite(10), 80);
+        assert!(cache.get(&(1, 1, 1)).is_some() && cache.get(&(2, 1, 1)).is_some());
+        cache.insert_with_budget((3, 1, 1), sprite(10), 80);
+        assert!(cache.get(&(1, 1, 1)).is_none(), "the oldest entry was not evicted");
+        assert!(cache.bytes <= 80, "cache holds {} bytes", cache.bytes);
+        cache.insert_with_budget((4, 1, 1), sprite(100), 80);
+        assert!(cache.get(&(4, 1, 1)).is_none(), "an oversized entry was cached");
     }
 
     #[test]

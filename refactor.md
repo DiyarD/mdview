@@ -692,12 +692,12 @@ document index: it shows the last 512 chars taken from the end (O(1) in the quer
 by the line's own offset and paragraph direction so RTL and mixed queries paint with the caret at
 the logical end and the last logical run kept visible, glyphs clipped to the query area. Find
 matches are recomputed when the layout generation changes (document or resize). Tests:
-**183 native** (20 find tests: folding incl. σ/ς,
+**211 native** (20 find tests: folding incl. σ/ς,
 ß and a ligature, a 2000-case randomized comparison against a brute-force definition, the cap, wrap
 navigation, seeding, reveal inside a multi-line paragraph, highlight pixels at a nonzero run offset,
 bar clipping, RTL/LTR/mixed anchoring (bbox, overflow edges, wide opposing runs) and the anchor and
 caret/run-span math against independent oracles, index-box culling and position-independent search
-cost, image-alt highlight and reveal, document change, key handling), **110 default**; UI
+cost, image-alt highlight and reveal, document change, key handling), **111 default**; UI
 **156/156**.
 
 Unicode corpus (`tools/unicode-parity.md`): Arabic, Hebrew, Sorani Kurdish, Persian, mixed bidi,
@@ -740,9 +740,16 @@ start drift 7 px, total 0.1 %) with one pinned, explained media delta: Merman me
 deterministically instead of with the browser's system font (refactor.md already records
 host-dependent Mermaid measurement as a documented Merman delta). Math glyphs are outlined from the
 embedded KaTeX fonts, and media is kept as SVG text in the layout, rasterized lazily for visible
-blocks with bounded caches: re-laying out a 20-diagram document at a new width costs ~4 ms instead
-of re-rendering and re-rasterizing every diagram. Inline math in running text is still painted as
-its TeX source; rendering it as an inline box is the next slice.
+blocks with bounded caches: re-laying out a 20-diagram document at a new width costs a few
+milliseconds instead of re-rendering and re-rasterizing every diagram (measured 4.3 ms in a debug
+build; the red-team's independent probe measured 1.9 ms). The PDF rasterizes media at 3x (about
+288 dpi) with a per-image pixel budget, so a printed diagram is not a 96 dpi screenshot. Two media
+deltas are recorded rather than hidden: Merman's deterministic label measurement (above), and a
+display equation wider than the reading column. The WebView keeps such a formula at natural size
+inside `overflow-x:auto` (it clips and scrolls); the native view has no horizontal scrolling, so it
+scales the formula down to the column instead - the whole formula stays visible, at a smaller size,
+and the same fit rule is what print needs. Inline math in running text is still painted as its TeX
+source; rendering it as an inline box is the next slice.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)
 - Swap the default; keep the old path behind `--webview` for one release; delete `wry`/`tao`, CM6, and

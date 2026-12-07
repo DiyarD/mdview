@@ -99,8 +99,11 @@ async function waitForEnhancements(send, timeoutMs = 15000) {
         [...document.querySelectorAll('.mermaid')].every((el) => el.querySelector('svg'));
       // KaTeX's CSS refers to its fonts relatively; if they are not served,
       // Chrome silently substitutes and every glyph comparison is invalid.
+      // Check the family the base text uses and fail on ANY font face that
+      // already failed to load (a missing KaTeX_Math, Size2, ... included).
       const fonts = () =>
-        !document.querySelector('.math') || document.fonts.check('16px KaTeX_Main');
+        (!document.querySelector('.math') || document.fonts.check('16px KaTeX_Main')) &&
+        [...document.fonts].every((f) => f.status !== "error");
       const tick = () => {
         if (enhanced() && fonts()) resolve("ok");
         else if (Date.now() > deadline) resolve(enhanced() ? "fonts" : "enhancement");

@@ -22,8 +22,8 @@
 const fs = require("fs");
 const path = require("path");
 const {
-  ROOT, VENDOR, VIEW_W, sleep,
-  gunzip, buildPage, startServer,
+  ROOT, VIEW_W, sleep,
+  buildPage, startServer, stageWebAssets,
   cdp, newPage, waitForRender, settle, docHeight, spawnChrome,
 } = require("./page-harness");
 
@@ -81,16 +81,10 @@ async function main() {
     if (f.endsWith(".png")) fs.rmSync(path.join(outDir, f));   // drop stale shots
   }
   fs.rmSync(work, { recursive: true, force: true });
-  fs.mkdirSync(path.join(work, "katex", "fonts"), { recursive: true });
-  fs.mkdirSync(path.join(work, "mermaid"), { recursive: true });
+  fs.mkdirSync(work, { recursive: true });
 
   // ---- vendored renderer assets, inflated so the browser can load them --------
-  fs.writeFileSync(path.join(work, "katex", "katex.min.js"), gunzip(path.join(VENDOR, "katex", "katex.min.js.gz")));
-  fs.writeFileSync(path.join(work, "katex", "katex.min.css"), gunzip(path.join(VENDOR, "katex", "katex.min.css.gz")));
-  fs.writeFileSync(path.join(work, "mermaid", "mermaid.min.js"), gunzip(path.join(VENDOR, "mermaid", "mermaid.min.js.gz")));
-  for (const f of fs.readdirSync(path.join(VENDOR, "katex", "fonts"))) {
-    fs.copyFileSync(path.join(VENDOR, "katex", "fonts", f), path.join(work, "katex", "fonts", f));
-  }
+  stageWebAssets(work);
   // Answers the IPC calls boot() makes, so the real pipeline runs untouched.
   const shim =
     "window.__MDVIEW_FIXTURE_HTML__ = " + JSON.stringify(bodyHtml) + ";\n" +

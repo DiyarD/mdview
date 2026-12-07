@@ -6,7 +6,7 @@
 // Both sides render the SAME document:
 //   1. Rust `fixture_render` produces the shipping HTML body;
 //   2. headless Chrome copies the whole rendered body (real Ctrl+C, real
-//      clipboard) - that is the user-level oracle;
+//      clipboard) - the oracle, taken before enhancement (see below);
 //   3. Rust `copy_fixture` lays the same document out natively and writes
 //      `LaidOut.text` (what Ctrl+A/Ctrl+C yields);
 //   4. the two strings are compared after normalizing CRLF to LF.
@@ -16,7 +16,9 @@
 // their DOM fragments (one line per glyph span, diagram labels) rather than
 // the document text. The native index copies the TeX/Mermaid source once,
 // which is the text the document model contains - so the oracle is the page
-// as rendered from that model, before the JS enhancement rewrites it.
+// as rendered from that model, before the JS enhancement rewrites it. This is
+// a deliberate divergence from the clipboard after enhancement, not a claim
+// that the enhanced clipboard equals this one.
 //
 // Any difference is printed as a context window around the first mismatch.
 

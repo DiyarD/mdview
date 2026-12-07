@@ -1889,7 +1889,11 @@ impl<'a> Cursor<'a> {
         let column = (self.width - self.indent).max(1.0);
         let (natural_w, natural_h) = media.size;
         // Physical size, like every other item: cap the logical width to the
-        // column, keep the aspect ratio, then scale for the display DPI.
+        // column, keep the aspect ratio, then scale for the display DPI. A
+        // formula wider than the column is scaled down: the WebView keeps it
+        // at natural size and scrolls it inside `overflow-x:auto`, while the
+        // native view has no horizontal scrolling (a delta recorded in
+        // refactor.md).
         let logical = natural_w.max(1.0).min(column / s);
         let factor = logical / natural_w.max(1.0);
         let w = logical * s;
@@ -2370,12 +2374,15 @@ fn math_copy_text(tex: &str) -> String {
 }
 
 /// A fenced block whose info string asks for Mermaid. The WebView matches
-/// `code.language-mermaid`, which is the first word of the info string,
-/// case-insensitively.
+/// `code.language-mermaid, code[class*="language-mermaid"]`: the class is
+/// `language-` plus the info string's first word, and class selectors are
+/// case-sensitive -- so `Mermaid` stays a code block, exactly as here.
 fn is_mermaid(code: &CodeBlock) -> bool {
-    code.info
-        .as_deref()
-        .is_some_and(|info| info.trim_start().to_ascii_lowercase().starts_with("mermaid"))
+    code.info.as_deref().is_some_and(|info| {
+        info.split_whitespace()
+            .next()
+            .is_some_and(|word| word.starts_with("mermaid"))
+    })
 }
 
 /* ================================ painting =============================== */
@@ -2505,6 +2512,28 @@ fn blit_mask(out: &mut Pixmap, mask: &GlyphMask, x: i32, y: i32, color: [u8; 4])
 pub struct PaintStats {
     pub items_visited: usize,
     pub glyphs_painted: usize,
+}
+
+/// A visible outline for media that could not be rasterized (allocation
+/// failure): a silent hole would make a failure look like empty space.
+fn paint_media_placeholder(out: &mut Pixmap, img: &PlacedImage, scroll: f32, theme: &Theme) {
+    let Some(rect) =
+        tiny_skia::Rect::from_xywh(img.x, img.y - scroll, img.w.max(1.0), img.h.max(1.0))
+    else {
+        return;
+    };
+    let mut pb = PathBuilder::new();
+    pb.push_rect(rect);
+    let Some(path) = pb.finish() else { return };
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+    out.stroke_path(
+        &path,
+        &paint,
+        &tiny_skia::Stroke::default(),
+        Transform::identity(),
+        None,
+    );
 }
 
 /// `paint` without a selection; kept for tests that don't care about it.
@@ -2651,6 +2680,7 @@ pub fn paint_highlights(
                         let (pw, ph) =
                             (img.w.round().max(1.0) as u32, img.h.round().max(1.0) as u32);
                         let Some(p) = media::cached_raster(svg, pw, ph) else {
+                            paint_media_placeholder(out, img, scroll, theme);
                             continue;
                         };
                         resolved = p;
@@ -4603,6 +4633,8 @@ pub enum TabAction {
     Activate(usize),
     Close(usize),
     New,
+    /// Save/export the active document as a PDF (the same action as Ctrl+P).
+    ExportPdf,
 }
 
 /// Paint the tab strip across the top of the window: one card per tab (title
@@ -4710,6 +4742,43 @@ fn paint_tabs(
             out.stroke_path(&path, &glyph, &line, Transform::identity(), None);
         }
     }
+    // Export-as-PDF button, right-aligned: the chrome's print action (Ctrl+P
+    // is the same). A word rather than a glyph keeps it legible without an
+    // icon font.
+    let btn_w = 34.0 * s;
+    let btn_h = 22.0 * s;
+    if let Some(rect) = tiny_skia::Rect::from_xywh(
+        out.width() as f32 - pad - btn_w,
+        card_y + (card_h - btn_h) / 2.0,
+        btn_w,
+        btn_h,
+    ) {
+        hits.push((rect, TabAction::ExportPdf));
+        if let Some(path) = rounded_rect_path(rect, 5.0 * s) {
+            let mut stroke = Paint::default();
+            stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+            let line = tiny_skia::Stroke { width: s, ..Default::default() };
+            out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+        }
+        let layout = engine.text_layout(
+            "PDF",
+            1.0e6,
+            TAB_FONT - 2.5,
+            SANS,
+            color(theme.quote),
+            &[],
+            1.0,
+        );
+        let placed = PlacedText {
+            x: rect.x() + (btn_w - layout.width()) / 2.0,
+            y: rect.y() + (btn_h - layout.height()) / 2.0,
+            layout,
+            range: 0..0,
+            extent: (0.0, 0.0),
+            suffix_len: 0,
+        };
+        paint_text(out, &placed, 0.0, cache, None);
+    }
     h
 }
 
@@ -4745,6 +4814,23 @@ fn load_annotations(view: &mut NativeView, document_id: Option<i64>, dark: bool)
         })
         .collect();
     view.set_annotations(&items);
+}
+
+/// Save/export the active document as a PDF beside it (or in the temp
+/// directory), then hand it to the system PDF viewer: there is no native
+/// print dialog. Ctrl+P and the tab strip's PDF button both run this.
+fn export_pdf(view: &NativeView) {
+    let pdf = print::print_pdf(&view.document, print::PAPER_A4, view.base.as_deref(), &view.theme);
+    let path = print::output_path(view.base.as_deref(), &view.name);
+    match std::fs::write(&path, &pdf) {
+        Ok(()) => {
+            eprintln!("mdview: exported {}", path.display());
+            if let Err(e) = crate::open_external(&path.to_string_lossy()) {
+                eprintln!("mdview: could not open {}: {e}", path.display());
+            }
+        }
+        Err(e) => eprintln!("mdview: could not write {}: {e}", path.display()),
+    }
 }
 
 pub fn run(
@@ -4856,6 +4942,7 @@ pub fn run(
                                             view.close(i);
                                         }
                                         Some(TabAction::New) => view.open("", String::new()),
+                                        Some(TabAction::ExportPdf) => export_pdf(&view),
                                         None => {}
                                     }
                                     if hit.is_some() {
@@ -4972,27 +5059,7 @@ pub fn run(
                                     // Print: paginate and write a PDF beside
                                     // the document (there is no native print
                                     // dialog yet).
-                                    let pdf = print::print_pdf(&view.document, print::PAPER_A4, view.base.as_deref(), &view.theme);
-                                    let path = print::output_path(view.base.as_deref(), &view.name);
-                                    match std::fs::write(&path, &pdf) {
-                                        Ok(()) => {
-                                            eprintln!("mdview: printed to {}", path.display());
-                                            // Preview: hand it to the system
-                                            // PDF viewer, which prints it.
-                                            if let Err(e) =
-                                                crate::open_external(&path.to_string_lossy())
-                                            {
-                                                eprintln!(
-                                                    "mdview: could not open {}: {e}",
-                                                    path.display()
-                                                );
-                                            }
-                                        }
-                                        Err(e) => eprintln!(
-                                            "mdview: could not write {}: {e}",
-                                            path.display()
-                                        ),
-                                    }
+                                    export_pdf(&view);
                                     return;
                                 }
                                 Key::Character(c) if c.eq_ignore_ascii_case("h") && modifiers.alt_key() => {
@@ -7309,9 +7376,13 @@ mod tests {
             TabAction::Close(0),
             TabAction::Close(1),
             TabAction::New,
+            TabAction::ExportPdf,
         ] {
             assert!(actions.contains(&want), "missing {want:?} in {actions:?}");
         }
+        // The PDF button sits at the right edge, inside the strip.
+        let pdf = hits.iter().find(|(_, a)| *a == TabAction::ExportPdf).unwrap().0;
+        assert!(pdf.right() <= 600.0 && pdf.right() > 600.0 - TAB_STRIP, "{pdf:?}");
         // A close box is hit before its card, so clicks on it close.
         let close0 = hits.iter().position(|(_, a)| *a == TabAction::Close(0)).unwrap();
         let card0 = hits.iter().position(|(_, a)| *a == TabAction::Activate(0)).unwrap();
@@ -7775,11 +7846,13 @@ mod tests {
                 "width {width}: item bottom {bottom} paints past the layout {}",
                 laid.height
             );
-            // The only trailing space the last block may leave is a display
-            // equation's 1em margin (it lives inside the block, see the math
-            // arm); anything more would be a doubled or stray margin.
+            // A display equation's 1em margin lives inside its block (see the
+            // math arm), and item_extent already adds the image's descent, so
+            // the last item's extent reaches the layout height: any non-zero
+            // trailing gap means the margin was dropped from the extent or
+            // doubled into the flow.
             assert!(
-                laid.height - bottom <= BODY * s + 0.5,
+                laid.height - bottom <= 0.5,
                 "width {width}: {} px of empty space below the last item",
                 laid.height - bottom
             );
@@ -8323,6 +8396,32 @@ mod tests {
         assert!((view.scroll - want).abs() < 0.01, "{} vs {want}", view.scroll);
         view.scroll_top();
         assert_eq!(view.scroll, 0.0);
+    }
+
+    #[test]
+    fn layout_keeps_media_as_svg_until_paint() {
+        // Layout runs on every resize; rasterizing there would re-render every
+        // diagram each time. Only paint (and the PDF) may pay for pixels.
+        let document = Document::parse("```mermaid\ngraph LR\n  A --> B\n```\n");
+        let mut engine = Engine::new();
+        let laid = engine.layout(&document, 788.0, 1.0, None, &Theme::light());
+        let before = media::RASTERIZATIONS.with(|n| n.get());
+        assert_eq!(before, 0, "layout rasterized media");
+
+        let mut out = Pixmap::new(788, laid.height.ceil().max(1.0) as u32).unwrap();
+        let mut cache = GlyphCache::new();
+        paint(&mut out, &laid, &Theme::light(), 0.0, &mut cache);
+        let painted = media::RASTERIZATIONS.with(|n| n.get());
+        assert!(painted > 0, "paint did not rasterize the diagram");
+
+        // A new width re-lays out; the diagram's SVG is unchanged, so nothing
+        // is rasterized again.
+        let _ = engine.layout(&document, 700.0, 1.0, None, &Theme::light());
+        assert_eq!(
+            media::RASTERIZATIONS.with(|n| n.get()),
+            painted,
+            "re-layout rasterized media again"
+        );
     }
 
     #[test]

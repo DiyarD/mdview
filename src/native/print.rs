@@ -76,10 +76,50 @@ use krilla::color::rgb;
 use krilla::geom::Point;
 use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
-use krilla::paint::Fill;
+use krilla::paint::{Fill, Stroke};
 use krilla::surface::Surface;
 use krilla::text::{Font, GlyphId, KrillaGlyph};
 use krilla::Document as PdfDocument;
+
+/// Media in the PDF is a bitmap: the layout is in CSS pixels and the sheet
+/// draws the same box physically, so rasterizing at 1x would print a ~96 dpi
+/// screenshot. 3x is about 288 dpi, the usual print resolution.
+const PRINT_RASTER_SCALE: f32 = 3.0;
+
+/// Per-image pixel budget (~32 MB of RGBA). A very tall diagram lowers its
+/// scale to fit instead of allocating unbounded memory for one page.
+const PRINT_RASTER_MAX_PIXELS: f32 = 8.0 * 1024.0 * 1024.0;
+
+/// Raster size for a laid-out `w` x `h` media box: [`PRINT_RASTER_SCALE`],
+/// reduced when the result would exceed [`PRINT_RASTER_MAX_PIXELS`].
+fn print_raster_size(w: f32, h: f32) -> (u32, u32) {
+    let (w, h) = (w.max(1.0), h.max(1.0));
+    let scale = PRINT_RASTER_SCALE.min((PRINT_RASTER_MAX_PIXELS / (w * h)).sqrt());
+    (
+        (w * scale).round().max(1.0) as u32,
+        (h * scale).round().max(1.0) as u32,
+    )
+}
+
+/// A visible outline for media that could not be rasterized (allocation
+/// failure): a silent hole would make a failure look like empty space.
+fn media_placeholder(surface: &mut Surface<'_>, x: f32, y: f32, w: f32, h: f32) {
+    let mut pb = krilla::geom::PathBuilder::new();
+    pb.move_to(x, y);
+    pb.line_to(x + w, y);
+    pb.line_to(x + w, y + h);
+    pb.line_to(x, y + h);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        surface.set_fill(None);
+        surface.set_stroke(Some(Stroke {
+            paint: rgb::Color::new(180, 60, 60).into(),
+            width: 1.0,
+            ..Default::default()
+        }));
+        surface.draw_path(&path);
+    }
+}
 
 fn pdf_fill(color: [u8; 4]) -> Option<Fill> {
     Some(Fill {
@@ -104,7 +144,8 @@ pub fn output_path(base: Option<&str>, name: &str) -> std::path::PathBuf {
 
 /// A printable PDF of the document: laid out at the paper's content width,
 /// paginated by `paginate`, and drawn sheet by sheet - text glyph runs, rules,
-/// table frames and lines. Images are the next slice.
+/// table frames and lines, and images (media rasterized at print resolution,
+/// see [`print_raster_size`]).
 pub fn print_pdf(
     document: &Document,
     paper: (f32, f32),
@@ -163,18 +204,26 @@ pub fn print_pdf(
                 }
                 Placed::Image(img) if on_page(img.y) => {
                     // SVGs rasterize here too: the PDF is a static consumer,
-                    // so every media block on the page needs its pixels.
+                    // so every media block on the page needs its pixels - at
+                    // print resolution, and without touching the screen's
+                    // raster cache.
                     let resolved;
                     let pixmap = match &img.data {
                         super::ImageData::Pixels(p) => p,
                         super::ImageData::Svg(svg) => {
-                            let (pw, ph) =
-                                (img.w.round().max(1.0) as u32, img.h.round().max(1.0) as u32);
-                            let Some(p) = super::media::cached_raster(svg, pw, ph) else {
+                            let (pw, ph) = print_raster_size(img.w, img.h);
+                            let Some(p) = super::media::rasterize_at(svg, pw, ph) else {
+                                media_placeholder(
+                                    &mut surface,
+                                    img.x - column_x + side,
+                                    img.y - page_top + top,
+                                    img.w,
+                                    img.h,
+                                );
                                 continue;
                             };
                             resolved = p;
-                            resolved.as_ref()
+                            &resolved
                         }
                     };
                     // tiny-skia stores premultiplied RGBA; PDF images are
@@ -293,6 +342,30 @@ mod tests {
             output_path(Some(&file.to_string_lossy()), "notes.md"),
             std::env::temp_dir().join("mdview.pdf")
         );
+    }
+
+    #[test]
+    fn pdf_media_is_rasterized_at_print_resolution() {
+        // The PDF keeps the layout's CSS px geometry but must not print a
+        // 96 dpi screenshot: a 100 x 50 box rasterizes at 3x.
+        assert_eq!(print_raster_size(100.0, 50.0), (300, 150));
+        // A very tall image is capped by the pixel budget, lowering its scale.
+        let (w, h) = print_raster_size(700.0, 100_000.0);
+        assert!(
+            w as f32 * h as f32 <= PRINT_RASTER_MAX_PIXELS * 1.01,
+            "{w}x{h} exceeds the budget"
+        );
+        assert!(h < 300_000, "the scale was not lowered: {w}x{h}");
+        // Degenerate boxes still get a pixel.
+        assert_eq!(print_raster_size(0.0, 0.0), (3, 3));
+    }
+
+    #[test]
+    fn math_reaches_the_pdf_as_an_image() {
+        let document = Document::parse("inline $x^2$ and\n\n$$\\frac{a}{b}$$\n");
+        let pdf = print_pdf(&document, PAPER_A4, None, &crate::native::Theme::light());
+        let hay = String::from_utf8_lossy(&pdf);
+        assert!(hay.contains("/Image"), "the math XObject is missing");
     }
 
     #[test]
