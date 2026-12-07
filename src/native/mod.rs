@@ -5868,7 +5868,44 @@ mod tests {
             "annotation beat the find match on an index box"
         );
         let px = both.pixel(15, 12).unwrap();
-        assert_ne!([px.red(), px.green(), px.blue()], [255, 0, 0], "annotation painted");
+        assert_ne!(
+            [px.red(), px.green(), px.blue()],
+            [255, 0, 0],
+            "the annotation painted over the match"
+        );
+        // The rest of the chain: the selection and the current match alone
+        // must each beat the annotation too.
+        for (sel, cur) in [(Some(0..5), None), (None, Some(0..5))] {
+            let mut with = Pixmap::new(100, 100).unwrap();
+            paint_highlights(
+                &mut with,
+                &laid,
+                &theme,
+                0.0,
+                &mut GlyphCache::new(),
+                sel.as_ref(),
+                &[],
+                cur.as_ref(),
+                &[ann(0..5)],
+            );
+            let mut without = Pixmap::new(100, 100).unwrap();
+            paint_highlights(
+                &mut without,
+                &laid,
+                &theme,
+                0.0,
+                &mut GlyphCache::new(),
+                sel.as_ref(),
+                &[],
+                cur.as_ref(),
+                &[],
+            );
+            assert_eq!(
+                with.data(),
+                without.data(),
+                "annotation beat a stronger layer ({sel:?}, {cur:?}) on an index box"
+            );
+        }
     }
 
     #[test]
