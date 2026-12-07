@@ -2762,6 +2762,9 @@ pub struct NativeView {
     pub scale: f32,
     pub scroll: f32,
     pub content_height: f32,
+    /// Window chrome above the document (the tab strip): layout starts below
+    /// it, and the find bar and scrollbar stay clear of it.
+    pub top_inset: f32,
     /// Document base (directory or URL) for relative media refs.
     pub base: Option<String>,
     pub engine: Engine,
@@ -3293,6 +3296,7 @@ impl NativeView {
             scale: 1.0,
             scroll: 0.0,
             content_height: 0.0,
+            top_inset: 0.0,
             base: None,
             engine: Engine::new(),
             selection: None,
@@ -3418,6 +3422,15 @@ impl NativeView {
             })
             .collect();
         self.annotation_gen = self.laid_gen;
+    }
+
+    /// Set the window chrome's height above the document; a change
+    /// invalidates the layout.
+    pub fn set_top_inset(&mut self, inset: f32) {
+        if (self.top_inset - inset).abs() > 0.01 {
+            self.top_inset = inset;
+            self.laid = None;
+        }
     }
 
     pub fn scroll_by(&mut self, delta: f32) {
@@ -3912,7 +3925,7 @@ impl NativeView {
         // content is 40px, not 156.
         let page = (PAGE_MAX_WIDTH * s).min(self.width as f32);
         let pad_x = PAGE_PAD_X * s;
-        let pad_top = PAGE_PAD_TOP * s;
+        let pad_top = PAGE_PAD_TOP * s + self.top_inset;
         let pad_bottom = PAGE_PAD_BOTTOM * s;
         let center = ((self.width as f32 - page) / 2.0).max(0.0);
         let column = (page - pad_x * 2.0).max(80.0 * s);
@@ -3999,10 +4012,10 @@ impl NativeView {
         // Scrollbar
         if self.content_height > self.height as f32 {
             let s = self.scale;
-            let track_h = self.height as f32;
+            let track_h = (self.height as f32 - self.top_inset).max(1.0);
             let thumb_h = (track_h * track_h / self.content_height).max(32.0 * s);
-            let thumb_y = (track_h - thumb_h) * self.scroll
-                / (self.content_height - track_h).max(1.0);
+            let thumb_y = self.top_inset
+                + (track_h - thumb_h) * self.scroll / (self.content_height - track_h).max(1.0);
             let mut paint = Paint::default();
             paint.set_color_rgba8(
                 self.theme.quote_bar[0],
@@ -4031,7 +4044,7 @@ impl NativeView {
         let bar_h = 34.0 * s;
         // Clear of the scrollbar's 8px track.
         let x0 = width - bar_w - margin - 10.0 * s;
-        let y0 = margin;
+        let y0 = margin + self.top_inset;
         let Some(rect) = tiny_skia::Rect::from_xywh(x0, y0, bar_w, bar_h) else { return };
         if let Some(path) = rounded_rect_path(rect, 8.0 * s) {
             let mut fill = Paint::default();
@@ -4259,6 +4272,129 @@ impl std::ops::DerefMut for Tabs {
     }
 }
 
+/* ----------------------------- tab strip ----------------------------- */
+
+/// Tab strip height, logical px.
+const TAB_STRIP: f32 = 38.0;
+/// Tab title size, logical px.
+const TAB_FONT: f32 = 12.5;
+
+/// What a click on the tab strip does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum TabAction {
+    Activate(usize),
+    Close(usize),
+    New,
+}
+
+/// Paint the tab strip across the top of the window: one card per tab (title
+/// and close box) and a "+" box. Fills `hits` with the physical-pixel rects
+/// for click handling, close boxes first so they win over their card.
+/// Returns the strip height.
+fn paint_tabs(
+    out: &mut Pixmap,
+    tabs: &Tabs,
+    engine: &mut Engine,
+    cache: &mut GlyphCache,
+    hits: &mut Vec<(tiny_skia::Rect, TabAction)>,
+) -> f32 {
+    let s = tabs.scale;
+    let theme = tabs.theme;
+    let h = TAB_STRIP * s;
+    hits.clear();
+    let mut fill = Paint::default();
+    fill.set_color_rgba8(theme.bg[0], theme.bg[1], theme.bg[2], 255);
+    if let Some(rect) = tiny_skia::Rect::from_xywh(0.0, 0.0, out.width() as f32, h) {
+        out.fill_rect(rect, &fill, Transform::identity(), None);
+    }
+    // The strip's baseline rule.
+    let mut rule = Paint::default();
+    rule.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+    if let Some(rect) = tiny_skia::Rect::from_xywh(0.0, h - s, out.width() as f32, s) {
+        out.fill_rect(rect, &rule, Transform::identity(), None);
+    }
+    let pad = 8.0 * s;
+    let card_h = h - 8.0 * s;
+    let card_y = 4.0 * s;
+    let close_w = 16.0 * s;
+    let mut x = pad;
+    for i in 0..tabs.len() {
+        let active = i == tabs.active();
+        let brush = color(if active { theme.fg } else { theme.quote });
+        let layout = engine.text_layout(tabs.title(i), 1.0e6, TAB_FONT, SANS, brush, &[], 1.4);
+        let card_w = (layout.width() + pad * 3.0 + close_w)
+            .min(240.0 * s)
+            .max(80.0 * s);
+        let Some(rect) = tiny_skia::Rect::from_xywh(x, card_y, card_w, card_h) else { continue };
+        // The active card is raised.
+        if active {
+            if let Some(path) = rounded_rect_path(rect, 7.0 * s) {
+                let mut card = Paint::default();
+                card.set_color_rgba8(theme.card[0], theme.card[1], theme.card[2], 255);
+                out.fill_path(&path, &card, FillRule::Winding, Transform::identity(), None);
+                let mut stroke = Paint::default();
+                stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+                let line = tiny_skia::Stroke { width: s, ..Default::default() };
+                out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+            }
+        }
+        // Title, clipped to the room left of the close box.
+        let text_x = x + pad;
+        let text_y = card_y + (card_h - layout.height()) / 2.0;
+        let placed = PlacedText {
+            x: text_x,
+            y: text_y,
+            layout,
+            range: 0..0,
+            extent: (0.0, 0.0),
+            suffix_len: 0,
+        };
+        paint_text(out, &placed, 0.0, cache, Some((text_x, x + card_w - close_w - pad)));
+        // Close box: a small ×.
+        let close_x = x + card_w - close_w - pad / 2.0;
+        if let Some(crect) =
+            tiny_skia::Rect::from_xywh(close_x, card_y + (card_h - close_w) / 2.0, close_w, close_w)
+        {
+            hits.push((crect, TabAction::Close(i)));
+            let (cx, cy, k) = (crect.x() + close_w / 2.0, crect.y() + close_w / 2.0, 4.0 * s);
+            let mut glyph = Paint::default();
+            glyph.set_color_rgba8(theme.quote[0], theme.quote[1], theme.quote[2], 255);
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - k, cy - k);
+            pb.line_to(cx + k, cy + k);
+            pb.move_to(cx + k, cy - k);
+            pb.line_to(cx - k, cy + k);
+            if let Some(path) = pb.finish() {
+                let line = tiny_skia::Stroke { width: 1.2 * s, ..Default::default() };
+                out.stroke_path(&path, &glyph, &line, Transform::identity(), None);
+            }
+        }
+        // The card itself is hit-tested after its close box.
+        hits.push((rect, TabAction::Activate(i)));
+        x += card_w + 2.0 * s;
+    }
+    // The "+" box.
+    let plus_w = 22.0 * s;
+    if let Some(rect) =
+        tiny_skia::Rect::from_xywh(x + 2.0 * s, card_y + (card_h - plus_w) / 2.0, plus_w, plus_w)
+    {
+        hits.push((rect, TabAction::New));
+        let (cx, cy, k) = (rect.x() + plus_w / 2.0, rect.y() + plus_w / 2.0, 5.0 * s);
+        let mut glyph = Paint::default();
+        glyph.set_color_rgba8(theme.quote[0], theme.quote[1], theme.quote[2], 255);
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx - k, cy);
+        pb.line_to(cx + k, cy);
+        pb.move_to(cx, cy - k);
+        pb.line_to(cx, cy + k);
+        if let Some(path) = pb.finish() {
+            let line = tiny_skia::Stroke { width: 1.4 * s, ..Default::default() };
+            out.stroke_path(&path, &glyph, &line, Transform::identity(), None);
+        }
+    }
+    h
+}
+
 pub fn run(
     initial_text: &str,
     name: String,
@@ -4318,6 +4454,11 @@ pub fn run(
     // started from, while dragging by words.
     let mut last_click: Option<(std::time::Instant, f64, f64)> = None;
     let mut click_count = 1u32;
+    // Window chrome: its own engine and glyph cache, and the tab hit rects
+    // from the last paint.
+    let mut chrome = Engine::new();
+    let mut chrome_cache = GlyphCache::new();
+    let mut tab_hits: Vec<(tiny_skia::Rect, TabAction)> = Vec::new();
     let mut word_anchor: Option<usize> = None;
     let mut press = (0.0f64, 0.0f64);
     let mut modifiers = tao::keyboard::ModifiersState::empty();
@@ -4365,6 +4506,33 @@ pub fn run(
                     if button == MouseButton::Left {
                         match state {
                             ElementState::Pressed => {
+                                // The tab strip owns clicks above the document.
+                                if cursor.1 < (TAB_STRIP * view.scale) as f64 {
+                                    let (mx, my) = (cursor.0 as f32, cursor.1 as f32);
+                                    let hit = tab_hits
+                                        .iter()
+                                        .find(|(r, _)| mx >= r.left() && mx <= r.right() && my >= r.top() && my <= r.bottom())
+                                        .map(|(_, a)| *a);
+                                    match hit {
+                                        Some(TabAction::Activate(i)) => view.activate(i),
+                                        Some(TabAction::Close(i)) => {
+                                            view.close(i);
+                                        }
+                                        Some(TabAction::New) => view.open("", String::new()),
+                                        None => {}
+                                    }
+                                    if hit.is_some() {
+                                        window.set_title(&format!(
+                                            "mdview — {}",
+                                            view.title(view.active())
+                                        ));
+                                        window.request_redraw();
+                                    }
+                                    last_click = None;
+                                    click_count = 1;
+                                    word_anchor = None;
+                                    return;
+                                }
                                 let now = std::time::Instant::now();
                                 let repeat = is_double_click(
                                     last_click,
@@ -4558,7 +4726,11 @@ pub fn run(
                     return;
                 };
                 let mut pixmap = Pixmap::new(w, h).expect("pixmap");
+                // The document lays out below the tab strip.
+                let strip = TAB_STRIP * view.scale;
+                view.set_top_inset(strip);
                 view.paint(&mut pixmap);
+                paint_tabs(&mut pixmap, &view, &mut chrome, &mut chrome_cache, &mut tab_hits);
                 let data = pixmap.data();
                 for (dst, px) in buffer.iter_mut().zip(data.chunks_exact(4)) {
                     *dst = ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | px[2] as u32;
@@ -6674,6 +6846,62 @@ mod tests {
         // An unnamed document titles itself mdview.
         tabs.open("x\n", String::new());
         assert_eq!(tabs.title(1), "mdview");
+    }
+
+    #[test]
+    fn the_tab_strip_insets_the_document() {
+        let mut view = NativeView::new("hello\n", String::new(), (250, 247, 241, 255));
+        view.resize(1100, 750);
+        view.layout();
+        let y0 = view.laid.as_ref().unwrap().blocks[0].y0;
+        view.set_top_inset(40.0);
+        assert!(view.laid.is_none(), "an inset change must invalidate the layout");
+        view.layout();
+        let y1 = view.laid.as_ref().unwrap().blocks[0].y0;
+        assert!((y1 - y0 - 40.0).abs() < 0.5, "{y0} -> {y1}");
+        // An unchanged inset keeps the layout.
+        view.set_top_inset(40.0);
+        assert!(view.laid.is_some());
+    }
+
+    #[test]
+    fn the_tab_strip_paints_cards_and_hit_rects() {
+        let background = (250, 247, 241, 255);
+        let theme = Theme::light();
+        let mut tabs = Tabs::new(
+            NativeView::new("one\n", "one.md".into(), background),
+            background,
+        );
+        tabs.open("two\n", "two.md".into());
+        tabs.layout();
+        let mut pixmap = Pixmap::new(600, 200).unwrap();
+        let mut engine = Engine::new();
+        let mut cache = GlyphCache::new();
+        let mut hits = Vec::new();
+        let h = paint_tabs(&mut pixmap, &tabs, &mut engine, &mut cache, &mut hits);
+        assert!(h >= TAB_STRIP - 0.1);
+        let actions: Vec<TabAction> = hits.iter().map(|(_, a)| *a).collect();
+        for want in [
+            TabAction::Activate(0),
+            TabAction::Activate(1),
+            TabAction::Close(0),
+            TabAction::Close(1),
+            TabAction::New,
+        ] {
+            assert!(actions.contains(&want), "missing {want:?} in {actions:?}");
+        }
+        // A close box is hit before its card, so clicks on it close.
+        let close0 = hits.iter().position(|(_, a)| *a == TabAction::Close(0)).unwrap();
+        let card0 = hits.iter().position(|(_, a)| *a == TabAction::Activate(0)).unwrap();
+        assert!(close0 < card0);
+        // The active card ("two", opened last) is raised, the other is not.
+        let card = |i: usize| hits.iter().find(|(_, a)| *a == TabAction::Activate(i)).unwrap().0;
+        let at = |r: &tiny_skia::Rect| {
+            let px = pixmap.pixel(r.x() as u32 + 2, (r.y() + r.height() / 2.0) as u32).unwrap();
+            [px.red(), px.green(), px.blue()]
+        };
+        assert_eq!(at(&card(1)), theme.card, "the active card is not raised");
+        assert_eq!(at(&card(0)), theme.bg, "an inactive card is raised");
     }
 
     #[test]
