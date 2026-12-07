@@ -107,12 +107,12 @@ pub fn output_path(base: Option<&str>, name: &str) -> std::path::PathBuf {
 /// A printable PDF of the document: laid out at the paper's content width,
 /// paginated by `paginate`, and drawn sheet by sheet - text glyph runs, rules,
 /// table frames and lines. Images are the next slice.
-pub fn print_pdf(document: &Document, paper: (f32, f32)) -> Vec<u8> {
+pub fn print_pdf(document: &Document, paper: (f32, f32), base: Option<&str>) -> Vec<u8> {
     let (top, side, bottom) = print_margins();
     let content_w = paper.0 - side * 2.0;
     let theme = Theme::light();
     let mut engine = Engine::new();
-    let laid = engine.layout(document, content_w, 1.0, None, &theme);
+    let laid = engine.layout(document, content_w, 1.0, base, &theme);
     let pages = paginate(document, &laid, paper.1 - top - bottom);
     // Left edge of the reading column inside the layout: the centred page
     // plus its padding, the same box `NativeView::layout` builds.
@@ -158,6 +158,32 @@ pub fn print_pdf(document: &Document, paper: (f32, f32)) -> Vec<u8> {
                         surface.set_fill(pdf_fill(l.color));
                         surface.draw_path(&path);
                     }
+                }
+                Placed::Image(img) if on_page(img.y) => {
+                    // tiny-skia stores premultiplied RGBA; PDF images are
+                    // straight alpha.
+                    let mut data = img.pixmap.data().to_vec();
+                    for px in data.chunks_exact_mut(4) {
+                        let a = px[3] as u32;
+                        if a != 0 && a != 255 {
+                            for k in 0..3 {
+                                px[k] = ((px[k] as u32 * 255 + a / 2) / a).min(255) as u8;
+                            }
+                        }
+                    }
+                    let image = krilla::image::Image::from_rgba8(
+                        data,
+                        img.pixmap.width(),
+                        img.pixmap.height(),
+                    );
+                    let Some(size) = krilla::geom::Size::from_wh(img.w, img.h) else {
+                        continue;
+                    };
+                    let (x, y) = (img.x - column_x + side, img.y - page_top + top);
+                    // draw_image draws at the current origin, scaled to size.
+                    surface.push_transform(&krilla::geom::Transform::from_translate(x, y));
+                    surface.draw_image(image, size);
+                    surface.pop();
                 }
                 _ => {}
             }
@@ -257,10 +283,28 @@ mod tests {
         let document = Document::parse(
             "# Title\n\nA paragraph with **bold** and `code`.\n\n```\nfn main() {}\n```\n\n> quote\n\n| a | b |\n|---|---|\n| 1 | 2 |\n",
         );
-        let pdf = print_pdf(&document, PAPER_A4);
+        let pdf = print_pdf(&document, PAPER_A4, None);
         assert!(pdf.starts_with(b"%PDF-"), "not a PDF");
         assert!(pdf.ends_with(b"%%EOF\n") || pdf.ends_with(b"%%EOF"), "no EOF marker");
         assert!(pdf.len() > 1000, "suspiciously small: {}", pdf.len());
+    }
+
+    #[test]
+    fn images_reach_the_pdf() {
+        let dir = std::env::temp_dir().join(format!("mdview-print-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut png = tiny_skia::Pixmap::new(40, 20).unwrap();
+        png.fill(tiny_skia::Color::from_rgba8(200, 30, 30, 255));
+        png.save_png(dir.join("pic.png")).unwrap();
+        crate::grant_open_root(dir.to_str().unwrap());
+        let base = dir.to_str().unwrap();
+        let document = Document::parse("before\n\n![alt](pic.png)\n\nafter\n");
+        let pdf = print_pdf(&document, PAPER_A4, Some(base));
+        let hay = String::from_utf8_lossy(&pdf);
+        assert!(hay.contains("/Image"), "the image XObject is missing");
+        // The same document without a resolvable image is smaller.
+        let plain = print_pdf(&Document::parse("before\n\nafter\n"), PAPER_A4, Some(base));
+        assert!(pdf.len() > plain.len(), "{} vs {}", pdf.len(), plain.len());
     }
 
     #[test]

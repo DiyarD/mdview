@@ -4721,10 +4721,22 @@ pub fn run(
                                     // Print: paginate and write a PDF beside
                                     // the document (there is no native print
                                     // dialog yet).
-                                    let pdf = print::print_pdf(&view.document, print::PAPER_A4);
+                                    let pdf = print::print_pdf(&view.document, print::PAPER_A4, view.base.as_deref());
                                     let path = print::output_path(view.base.as_deref(), &view.name);
                                     match std::fs::write(&path, &pdf) {
-                                        Ok(()) => eprintln!("mdview: printed to {}", path.display()),
+                                        Ok(()) => {
+                                            eprintln!("mdview: printed to {}", path.display());
+                                            // Preview: hand it to the system
+                                            // PDF viewer, which prints it.
+                                            if let Err(e) =
+                                                crate::open_external(&path.to_string_lossy())
+                                            {
+                                                eprintln!(
+                                                    "mdview: could not open {}: {e}",
+                                                    path.display()
+                                                );
+                                            }
+                                        }
                                         Err(e) => eprintln!(
                                             "mdview: could not write {}: {e}",
                                             path.display()

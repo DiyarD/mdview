@@ -53,7 +53,7 @@ softbuffer = { version = "0.4", optional = true }
 skrifa = { version = "0.33", optional = true }
 # Image decoding for the native renderer only (PNG/JPEG/GIF/WebP).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
-krilla = { version = "0.8.2", optional = true }
+krilla = { version = "0.8.2", optional = true, features = ["raster-images"] }
 
 [features]
 default = []
