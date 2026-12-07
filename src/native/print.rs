@@ -387,18 +387,20 @@ fn draw_text(
                             let _ = clusters.next();
                         }
                         if let Some(m) = t.math.iter().find(|m| m.id == b.id) {
-                            let (x, y) = (ox + b.x, oy + b.y);
+                            // The layout box is zero-height: `b.y` is the
+                            // line baseline; the formula overhangs it.
+                            let (x, y) = (ox + b.x, oy + b.y - m.baseline);
                             if !draw_svg_image(
                                 surface,
                                 &m.media.svg,
                                 x,
                                 y,
-                                b.width,
-                                b.height,
+                                m.width,
+                                m.height,
                                 print_scale,
                                 raster_scale,
                             ) {
-                                media_placeholder(surface, x, y, b.width, b.height);
+                                media_placeholder(surface, x, y, m.width, m.height);
                             }
                         }
                         next += 1;

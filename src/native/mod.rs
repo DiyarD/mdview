@@ -594,7 +594,9 @@ fn color(c: [u8; 3]) -> Brush {
 /// simplified-only Han (这), symbol codepoints (⑀) - as .notdef. The system's
 /// other text fonts are appended after the existing pick: it stays first (a
 /// Japanese document keeps its face) and only uncovered characters move down
-/// the list. Families the system lacks are skipped.
+/// the list. Families the system lacks are skipped. Where the reference
+/// browser picks a different face than fontique's data, that face is put
+/// first instead (see the `preferred` stacks below).
 fn font_context() -> FontContext {
     use parley::fontique::{FallbackKey, Script};
     let mut cx = FontContext::new();
@@ -639,6 +641,32 @@ fn font_context() -> FontContext {
                 if !families.contains(&id) {
                     families.push(id);
                 }
+            }
+        }
+        cx.collection.set_fallbacks(key, families.into_iter());
+    }
+    // Scripts where the reference (Chromium) picks a different face than
+    // fontique's data: the WebView's choice goes FIRST, since a line break
+    // depends on the advances. Chromium on Windows draws Thai in Tahoma;
+    // fontique picks Leelawadee UI, whose narrower advances fit a Thai
+    // paragraph on one line where the WebView wraps it.
+    let preferred: &[(&[u8; 4], &[&str])] = &[(
+        b"Thai",
+        &["Tahoma", "Leelawadee UI", "Thonburi", "Noto Sans Thai"],
+    )];
+    for (script, names) in preferred {
+        let key = FallbackKey::new(Script::from_bytes(**script), None);
+        let mut families: Vec<_> = Vec::new();
+        for name in *names {
+            if let Some(id) = cx.collection.family_id(name) {
+                if !families.contains(&id) {
+                    families.push(id);
+                }
+            }
+        }
+        for id in cx.collection.fallback_families(key) {
+            if !families.contains(&id) {
+                families.push(id);
             }
         }
         cx.collection.set_fallbacks(key, families.into_iter());
@@ -786,6 +814,10 @@ impl Engine {
             styles,
             line_height,
             align,
+            // The app's CSS sets no `direction`: every block's base direction
+            // is LTR, so an Arabic-only paragraph is an RTL run in an LTR
+            // paragraph (left-aligned), exactly as in the WebView. `Auto`
+            // would flip the whole paragraph to RTL and right-align it.
             parley::BaseDirection::Auto,
         )
     }
@@ -897,12 +929,18 @@ impl Engine {
             }
         }
         for b in boxes {
+            // The box reserves the formula's ADVANCE only: KaTeX builds its
+            // tall parts from `display:block; height:0; position:relative`
+            // spans, so a formula never grows its line box - it overhangs it.
+            // A zero-height box with its baseline at the top reproduces that:
+            // parley then places it with `y = line baseline`, and the paint
+            // draws the media at its true size around that baseline.
             builder.push_inline_box(parley::InlineBox {
                 id: b.id,
                 index: b.layout.start,
                 width: b.width,
-                height: b.height,
-                baseline: Some(b.baseline),
+                height: 0.0,
+                baseline: Some(0.0),
                 vertical_align: parley::VerticalAlign::BASELINE,
             });
         }
@@ -1300,6 +1338,9 @@ enum Kind {
     Text,
     Image,
     Checkbox,
+    /// A display formula inside a paragraph: `.math-display{display:block}`
+    /// gives it its own line, centred, even mid-sentence.
+    Math,
 }
 
 const BODY: f32 = 16.5;
@@ -1614,7 +1655,7 @@ impl<'a> Cursor<'a> {
                     &styles,
                     line_height,
                     Alignment::Start,
-                    parley::BaseDirection::Auto,
+                    parley::BaseDirection::Ltr,
                     &math,
                 )
                 .lines()
@@ -1669,6 +1710,34 @@ impl<'a> Cursor<'a> {
     /// layout carries a U+FFFC object where the copy index keeps the TeX
     /// source. `suffix` is the run's copy separator.
     #[allow(clippy::too_many_arguments)]
+    /// Lay out document text. The app's CSS sets no `direction`, so every
+    /// block's base direction is LTR: an Arabic-only paragraph is an RTL run
+    /// inside an LTR paragraph (left-aligned), exactly as in the WebView.
+    /// `Auto` would flip the whole paragraph to RTL and right-align it.
+    #[allow(clippy::too_many_arguments)]
+    fn text_layout(
+        &mut self,
+        text: &str,
+        width: f32,
+        base_size: f32,
+        family: &str,
+        brush: Brush,
+        styles: &[StyleRun],
+        line_height: f32,
+    ) -> Layout<Brush> {
+        self.engine.text_layout_full(
+            text,
+            width,
+            base_size,
+            family,
+            brush,
+            styles,
+            line_height,
+            Alignment::Start,
+            parley::BaseDirection::Ltr,
+        )
+    }
+
     fn text_flat(
         &mut self,
         flat: &FlatInline,
@@ -1702,7 +1771,7 @@ impl<'a> Cursor<'a> {
             &styles,
             line_height,
             Alignment::Start,
-            parley::BaseDirection::Auto,
+            parley::BaseDirection::Ltr,
             &math,
         );
         // The line box is never shorter than the block's strut.
@@ -1904,7 +1973,7 @@ impl<'a> Cursor<'a> {
                 let mut layouts = Vec::new();
                 let mut total = 0.0f32;
                 for line in text.lines() {
-                    let layout = self.engine.text_layout(
+                    let layout = self.text_layout(
                         line,
                         width - (pad_x + abs) * 2.0,
                         13.86,
@@ -1974,7 +2043,7 @@ impl<'a> Cursor<'a> {
                     // The marker is laid out first and its real advance is
                     // the marker box: a guess like 9px per character is
                     // wrong for every font ("• " is ~10px, not 18px).
-                    let marker_layout = self.engine.text_layout(
+                    let marker_layout = self.text_layout(
                         &marker,
                         f32::MAX,
                         BODY,
@@ -2124,6 +2193,10 @@ impl<'a> Cursor<'a> {
                 Inline::TaskListMarker(_) => {
                     segments.push((i, Kind::Checkbox));
                 }
+                Inline::DisplayMath(_) => {
+                    segments.push((i, Kind::Math));
+                    segments.push((i + 1, Kind::Text));
+                }
                 _ => {}
             }
         }
@@ -2148,6 +2221,25 @@ impl<'a> Cursor<'a> {
                     // the space after the checkbox.
                     self.text_run(&inlines[*start..end], para && last);
                     self.indent = saved;
+                }
+                Kind::Math => {
+                    let Inline::DisplayMath(text) = &inlines[*start] else { continue };
+                    let margin = BODY * s;
+                    let suffix = if last { if para { "\n\n" } else { "\n" } } else { "\n" };
+                    let rendered = media::math_media(text, 1.21 * BODY, self.theme.fg)
+                        .is_some_and(|m| {
+                            self.media_block(&m, &math_copy_text(text), suffix, true, margin)
+                        });
+                    if !rendered {
+                        self.y += margin;
+                        let h = self.placeholder(
+                            &format!("math: {}", first_line(text)),
+                            self.indent,
+                            self.width - self.indent,
+                            72.0 * s,
+                        );
+                        self.y += h + margin;
+                    }
                 }
                 Kind::Text => {
                     if start < &end {
@@ -2394,7 +2486,7 @@ impl<'a> Cursor<'a> {
         let h = natural_h * factor * s;
         // The SVG is inline in its div: the line box keeps the strut's
         // descent below it, exactly like an <img> on a baseline.
-        let probe = self.engine.text_layout(
+        let probe = self.text_layout(
             "x",
             1000.0,
             BODY,
@@ -2477,8 +2569,8 @@ impl<'a> Cursor<'a> {
         // advance of "0" in the cell's font (derived, never a hardcoded
         // pixel width) and the cap covers the 16px side padding too, so the
         // text itself gets 36ch - 2*pad.
-        let ch_body = self.engine.text_layout("0", 1.0e6, body_size, SANS, color(theme.fg), &[], 1.0).width();
-        let ch_head = self.engine.text_layout("0", 1.0e6, head_size, SANS, color(theme.fg), &[], 1.0).width();
+        let ch_body = self.text_layout("0", 1.0e6, body_size, SANS, color(theme.fg), &[], 1.0).width();
+        let ch_head = self.text_layout("0", 1.0e6, head_size, SANS, color(theme.fg), &[], 1.0).width();
         let cap_body = (36.0 * ch_body - pad * 2.0).max(0.0);
         let cap_head = (36.0 * ch_head - pad * 2.0).max(0.0);
         // Cell text is measured at its max-content width (so a column keeps
@@ -3457,29 +3549,31 @@ fn paint_text(
                     }
                 }
                 // Inline math: an atomic box whose pixels are the formula's
-                // SVG, rasterized at the laid-out size like a media block.
+                // SVG. The layout box is zero-height (the formula overhangs
+                // its line like KaTeX), so the box's y is the line baseline
+                // and the media draws at its true size around it.
                 PositionedLayoutItem::InlineBox(b) => {
                     let Some(m) = text.math.iter().find(|m| m.id == b.id) else {
                         continue;
                     };
                     let ox = text.x + b.x;
-                    let oy = text.y + b.y - scroll;
-                    if oy + b.height < 0.0 || oy > viewport {
+                    let oy = text.y + b.y - m.baseline - scroll;
+                    if oy + m.height < 0.0 || oy > viewport {
                         continue;
                     }
                     if let Some((lo, hi)) = clip {
-                        if ox + b.width < lo || ox > hi {
+                        if ox + m.width < lo || ox > hi {
                             continue;
                         }
                     }
                     let (pw, ph) = (
-                        b.width.round().max(1.0) as u32,
-                        b.height.round().max(1.0) as u32,
+                        m.width.round().max(1.0) as u32,
+                        m.height.round().max(1.0) as u32,
                     );
                     let Some(pixmap) = media::cached_raster(&m.media.svg, pw, ph) else {
                         continue;
                     };
-                    draw_pixmap_scaled(out, ox, oy, b.width, b.height, &pixmap);
+                    draw_pixmap_scaled(out, ox, oy, m.width, m.height, &pixmap);
                     painted += 1;
                 }
             }
@@ -5758,6 +5852,72 @@ mod tests {
     }
 
     #[test]
+    fn an_rtl_paragraph_starts_at_the_left_edge() {
+        // The app's CSS sets no `direction`, so a block's base is LTR: an
+        // Arabic-only paragraph is an RTL run inside an LTR paragraph,
+        // aligned to the left edge. `Auto` would make the paragraph itself
+        // RTL and push the whole line to the right margin.
+        let laid = Engine::new().layout(
+            &Document::parse("مرحبا بالعالم\n"),
+            800.0,
+            1.0,
+            None,
+            &Theme::light(),
+        );
+        let t = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Text(t) => Some(t),
+                _ => None,
+            })
+            .unwrap();
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for line in t.layout.lines() {
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(g) = item {
+                    for glyph in g.positioned_glyphs() {
+                        lo = lo.min(glyph.x);
+                        hi = hi.max(glyph.x + glyph.advance);
+                    }
+                }
+            }
+        }
+        assert!(lo < 1.0, "RTL paragraph does not start at the left edge: {lo}");
+        assert!(hi < 400.0, "RTL paragraph is right-aligned: {hi}");
+    }
+
+    #[test]
+    fn display_math_inside_a_paragraph_is_a_block() {
+        // `.math-display{display:block}`: a display formula mid-sentence
+        // takes its own centred line, and the text after it continues on a
+        // new line below.
+        let laid = Engine::new().layout(
+            &Document::parse("before $$\\frac{1}{2}$$ after\n"),
+            800.0,
+            1.0,
+            None,
+            &Theme::light(),
+        );
+        let (mut image, mut after) = (None, None);
+        for item in &laid.items {
+            match item {
+                Placed::Image(i) => image = Some((i.y, i.h)),
+                Placed::Text(t) if laid.text[t.range.clone()].trim().starts_with("after") => {
+                    after = Some(t.y)
+                }
+                _ => {}
+            }
+        }
+        let (y, h) = image.expect("the formula is an image");
+        let after = after.expect("the text after the formula is placed");
+        assert!(after >= y + h, "text after the formula starts at {after}, formula ends at {}", y + h);
+        // The copy index carries the TeX source once, between the words.
+        assert_eq!(laid.text.matches("\\frac{1}{2}").count(), 1);
+        assert!(laid.text.starts_with("before"));
+    }
+
+    #[test]
     #[ignore = "geometry fixture for tools/compare-native-geometry.js"]
     fn geometry_fixture() {
         let md = std::env::var("MDVIEW_FIXTURE_MD").expect("MDVIEW_FIXTURE_MD");
@@ -5933,7 +6093,10 @@ mod tests {
             for line in t.layout.lines() {
                 for item in line.items() {
                     if let PositionedLayoutItem::InlineBox(b) = item {
-                        rect = Some((t.x + b.x, t.y + b.y, b.width, b.height));
+                        // The layout box is zero-height; the formula's true
+                        // extent hangs above and below the line baseline.
+                        let m = t.math.iter().find(|m| m.id == b.id).unwrap();
+                        rect = Some((t.x + b.x, t.y + b.y - m.baseline, m.width, m.height));
                     }
                 }
             }

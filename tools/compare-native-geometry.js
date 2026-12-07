@@ -67,6 +67,41 @@ const PINNED = {
         "break point exists in the line). Native's wrap is the spec-preferred one.",
     },
   ],
+  "corpus.md": [
+    {
+      index: 9,
+      maxRel: 0.25,
+      cause:
+        "a heading containing inline math: KaTeX gives its formula a 1.2em strut " +
+        "at 1.21em, taller than an h3's 1.22 line box, so Chromium's heading line " +
+        "grows; native reserves only the formula's advance (a zero-height inline " +
+        "box, which is exactly the body-text rule: KaTeX's strut fits a body line " +
+        "and does not grow it). The formula overhangs its line in both.",
+    },
+    {
+      index: 18,
+      maxRel: 0.12,
+      cause:
+        "Mermaid vs Merman flowchart metrics, same class as field-notes #31: " +
+        "Merman measures labels deterministically instead of shaping them with " +
+        "the browser font (documented Merman delta in refactor.md).",
+    },
+    {
+      index: 22,
+      maxRel: 0.52,
+      cause:
+        "the deliberately broken mermaid fence: Mermaid paints its error graphic " +
+        "(116 px) in Chromium, while native falls back to the source code block " +
+        "(57 px) - the same documented delta the PDF tool records.",
+    },
+    {
+      index: 25,
+      maxRel: 0.2,
+      cause:
+        "Mermaid vs Merman graph-TD metrics with multilingual labels, same class " +
+        "as #18: deterministic text measurement without browser shaping.",
+    },
+  ],
 };
 // Documented tolerances. The engines differ in margin collapsing and line
 // rounding, but a block at the wrong place, doubled or dropped must fail.
@@ -222,6 +257,10 @@ async function main() {
   const errors = [];
   let pinned = 0;
   const pins = PINNED[path.basename(mdPath)] || [];
+  // A block after a pinned height difference is expected to start exactly
+  // that much earlier or later: the pin explains its start shift too. A pin
+  // that drifts past its bound fails in the height check first.
+  let explained = 0;
   for (let i = 0; i < web.blocks.length; i++) {
     const w = web.blocks[i];
     const n = native.blocks[i];
@@ -234,11 +273,12 @@ async function main() {
       console.log(
         `pinned #${i}: ${(rel * 100).toFixed(0)}% (bound ${(pin.maxRel * 100).toFixed(0)}%) - ${pin.cause}`
       );
+      explained += nh - wh;
       continue;
     }
     errors.push({
       index: i,
-      start: n.y0 - w.y0,
+      start: n.y0 - w.y0 - explained,
       rel,
       label: w.text,
       web: wh,

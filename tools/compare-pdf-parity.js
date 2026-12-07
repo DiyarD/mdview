@@ -154,9 +154,7 @@ function wordBoxes(file) {
 // Vertical and horizontal disagreement between the two PDFs' word positions:
 // words are aligned by their text on each page (a page count mismatch is
 // already a failure), with a two-pointer walk that follows the nearer next
-// match so a repeated word cannot skip a whole stretch. Only pairs within
-// 20 pt vertically count - a page-boundary shift pairs unrelated words, and
-// those are reported by the page-drift note instead.
+// match so a repeated word cannot skip a whole stretch.
 function positionDelta(chromeFile, nativeFile) {
   const chrome = wordBoxes(chromeFile);
   const native = wordBoxes(nativeFile);
@@ -177,7 +175,9 @@ function positionDelta(chromeFile, nativeFile) {
     while (i < a.length && j < b.length) {
       if (a[i].t === b[j].t) {
         const d = b[j].y - a[i].y;
-        if (Math.abs(d) < 20) {
+        // Keep every pair on the same page: a word moved to another page is
+        // about a page height away and is page-drift, not a position error.
+        if (Math.abs(d) < 500) {
           dy.push(d);
           dx.push(b[j].x - a[i].x);
         }
@@ -555,7 +555,13 @@ async function compare(fixture) {
   );
   // Pairing is a prerequisite for the measurement: when media replaces most
   // of the text, most native words have no counterpart and the median is not
-  // a statement about positions. It is reported, not gated.
+  // a statement about positions. It is reported, not gated. Both the median
+  // and the 90th percentile are gated: the median alone lets a whole block
+  // displaced by a line pass (a block is a minority of the words), the p90
+  // catches any displacement of a tenth of the document or more. The max is
+  // reported, not gated: pdftotext's word y is the top of a glyph box, so a
+  // word with tall glyphs or a different font disagrees by its ascender, not
+  // by a layout error.
   if (pos.aligned >= 0.8) {
     if (!(pos.dy.med <= 2.0)) {
       problems.push(`vertical position median ${pos.dy.med.toFixed(2)} pt off Chromium`);
@@ -564,6 +570,9 @@ async function compare(fixture) {
           `  page ${w.p + 1} "${w.t}": chrome ${w.cy.toFixed(2)} native ${w.ny.toFixed(2)} (${w.d.toFixed(2)} pt)`
         );
       }
+    }
+    if (!(pos.dy.p90 <= 8.0)) {
+      problems.push(`vertical position p90 ${pos.dy.p90.toFixed(2)} pt off Chromium`);
     }
     if (!(pos.dx.med <= 0.5)) {
       problems.push(`horizontal position median ${pos.dx.med.toFixed(2)} pt off Chromium`);

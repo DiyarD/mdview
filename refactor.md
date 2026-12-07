@@ -30,7 +30,7 @@ reproducible.
    (raw HTML is allow-listed to five tags, §6.8), deterministic print. If the *only* goal is a smaller
    exe, Phases 0–2 buy most of it for a fraction of the effort.
 4. **KaTeX and Mermaid are no longer the blockers.** Two maintained pure-Rust projects now exist:
-   **RaTeX** (KaTeX-compatible math, MIT, 0.1.16, Nov 2026) and **Merman** (Mermaid 12.4.1 SVG
+   **RaTeX** (KaTeX-compatible math, MIT, 0.1.16, Nov 2026) and **Merman** (Mermaid-compatible SVG
    structure, MIT/Apache, 0.11.0, Nov 2026, already Zed's Mermaid backend). Both replace the "port it
    yourself" risk in §6 with a parity diff. What remains is print pagination, IME, and text
    selection — all tractable.
@@ -201,7 +201,7 @@ renderer they become your features (and, done well, better ones).
 | `windows-sys` (several feature sets) | Win32 | unavoidable on Windows; the cross-platform work is to shrink this to a `platform` module (§13) | keep, but confine |
 | `CodeMirror 6` (JS) | editing surface | own text widget | needed only if you go native |
 | `KaTeX` (JS + 254 KB fonts) | math | **RaTeX** (`ratex-layout` + `ratex-svg`/`ratex-pdf`, MIT, 0.1.16, Nov 2026) | **solved**; swap, then delete the JS + fonts |
-| `Mermaid` (726 KB gz) | diagrams | **Merman** (`merman` 0.11.0, MIT OR Apache-2.0, Nov 2026) — Mermaid 12.4.1 SVG structure, 34 diagram families | **solved**; swap, then delete the JS |
+| `Mermaid` (726 KB gz) | diagrams | **Merman** (`merman` 0.11.0, MIT OR Apache-2.0, Nov 2026) — Mermaid-compatible SVG structure (targets 12.x; the app ships 11.4.1), 34 diagram families | **solved**; swap, then delete the JS |
 | `hljs` (42 KB gz + themes) | syntax highlighting | `syntect` 5.3 (mature) or `two-face` 0.5.3 (bundled grammars) | easy win, do early |
 
 ---
@@ -304,17 +304,19 @@ Realistic: option 1, decided by the corpus diff rather than by trust.
 ### 6.2 Mermaid — **solved by Merman, verify against real mermaid-cli**
 726 KB gz (2.45 MB raw) covering flowchart, sequence, class, state, ER, gantt, pie, journey, git graph…
 plus dagre layout. **Merman** (`merman` 0.11.0, MIT OR Apache-2.0, 2026-11-21) targets *Mermaid
-12.4.1 syntax, behaviour and SVG structure*, renders headlessly to SVG (and PNG/JPEG/PDF behind
-features), and is already Zed's Rust Mermaid backend. Its own capability descriptor lists 34 diagram
+12.x syntax, behaviour and SVG structure*, renders headlessly to SVG (and PNG/JPEG/PDF behind
+features), and is already Zed's Rust Mermaid backend. The app ships Mermaid **11.4.1** (the vendored
+bundle's own version string), so the shipped bundle - not Merman's target version - is the
+comparison reference. Its own capability descriptor lists 34 diagram
 families including flowchart, sequence, class, state, er, gantt, pie, journey, gitGraph, mindmap,
 timeline, sankey, kanban, quadrantChart, xychart, treemap, radar, packet, architecture, c4, block,
 requirement, zenuml, treeView, venn, wardley, railroad, ishikawa, cynefin, swimlane, usecase,
 eventmodeling, agentflow, info.
 
 Because you copy LLM output, "must not deviate from real Mermaid" is the right bar: **pin the
-Merman version and diff its SVG against mermaid-cli 12.4.1 on the corpus** (Merman ships the
-comparison fixtures for exactly this). The one honest caveat is text measurement and HTML labels,
-which Merman documents as host-dependent. Runner-up if the priority is a smaller dependency:
+Merman version and diff its SVG against the app's shipped Mermaid 11.4.1 on the corpus** (Merman
+ships the comparison fixtures for exactly this). The one honest caveat is text measurement and HTML
+labels, which Merman documents as host-dependent. Runner-up if the priority is a smaller dependency:
 `mermaid-rs-renderer` (mmdr, MIT, 23 types) is faster but states its visual output "may not yet
 match mermaid-cli in all cases" — that is a direct conflict with your requirement.
 
@@ -651,7 +653,8 @@ trip), **101 default**; UI **156/156**; geometry **PASS**.
 
 Copy parity is exact against Chromium, not approximated: `tools/compare-copy-parity.js` copies the
 whole rendered document in headless Chrome with a real Ctrl+C and compares the clipboard text to
-the native index. On `docs/demo/field-notes.md` both are **6735 chars / 114 lines, identical**.
+the native index. On `docs/demo/field-notes.md` both are **6811 characters**, with the same 24
+blank lines after the tool's normalization.
 Getting there pinned the actual serialization rules rather than guessing: a block boundary copies
 as one newline and a paragraph boundary as a blank line; list markers and the checkbox glyph are
 never copied (a checkbox contributes the following space); table cells join with tabs and empty
@@ -703,8 +706,8 @@ cost, image-alt highlight and reveal, document change, key handling), **111 defa
 Unicode corpus (`tools/unicode-parity.md`): Arabic, Hebrew, Sorani Kurdish, Persian, mixed bidi,
 Japanese, Chinese, Korean, Thai, Devanagari, Tamil, Khmer, combining marks, ZWJ emoji/flags/skin
 tones, symbols, zero-width joiners, an unbreakable URL, RTL lists/tables and a multi-script code
-block. Geometry against Chromium is **PASS** (median height error 0 %, max start drift 32 px, total
-2.6 %). Copy text matches Chromium character for character; blank-line counts are normalized by the
+block. Geometry against Chromium is **PASS** (median height error 0 %, max start drift 0 px, total
+2.1 %). Copy text matches Chromium character for character; blank-line counts are normalized by the
 tool and reported (Chromium copied the whole document with no blank lines at all, while the demo
 document matches the index exactly at 23/23). The reason is documented in the tool: Blink's
 TextIterator emits block newlines from layout-state internals its own source marks as wrong
@@ -724,7 +727,8 @@ renumbered (test-only) and `footnote_numbers_are_document_wide_in_both_renderers
 ### Phase 7 — Math and diagrams (weeks, not months)
 - Swap KaTeX → RaTeX (`ratex-svg`/`ratex-pdf`) and Mermaid → Merman behind the same call sites; the
   renderer emits the SVG/PNG the engine returns.
-- Diff RaTeX output against the current KaTeX goldens, and Merman SVG against mermaid-cli 12.4.1, over
+- Diff RaTeX output against the current KaTeX goldens, and Merman SVG against the app's shipped
+  Mermaid 11.4.1, over
   the fixture corpus; record every divergence with a decision (accept / shim / escalate).
 - **Exit:** the JS bundles and KaTeX fonts are deleted; the parity report lists zero unexplained
   differences on the corpus.
@@ -752,10 +756,19 @@ and the same fit rule is what print needs.
 
 Inline math in running text is an inline box: the layout text carries a U+FFFC object at the
 formula's position and a parley `InlineBox` reserves its width, height and baseline, so the formula
-sits on the line's baseline like KaTeX's inline span. The copy index keeps the TeX source, and the
+sits on the line's baseline like KaTeX's inline span. The box reserves the formula's ADVANCE only,
+with a zero-height box at the baseline: KaTeX builds its tall parts from `display:block;
+height:0; position:relative` spans, so a formula overhangs its line instead of growing it (a body
+line stays at its strut height in Chromium; native used to grow it by the formula's height, which
+made every math paragraph taller than the WebView's). The copy index keeps the TeX source, and the
 offset mapping between layout text and index (in both directions) drives the caret, hit-testing,
-selection and the PDF's glyph-to-text mapping: clicking anywhere on the box lands inside its source,
-and copying yields the source once. Table cells and headings lay out through the same flat path.
+selection and the PDF's glyph-to-text mapping: clicking anywhere on the box lands inside its
+source, and copying yields the source once. Table cells and headings lay out through the same flat
+path. A display formula inside a paragraph is a block of its own (`.math-display{display:block}`),
+centred with KaTeX's 1em margins, with the surrounding text continuing on a new line. Document text
+also keeps an LTR base direction in every block (the app sets no `direction` CSS): an Arabic-only
+paragraph is an RTL run in an LTR paragraph, left-aligned, exactly as in the WebView - an `Auto`
+base right-aligned the whole paragraph.
 
 **PDF block geometry (2026-12-07).** Word positions in the two PDFs are now measured, not just text
 (`pdftotext -bbox`, words aligned by text): before the fix the dy median was -3.5 pt and the error
@@ -782,12 +795,13 @@ size always, and the extracted text - exactly for prose documents (whole documen
 boundary shift is reported rather than failed) or as a containment for documents with
 math/diagrams. Extraction runs in content-stream order (`pdftotext -raw`): poppler's default mode
 re-sorts by glyph boxes, and the emoji face's tall metrics make it reorder lines that are drawn in
-the right place. Three extraction deltas are normalized with a stated cause instead of a tolerance:
+the right place. Four extraction deltas are normalized with a stated cause instead of a tolerance:
 poppler's bidi controls (the sources contain none), native's unordered-list marker (both sides
-paint the dot - verified in rasterized pixels - but Chromium's has no text layer), and the
+paint the dot - verified in rasterized pixels - but Chromium's has no text layer), the
 `<details>` label (`summary` is outside the raw-HTML allow-list, so the page shows literal text
 inside an element Chromium keeps collapsed and labels "Details", while the native renderer always
-expands it). The corpus found and fixed real bugs: one shaped run feeds several glyph-run items, so
+expands it), and a broken mermaid fence (Mermaid paints its error graphic in Chromium while native
+falls back to the source code block). The corpus found and fixed real bugs: one shaped run feeds several glyph-run items, so
 each style span drew the whole run (text extracted three times); krilla subtracts a glyph's
 y-offset (PDF rise is up-positive) while the layout's y grows down, which drew every run a baseline
 too high; a ligature glyph maps to the text of every cluster it covers ("fi", lam-alef); Han
@@ -804,7 +818,7 @@ and a media document's page count is decided by the media engines' box heights, 
 are measured too: the median vertical error is gated (0.65 pt on field-notes, 1.4 pt on prose, 1.3
 pt on unicode-parity), while the tail is reported because media text replaced by images, fallback
 faces and font-metric selection shift whole runs - each documented with its cause above. Tests:
-**225 native**, **111 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
+**227 native**, **111 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)
 - Swap the default; keep the old path behind `--webview` for one release; delete `wry`/`tao`, CM6, and
@@ -909,7 +923,8 @@ No product decision is outstanding; the plan is fixed by these:
 - **Raw HTML:** markdown only. A tiny allow-list (`br`, `img`, `hr`, `details`, `a`) renders with
   filtered attributes; every other raw tag is literal text. Fenced code blocks of any language,
   including `html`, keep working as code.
-- **Math and diagrams:** RaTeX must match KaTeX and Merman must match real Mermaid 12.4.1 on the
+- **Math and diagrams:** RaTeX must match KaTeX and Merman must match the app's shipped Mermaid
+  11.4.1 on the
   corpus. Divergences are fixed or shimmed with a recorded decision, never accepted silently.
 - **Media:** detect media links; use a user-configured or auto-detected FFmpeg when present,
   otherwise open in the default handler. Never a broken placeholder.
@@ -1039,7 +1054,7 @@ Crates are quoted by their crates.io `max_version` and `updated_at`; repositorie
 
 | Crate / repo | Version | Updated | Licence | Note |
 |---|---|---|---|---|
-| `merman` (Latias94/merman) | 0.11.0 | 2026-11-21 | MIT OR Apache-2.0 | Mermaid 12.4.1 SVG structure; used by Zed |
+| `merman` (Latias94/merman) | 0.11.0 | 2026-11-21 | MIT OR Apache-2.0 | Mermaid-compatible SVG structure (targets 12.x; the app ships 11.4.1); used by Zed |
 | `mermaid-rs-renderer` (mmdr) | 0.3.1 | 2026-07-06 | MIT | 23 types; README says visual parity not guaranteed |
 | `ratex-layout` / `-svg` / `-pdf` (erweixin/RaTeX) | 0.1.16 | 2026-11-16 | MIT | >99.5 % KaTeX syntax; SVG/PDF/PNG |
 | `blitz` (DioxusLabs/blitz) | 0.3.0-beta.6 | 2026-11-27 | MIT OR Apache-2.0 | beta; no video/audio/select/script |
