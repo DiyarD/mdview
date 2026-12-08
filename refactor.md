@@ -755,11 +755,12 @@ and the same fit rule is what print needs.
 
 Inline math in running text is an inline box: the layout text carries a U+FFFC object at the
 formula's position and a parley `InlineBox` reserves its width, height and baseline, so the formula
-sits on the line's baseline like KaTeX's inline span. The box is an inline-block exactly like
-KaTeX's `.base`, with its line-box floor: `.base` is a line box at `line-height:1.2`, so it is
-never shorter than 1.2em of the formula's font size, and the glyphs are centred in it - the CSS
-rule, verified against Chromium (small formula and `\frac{1}{2}`: both lines 27.72 px; a nested
-fraction: Chromium 32.34 px, native 32.36 px). Inline math is laid out in TeX text style and
+sits on the line's baseline like KaTeX's inline span. The box is an inline-block like KaTeX's
+`.base`, and body text's strut is tall enough to cover the `.base` line box (verified against
+Chromium: small formula and `\frac{1}{2}`: both lines 27.72 px; a nested fraction: Chromium
+32.34 px, native 32.36 px). A display formula's block carries the floor explicitly: `.base` is a
+line box at `line-height:1.2`, so it is never shorter than 1.2em of the formula's font size, and
+the glyphs are centred in it. Inline math is laid out in TeX text style and
 display math in display style, as KaTeX does (`$...$` is text style); laying inline math out in
 display style made every fraction display-sized and every math line far taller. A display formula
 is a block not only in a paragraph but in a heading too, even nested inside emphasis
@@ -775,10 +776,16 @@ engines' font metrics. The copy index
 keeps the TeX source, and the offset mapping between layout text and index (in both directions)
 drives the caret, hit-testing, selection and the PDF's glyph-to-text mapping: clicking anywhere on
 the box lands inside its source, and copying yields the source once. Table cells and headings lay
-out through the same flat path. A display formula inside a paragraph is a block of its own
+out through the same flat path - with one recorded delta: a display formula in a cell stays an
+inline display-style box (Chromium 121 px, native 93 px), so a cell's copy keeps it inline
+(native "acb" where Chromium copies "a\nc\nb"), because the cell path is a single text run.
+A display formula inside a paragraph is a block of its own
 (`.math-display{display:block}`), centred with KaTeX's 1em margins, with the surrounding text
 continuing on a new line - and the spaces hugging a block formula collapse in the copy index, as
-Chromium collapses them. Document text also keeps an LTR base direction in every block (the app
+Chromium collapses them, including across block boundaries (a tight list item). An empty formula
+is a block with no line box: its two margins collapse into one and nothing is painted or copied
+(the KaTeX page loads no fonts for it, so the web harness cannot even measure it). Document text
+also keeps an LTR base direction in every block (the app
 sets no `direction` CSS): an Arabic-only paragraph is an RTL run in an LTR paragraph,
 left-aligned, exactly as in the WebView - an `Auto` base right-aligned the whole paragraph. Only
 the find bar's query, a text field that follows its content, uses `Auto`.
@@ -836,7 +843,7 @@ block-height deltas (pin 18 pt on field-notes, measured 17.4; 8 pt where measure
 single word over 30 pt or any word pair over 500 pt apart on the same page fails. Emoji words are
 the one documented exception to the top-edge check: poppler computes their box top from the Type 3
 bitmap font's 63 pt bbox while both PDFs paint them on the line (PyMuPDF extracts both within 1 pt
-of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **230 native**,
+of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **232 native**,
 **111 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)
