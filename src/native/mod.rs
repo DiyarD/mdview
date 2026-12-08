@@ -984,6 +984,12 @@ impl StyleRun {
     }
 }
 
+/// One piece of a flattened run split at display-math boxes.
+enum FlatPiece {
+    Text(FlatInline),
+    Math(MathSpan),
+}
+
 /// One math span in a flattened inline run: its byte range in the layout text
 /// and the TeX math style KaTeX would give it.
 #[derive(Clone, Debug)]
@@ -1014,10 +1020,13 @@ impl FlatInline {
         for ch in text.chars() {
             match ch {
                 '\n' => {
-                    if self.pending_space {
+                    // A pending space before a newline collapses; never pop
+                    // anything else (a display formula sets `pending_space`
+                    // without appending a space).
+                    if self.pending_space && self.text.ends_with(' ') {
                         self.text.pop();
-                        self.pending_space = false;
                     }
+                    self.pending_space = false;
                     self.text.push('\n');
                 }
                 ' ' | '\t' => {
@@ -1038,6 +1047,107 @@ impl FlatInline {
                 self.styles.push(StyleRun::new(start..self.text.len(), style));
             }
         }
+    }
+
+    /// A copy trimmed of collapsible spaces at the edges: a display formula is
+    /// a block boundary, and the space hugging it collapses away (Chromium's
+    /// copy and the rendered line both drop it). Offsets are remapped.
+    fn trimmed(&self, start: bool, end: bool) -> FlatInline {
+        let mut text = self.text.clone();
+        let mut shift = 0;
+        if start {
+            shift = text.len() - text.trim_start_matches(' ').len();
+            text.drain(..shift);
+        }
+        if end {
+            while text.ends_with(' ') {
+                text.pop();
+            }
+        }
+        let len = text.len();
+        let clamp = |r: &std::ops::Range<usize>| {
+            r.start.saturating_sub(shift).min(len)..r.end.saturating_sub(shift).min(len)
+        };
+        let styles = self
+            .styles
+            .iter()
+            .filter_map(|r| {
+                let range = clamp(&r.range);
+                (range.start < range.end).then_some(StyleRun {
+                    range,
+                    style: r.style,
+                    color: r.color,
+                })
+            })
+            .collect();
+        // A math box is a whole object character, never part of a trimmed
+        // space: only boxes fully inside the kept range survive.
+        let math = self
+            .math
+            .iter()
+            .filter(|m| m.range.start >= shift && m.range.end <= shift + len)
+            .map(|m| MathSpan {
+                range: m.range.start - shift..m.range.end - shift,
+                style: m.style,
+            })
+            .collect();
+        FlatInline { text, styles, math, pending_space: false }
+    }
+
+    /// A copy of `range` of this run: text, clipped/remapped styles and the
+    /// math boxes fully inside it (a box is a whole object character, so a
+    /// slice boundary never splits one).
+    fn slice(&self, range: std::ops::Range<usize>) -> FlatInline {
+        let text = self.text[range.clone()].to_string();
+        let shift = range.start;
+        let len = text.len();
+        let clamp = |r: &std::ops::Range<usize>| {
+            r.start.saturating_sub(shift).min(len)..r.end.saturating_sub(shift).min(len)
+        };
+        let styles = self
+            .styles
+            .iter()
+            .filter_map(|r| {
+                let range = clamp(&r.range);
+                (range.start < range.end).then_some(StyleRun {
+                    range,
+                    style: r.style,
+                    color: r.color,
+                })
+            })
+            .collect();
+        let math = self
+            .math
+            .iter()
+            .filter(|m| m.range.start >= range.start && m.range.end <= range.end)
+            .map(|m| MathSpan {
+                range: m.range.start - shift..m.range.end - shift,
+                style: m.style,
+            })
+            .collect();
+        FlatInline { text, styles, math, pending_space: false }
+    }
+
+    /// Split at display-math boxes: `.math-display{display:block}` makes each
+    /// formula its own block wherever it sits in the inline tree (even inside
+    /// emphasis or a link), so the surrounding text is laid out separately.
+    fn split_display_math(&self) -> Vec<FlatPiece> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        for m in &self.math {
+            if m.style != ratex_types::MathStyle::Display {
+                continue;
+            }
+            if at < m.range.start {
+                out.push(FlatPiece::Text(self.slice(at..m.range.start)));
+            }
+            out.push(FlatPiece::Math(m.clone()));
+            at = m.range.end;
+        }
+        if at < self.text.len() {
+            out.push(FlatPiece::Text(self.slice(at..self.text.len())));
+        }
+        out
     }
 
     fn push_all(
@@ -1132,10 +1242,23 @@ impl FlatInline {
                 Job::Text(t, style) => self.push(t, style),
                 Job::Owned(s, style) => self.push(&s, style),
                 Job::Math(tex, style) => {
+                    // A display formula is a block boundary: whitespace
+                    // hugging it collapses away, as in Chromium's copy and on
+                    // screen, so the index keeps no space around the block.
+                    let display = style == ratex_types::MathStyle::Display;
+                    if display && self.text.ends_with(' ') {
+                        self.text.pop();
+                    }
                     let start = self.text.len();
                     self.push(&tex, None);
                     if self.text.len() > start {
                         self.math.push(MathSpan { range: start..self.text.len(), style });
+                        if display {
+                            // The next collapsible space belongs to the block
+                            // boundary (see `push`'s newline handling, which
+                            // never pops a non-space).
+                            self.pending_space = true;
+                        }
                     }
                 }
                 Job::LinkEnd(start, accent) => self.styles.push(StyleRun {
@@ -1204,6 +1327,8 @@ impl FlatInline {
             let start = out.len();
             out.push('\u{fffc}');
             let width = media.size.0 * scale;
+            // KaTeX's `.base` is a line box: never shorter than its
+            // `line-height` (1.2em of the formula's font size).
             let height = media.size.1 * scale;
             boxes.push(InlineMathBox {
                 layout: start..start + '\u{fffc}'.len_utf8(),
@@ -1774,7 +1899,15 @@ impl<'a> Cursor<'a> {
         styles: &[StyleRun],
         line_height: f32,
         suffix: &str,
+        trim: (bool, bool),
     ) -> f32 {
+        let trimmed;
+        let flat = if trim.0 || trim.1 {
+            trimmed = flat.trimmed(trim.0, trim.1);
+            &trimmed
+        } else {
+            flat
+        };
         let first_id = self.next_box_id;
         self.next_box_id += flat.math.len() as u64;
         let (text, math) = flat.layout_math(
@@ -1906,7 +2039,7 @@ impl<'a> Cursor<'a> {
     /// `Cursor::pending`'s job.
     fn css_margins(&self, block: &Block) -> (f32, f32) {
         let s = self.scale;
-        let body = BODY * s;
+        let body = quote_font(self.quote) * s;
         match block {
             // h1..h6{ margin:1.6em 0 .7em }
             Block::Heading(h) => {
@@ -1927,7 +2060,7 @@ impl<'a> Cursor<'a> {
                 if is_mermaid(code) {
                     (0.0, 0.0)
                 } else {
-                    (0.0, 1.4 * BODY * 0.84 * s)
+                    (0.0, 1.4 * quote_font(self.quote) * 0.84 * s)
                 }
             }
             // blockquote{ margin:0 0 1.4em } at its own compounded font size
@@ -1972,7 +2105,7 @@ impl<'a> Cursor<'a> {
         let start = self.y;
         if depth >= MAX_NEST {
             let text = crate::doc::text_of_blocks(std::slice::from_ref(block));
-            let h = self.text(&text, left, width, BODY, SERIF, color(theme.fg), &[], LINE);
+            let h = self.text(&text, left, width, quote_font(self.quote), SERIF, color(theme.fg), &[], LINE);
             self.y += h;
             self.pending = 10.0 * s;
             return start;
@@ -2002,7 +2135,7 @@ impl<'a> Cursor<'a> {
                     let layout = self.text_layout(
                         line,
                         width - (pad_x + abs) * 2.0,
-                        13.86,
+                        quote_font(self.quote) * 0.84,
                         MONO,
                         color(theme.fg),
                         &[],
@@ -2058,7 +2191,7 @@ impl<'a> Cursor<'a> {
                     if i > 0 {
                         // `li+li{ margin-top:.3em }`, collapsed with whatever
                         // margin the previous item ended with.
-                        self.y += self.pending.max(0.3 * BODY * s);
+                        self.y += self.pending.max(0.3 * quote_font(self.quote) * s);
                         self.pending = 0.0;
                     }
                     let marker = match start {
@@ -2072,7 +2205,7 @@ impl<'a> Cursor<'a> {
                     let marker_layout = self.text_layout(
                         &marker,
                         f32::MAX,
-                        BODY,
+                        quote_font(self.quote),
                         SERIF,
                         color(self.theme.quote),
                         &[],
@@ -2081,7 +2214,7 @@ impl<'a> Cursor<'a> {
                     let marker_w = marker_layout.width();
                     // `ul,ol{ padding-left:1.7em }` with the marker outside:
                     // right-aligned against the content edge.
-                    let text_x = left + 1.7 * BODY * s;
+                    let text_x = left + 1.7 * quote_font(self.quote) * s;
                     // A browser bullet is not selectable and never copied.
                     self.text_marker(text_x - marker_w, self.y, marker_layout, &marker);
                     self.indent = text_x;
@@ -2096,7 +2229,7 @@ impl<'a> Cursor<'a> {
                     // cursor y does not, because a child can advance y without
                     // painting anything.
                     if self.out.items.len() == before {
-                        self.y += BODY * LINE * s;
+                        self.y += quote_font(self.quote) * LINE * s;
                     }
                 }
             }
@@ -2116,7 +2249,7 @@ impl<'a> Cursor<'a> {
                 // `<sup class="footnote-definition-label">`.
                 let label = number.to_string();
                 let styles = [StyleRun::new(0..label.len(), InlineStyle::Superscript)];
-                let h = self.text(&label, left, width, BODY, SANS, color(theme.quote), &styles, LINE);
+                let h = self.text(&label, left, width, quote_font(self.quote), SANS, color(theme.quote), &styles, LINE);
                 self.y += h;
                 self.indent += 18.0 * s;
                 for child in children {
@@ -2129,7 +2262,7 @@ impl<'a> Cursor<'a> {
                 // page: its newlines are spaces, not hard breaks.
                 let text = collapse_ws(&crate::sanitize::raw_text(html));
                 if !text.trim().is_empty() {
-                    let h = self.text(&text, left, width, BODY, SERIF, color(theme.fg), &[], LINE);
+                    let h = self.text(&text, left, width, quote_font(self.quote), SERIF, color(theme.fg), &[], LINE);
                     self.y += h;
                 }
             }
@@ -2151,15 +2284,22 @@ impl<'a> Cursor<'a> {
                 // `.katex-display{ margin:1em 0; text-align:center }` sits
                 // inside the `overflow-x:auto` math span: its margins are
                 // part of the block and never collapse out of it.
-                let margin = BODY * s;
+                let margin = quote_font(self.quote) * s;
                 let rendered = media::math_media(
                     text,
-                    1.21 * BODY,
+                    1.21 * quote_font(self.quote),
                     theme.fg,
                     ratex_types::MathStyle::Display,
                 )
                 .is_some_and(|m| {
-                    self.media_block(&m, &math_copy_text(text), "\n", true, margin)
+                    self.math_block(
+                        &m,
+                        &math_copy_text(text),
+                        "\n",
+                        true,
+                        margin,
+                        1.21 * quote_font(self.quote),
+                    )
                 });
                 if !rendered {
                     self.y += margin;
@@ -2189,20 +2329,21 @@ impl<'a> Cursor<'a> {
         // `margin:1em 0` kept inside it (the span is an overflow BFC, so the
         // margins never collapse out).
         if let Some(text) = sole_display_math(inlines) {
-            let margin = BODY * s;
+            let margin = quote_font(self.quote) * s;
             let rendered = media::math_media(
                 text,
-                1.21 * BODY,
+                1.21 * quote_font(self.quote),
                 self.theme.fg,
                 ratex_types::MathStyle::Display,
             )
             .is_some_and(|m| {
-                self.media_block(
+                self.math_block(
                     &m,
                     &math_copy_text(text),
                     if para { "\n\n" } else { "\n" },
                     true,
                     margin,
+                    1.21 * quote_font(self.quote),
                 )
             });
             if !rendered {
@@ -2241,6 +2382,12 @@ impl<'a> Cursor<'a> {
         for (k, (start, kind)) in segments.iter().enumerate() {
             let end = segments.get(k + 1).map_or(inlines.len(), |(i, _)| *i);
             let last = k + 1 == segments.len();
+            // A display formula is a block boundary: the space hugging it
+            // collapses away (see `FlatInline::trimmed`).
+            let trim = (
+                k > 0 && matches!(segments[k - 1].1, Kind::Math),
+                segments.get(k + 1).is_some_and(|(_, kind)| matches!(kind, Kind::Math)),
+            );
             match kind {
                 Kind::Image => {
                     let Inline::Image(image) = &inlines[*start] else { continue };
@@ -2256,21 +2403,28 @@ impl<'a> Cursor<'a> {
                     self.checkbox(done);
                     // The marker stays in the run: its text contribution is
                     // the space after the checkbox.
-                    self.text_run(&inlines[*start..end], para && last);
+                    self.text_run(&inlines[*start..end], para && last, trim);
                     self.indent = saved;
                 }
                 Kind::Math => {
                     let Inline::DisplayMath(text) = &inlines[*start] else { continue };
-                    let margin = BODY * s;
+                    let margin = quote_font(self.quote) * s;
                     let suffix = if last { if para { "\n\n" } else { "\n" } } else { "\n" };
                     let rendered = media::math_media(
                         text,
-                        1.21 * BODY,
+                        1.21 * quote_font(self.quote),
                         self.theme.fg,
                         ratex_types::MathStyle::Display,
                     )
                     .is_some_and(|m| {
-                        self.media_block(&m, &math_copy_text(text), suffix, true, margin)
+                        self.math_block(
+                            &m,
+                            &math_copy_text(text),
+                            suffix,
+                            true,
+                            margin,
+                            1.21 * quote_font(self.quote),
+                        )
                     });
                     if !rendered {
                         self.y += margin;
@@ -2285,7 +2439,7 @@ impl<'a> Cursor<'a> {
                 }
                 Kind::Text => {
                     if start < &end {
-                        self.text_run(&inlines[*start..end], para && last);
+                        self.text_run(&inlines[*start..end], para && last, trim);
                     }
                 }
             }
@@ -2298,7 +2452,7 @@ impl<'a> Cursor<'a> {
         let abs = self.abs;
         let theme = *self.theme;
         let size = 13.0 * abs;
-        let y = self.y + (BODY * LINE * self.scale - size) / 2.0;
+        let y = self.y + (quote_font(self.quote) * LINE * self.scale - size) / 2.0;
         let border = [theme.quote_bar[0], theme.quote_bar[1], theme.quote_bar[2], 255];
         self.rect(self.indent, y, size, size, border, 3.0 * abs);
         if done {
@@ -2324,31 +2478,87 @@ impl<'a> Cursor<'a> {
         quote_font(self.quote)
     }
 
-    fn text_run(&mut self, inlines: &[Inline], para: bool) {
+    fn text_run(&mut self, inlines: &[Inline], para: bool, trim: (bool, bool)) {
         let flat = FlatInline::from_inlines(inlines, accent(*self.theme), &self.footnotes);
-        let mut styles = flat.styles.clone();
         let (size, line) = if self.quote > 0 {
             // `.markdown-body blockquote{ font-style:italic; font-size:1.05em;
             // line-height:1.6 }`
-            styles.insert(0, StyleRun::new(0..flat.text.len(), InlineStyle::Emphasis));
             (self.quote_size(), 1.6)
         } else {
             (BODY, LINE)
         };
-        let h = self.text_flat(
-            &flat,
-            self.indent,
-            self.width - self.indent,
-            size,
-            SERIF,
-            color(self.theme.fg),
-            &styles,
-            line,
-            if para { "\n\n" } else { "\n" },
-        );
+        // A display formula is its own block even when it is nested inside
+        // emphasis or a link: split it out of the flattened run.
+        let pieces = flat.split_display_math();
+        let count = pieces.len();
+        for (k, piece) in pieces.iter().enumerate() {
+            let last = k + 1 == count;
+            let suffix = if last { if para { "\n\n" } else { "\n" } } else { "\n" };
+            match piece {
+                FlatPiece::Math(m) => {
+                    let tex = &flat.text[m.range.clone()];
+                    let margin = quote_font(self.quote) * self.scale;
+                    let rendered = media::math_media(
+                        tex,
+                        1.21 * quote_font(self.quote),
+                        self.theme.fg,
+                        ratex_types::MathStyle::Display,
+                    )
+                    .is_some_and(|media| {
+                        self.math_block(
+                            &media,
+                            &math_copy_text(tex),
+                            suffix,
+                            true,
+                            margin,
+                            1.21 * quote_font(self.quote),
+                        )
+                    });
+                    if !rendered {
+                        self.y += margin;
+                        let h = self.placeholder(
+                            &format!("math: {}", first_line(tex)),
+                            self.indent,
+                            self.width - self.indent,
+                            72.0 * self.scale,
+                        );
+                        self.y += h + margin;
+                    }
+                }
+                FlatPiece::Text(piece) => {
+                    let mut styles = piece.styles.clone();
+                    if self.quote > 0 {
+                        styles.insert(
+                            0,
+                            StyleRun::new(0..piece.text.len(), InlineStyle::Emphasis),
+                        );
+                    }
+                    // The space hugging a display formula collapses away, and
+                    // so does one at the run's own block edge.
+                    let trim = (
+                        (k > 0 && matches!(pieces[k - 1], FlatPiece::Math(_)))
+                            || (k == 0 && trim.0),
+                        (k + 1 < count && matches!(pieces[k + 1], FlatPiece::Math(_)))
+                            || (last && trim.1),
+                    );
+                    let h = self.text_flat(
+                        piece,
+                        self.indent,
+                        self.width - self.indent,
+                        size,
+                        SERIF,
+                        color(self.theme.fg),
+                        &styles,
+                        line,
+                        suffix,
+                        trim,
+                    );
+                    self.y += h;
+                }
+            }
+        }
         // The paragraph margin belongs to the block (see `css_margins`), not
         // to each run: a paragraph split around an image still gets one.
-        self.y += h;
     }
 
     /// Place one image, scaled to the column. Undecodable or remote images
@@ -2369,6 +2579,7 @@ impl<'a> Cursor<'a> {
                     &alt.styles.clone(),
                     1.4,
                     alt_suffix,
+                    (false, false),
                 );
                 self.y += h + 6.0 * s;
             }
@@ -2390,7 +2601,7 @@ impl<'a> Cursor<'a> {
         let theme = *self.theme;
         let probe =
             self.engine
-                .text_layout("x", 1000.0, BODY, SERIF, color(theme.fg), &[], LINE);
+                .text_layout("x", 1000.0, quote_font(self.quote), SERIF, color(theme.fg), &[], LINE);
         let descent = baseline_descent(&probe);
         self.push(Placed::Image(PlacedImage {
             x: self.indent,
@@ -2417,7 +2628,9 @@ impl<'a> Cursor<'a> {
     }
 
     fn heading(&mut self, heading: &Heading, left: f32, width: f32, _depth: usize) {
-        let size = heading_size(heading.level);
+        // `h1..h6{ font-size: ... }` is em-relative: inside a quote it is
+        // resolved against the quote's compounded font.
+        let size = heading_size(heading.level) * 1.05f32.powi(self.quote as i32);
         let brush = if matches!(heading.level, pulldown_cmark::HeadingLevel::H6) {
             color(self.theme.quote)
         } else {
@@ -2425,68 +2638,75 @@ impl<'a> Cursor<'a> {
         };
         // `.math-display{display:block}` is a block inside a heading too, so
         // a display formula splits the heading into text runs around it,
-        // exactly as in a paragraph. KaTeX's `margin:1em 0` resolves at
-        // 1.21em of the heading's font.
+        // exactly as in a paragraph - even when it is nested inside emphasis
+        // or a link. `.katex-display{margin:1em 0}` resolves at the heading's
+        // own font size; the formula itself is 1.21em of it.
         let s = self.scale;
-        let mut segments: Vec<(usize, bool)> = vec![(0, false)];
-        for (i, inline) in heading.inlines.iter().enumerate() {
-            if matches!(inline, Inline::DisplayMath(_)) {
-                segments.push((i, true));
-                segments.push((i + 1, false));
-            }
-        }
-        segments.retain(|(i, _)| *i < heading.inlines.len());
-        let count = segments.len();
-        for (k, (start, is_math)) in segments.iter().enumerate() {
-            let end = segments.get(k + 1).map_or(heading.inlines.len(), |(i, _)| *i);
-            if *is_math {
-                let Inline::DisplayMath(text) = &heading.inlines[*start] else { continue };
-                let margin = 1.21 * size * s;
-                let rendered = media::math_media(
-                    text,
-                    1.21 * size,
-                    self.theme.fg,
-                    ratex_types::MathStyle::Display,
-                )
-                .is_some_and(|m| {
-                    self.media_block(&m, &math_copy_text(text), "\n", true, margin)
-                });
-                if !rendered {
-                    self.y += margin;
-                    let h = self.placeholder(
-                        &format!("math: {}", first_line(text)),
-                        self.indent,
-                        self.width - self.indent,
-                        72.0 * s,
-                    );
-                    self.y += h + margin;
+        let flat =
+            FlatInline::from_inlines(&heading.inlines, accent(*self.theme), &self.footnotes);
+        let pieces = flat.split_display_math();
+        let count = pieces.len();
+        for (j, piece) in pieces.iter().enumerate() {
+            match piece {
+                FlatPiece::Math(m) => {
+                    let tex = &flat.text[m.range.clone()];
+                    let margin = size * s;
+                    let rendered = media::math_media(
+                        tex,
+                        1.21 * size,
+                        self.theme.fg,
+                        ratex_types::MathStyle::Display,
+                    )
+                    .is_some_and(|media| {
+                        self.math_block(
+                            &media,
+                            &math_copy_text(tex),
+                            "\n",
+                            true,
+                            margin,
+                            1.21 * size,
+                        )
+                    });
+                    if !rendered {
+                        self.y += margin;
+                        let h = self.placeholder(
+                            &format!("math: {}", first_line(tex)),
+                            self.indent,
+                            self.width - self.indent,
+                            72.0 * s,
+                        );
+                        self.y += h + margin;
+                    }
                 }
-                continue;
+                FlatPiece::Text(piece) => {
+                    let mut styles = piece.styles.clone();
+                    styles.push(StyleRun::new(0..piece.text.len(), InlineStyle::Strong));
+                    // The space hugging a display formula collapses away.
+                    let trim = (
+                        j > 0 && matches!(pieces[j - 1], FlatPiece::Math(_)),
+                        j + 1 < count && matches!(pieces[j + 1], FlatPiece::Math(_)),
+                    );
+                    // `text-wrap:balance` on headings.
+                    let width =
+                        self.balanced_width(piece, width, size, SERIF, brush, &styles, 1.22);
+                    let h = self.text_flat(
+                        piece,
+                        left,
+                        width,
+                        size,
+                        SERIF,
+                        brush,
+                        &styles,
+                        1.22,
+                        // Every piece ends a line: the text before a display
+                        // formula is a line of its own, exactly as in
+                        // Chromium's copy.
+                        "\n",
+                        trim,
+                    );
+                    self.y += h;
+                }
             }
-            if start >= &end {
-                continue;
-            }
-            let flat = FlatInline::from_inlines(
-                &heading.inlines[*start..end],
-                accent(*self.theme),
-                &self.footnotes,
-            );
-            let mut styles = flat.styles.clone();
-            styles.push(StyleRun::new(0..flat.text.len(), InlineStyle::Strong));
-            // `text-wrap:balance` on headings.
-            let width = self.balanced_width(&flat, width, size, SERIF, brush, &styles, 1.22);
-            let h = self.text_flat(
-                &flat,
-                left,
-                width,
-                size,
-                SERIF,
-                brush,
-                &styles,
-                1.22,
-                if k + 1 == count { "\n" } else { "" },
-            );
-            self.y += h;
         }
         // h1/h2 carry a hairline rule in the app's stylesheet.
         let pad = match heading.level {
@@ -2516,13 +2736,33 @@ impl<'a> Cursor<'a> {
     /// span, so it belongs to the block, not to the flow between blocks).
     /// Centred blocks follow `text-align:center`. Returns false when the
     /// media could not be rendered.
-    fn media_block(
+    /// A math block with KaTeX's line-box floor: `.base` is a line box that is
+    /// never shorter than its `line-height` (1.2em of the formula's font
+    /// size), even when the formula's glyphs are shorter. The extra height is
+    /// split evenly above and below the glyphs, as a line box centers its
+    /// leading.
+    #[allow(clippy::too_many_arguments)]
+    fn math_block(
         &mut self,
         media: &media::MediaSvg,
         source: &str,
         suffix: &str,
         center: bool,
         margin: f32,
+        font_size: f32,
+    ) -> bool {
+        self.media_block_min(media, source, suffix, center, margin, 1.2 * font_size * self.scale)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn media_block_min(
+        &mut self,
+        media: &media::MediaSvg,
+        source: &str,
+        suffix: &str,
+        center: bool,
+        margin: f32,
+        min_h: f32,
     ) -> bool {
         let s = self.scale;
         let column = (self.width - self.indent).max(1.0);
@@ -2536,20 +2776,25 @@ impl<'a> Cursor<'a> {
         let logical = natural_w.max(1.0).min(column / s);
         let factor = logical / natural_w.max(1.0);
         let w = logical * s;
-        let h = natural_h * factor * s;
+        let glyph_h = natural_h * factor * s;
+        // The line box is never shorter than `min_h` (KaTeX's 1.2em
+        // `line-height`); the glyphs keep their own size and are centred in
+        // it. The block box is the line box plus its margins.
+        let line_h = glyph_h.max(min_h);
+        let extra = line_h - glyph_h;
         let x = if center {
             self.indent + ((column - w) / 2.0).max(0.0)
         } else {
             self.indent
         };
-        let y = self.y + margin;
+        let y = self.y + margin + extra / 2.0;
         self.push(Placed::Image(PlacedImage {
             x,
             y,
             w,
-            h,
-            pad_top: margin,
-            descent: margin,
+            h: glyph_h,
+            pad_top: margin + extra / 2.0,
+            descent: margin + extra / 2.0,
             data: ImageData::Svg(media.svg.clone()),
         }));
         if !source.is_empty() {
@@ -2565,11 +2810,11 @@ impl<'a> Cursor<'a> {
                     x,
                     y,
                     w,
-                    h,
+                    h: glyph_h,
                 }));
             }
         }
-        self.y = y + h + margin;
+        self.y += margin + line_h + margin;
         true
     }
 
@@ -2594,7 +2839,7 @@ impl<'a> Cursor<'a> {
         let probe = self.text_layout(
             "x",
             1000.0,
-            BODY,
+            quote_font(self.quote),
             SERIF,
             color(self.theme.fg),
             &[],
@@ -9631,5 +9876,65 @@ mod tests {
         // Nothing selected: nothing to copy, and no stale error invented.
         view.clear_selection();
         assert!(view.copy_selection_with(|_| Ok(())).is_none());
+    }
+
+    #[test]
+    fn display_math_in_a_heading_is_a_block_and_trims_hugging_spaces() {
+        // `.math-display{display:block}` inside a heading: the formula is its
+        // own block between two text lines, and the spaces hugging it collapse
+        // away - the copy index Chromium produces for the same heading
+        // (tools/compare-copy-parity.js).
+        let laid = Engine::new().layout(
+            &Document::parse("## Before $$x + y$$ after\n"),
+            788.0,
+            1.0,
+            None,
+            &Theme::light(),
+        );
+        assert_eq!(laid.text, "Before\nx + y\nafter");
+        let size = heading_size(pulldown_cmark::HeadingLevel::H2);
+        // Two 1em margins and a 1.2em line-box floor around the formula, on
+        // top of the heading's own text lines.
+        assert!(
+            laid.height > 2.0 * size + 1.2 * 1.21 * size,
+            "height {} does not cover the display block",
+            laid.height
+        );
+        assert!(laid.items.iter().any(|i| matches!(i, Placed::Image(_))));
+    }
+
+    #[test]
+    fn nested_quote_font_compounds_for_every_content_kind() {
+        // `blockquote{font-size:1.05em}` compounds per nesting level, and
+        // every em-relative length inside resolves against it: running text,
+        // headings, code, and list content. Each kind's first text line is
+        // line-height * font-size at the compounded size.
+        let theme = Theme::light();
+        let line_height = |md: &str| {
+            let laid = Engine::new().layout(&Document::parse(md), 600.0, 1.0, None, &theme);
+            laid.items
+                .iter()
+                .find_map(|i| match i {
+                    Placed::Text(t) => Some(t.layout.height()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no text in {md:?}"))
+        };
+        let q = quote_font(2);
+        assert!(q > BODY * 1.1, "the quote font compounds");
+        // blockquote line-height 1.6, headings 1.22, code 1.55 at 84 % of
+        // the inherited size, list content the body 1.68.
+        for (md, expected) in [
+            ("> > para\n", 1.6 * q),
+            ("> > # H\n", 1.22 * heading_size(pulldown_cmark::HeadingLevel::H1) * 1.05 * 1.05),
+            ("> > ```\n> > code\n> > ```\n", 1.55 * q * 0.84),
+            ("> > - item\n", 1.68 * q),
+        ] {
+            let got = line_height(md);
+            assert!(
+                (got - expected).abs() < 0.02 * expected,
+                "{md:?}: {got} vs {expected}"
+            );
+        }
     }
 }

@@ -756,24 +756,29 @@ and the same fit rule is what print needs.
 Inline math in running text is an inline box: the layout text carries a U+FFFC object at the
 formula's position and a parley `InlineBox` reserves its width, height and baseline, so the formula
 sits on the line's baseline like KaTeX's inline span. The box is an inline-block exactly like
-KaTeX's `.base`: it has the formula's full extent, so a formula taller than the line's strut grows
-the line and a short one leaves it at the strut - the CSS rule, verified against Chromium (small
-formula and `\frac{1}{2}`: both lines 27.72 px; a nested fraction: Chromium 32.34 px, native
-32.36 px). Inline math is laid out in TeX text style and display math in display style, as KaTeX
-does (`$...$` is text style); laying inline math out in display style made every fraction
-display-sized and every math line far taller. A display formula is a block not only in a paragraph
-but in a heading too (`# H $$\frac{1}{2}$$`: Chromium 199 px, native 212 px), split out with its
-1em margins like `.math-display{display:block}`; inside a table cell it stays an inline display-style
-box (Chromium 121 px, native 93 px, a recorded delta). The heading line itself keeps a known
-difference: KaTeX's `.base` is a text line box whose height is its fonts' ascent+descent (KaTeX_Math:
-22 + 9.22 px at h3, formula-independent until the content exceeds it), while RaTeX's box is the
-formula's glyph extent - the same glyphs at the same size, different font metrics. The copy index
+KaTeX's `.base`, with its line-box floor: `.base` is a line box at `line-height:1.2`, so it is
+never shorter than 1.2em of the formula's font size, and the glyphs are centred in it - the CSS
+rule, verified against Chromium (small formula and `\frac{1}{2}`: both lines 27.72 px; a nested
+fraction: Chromium 32.34 px, native 32.36 px). Inline math is laid out in TeX text style and
+display math in display style, as KaTeX does (`$...$` is text style); laying inline math out in
+display style made every fraction display-sized and every math line far taller. A display formula
+is a block not only in a paragraph but in a heading too, even nested inside emphasis
+(`# H $$\frac{1}{2}$$`: Chromium 199 px, native 198 px), split out with its 1em margins - resolved
+at the heading's own font size, not at 1.21em - like `.math-display{display:block}`; inside a
+table cell it stays an inline display-style box (Chromium 121 px, native 93 px, a recorded delta:
+the cell path is a single text run). The heading line keeps a measured engine delta: KaTeX's
+`.base` line box is 31.22 px at h3, 38.94 at h2 and 50.92 at h1 for short formulas - Blink takes
+the max ascent from KaTeX_Main's root box and the max descent from KaTeX_Math's italic box - while
+1.2em is 29.23, 35.94 and 47.92 there; RaTeX's box is the formula's glyph extent, so the floor is
+modeled and the 2-3 px crossing remains. The glyphs are the same size: the difference is the
+engines' font metrics. The copy index
 keeps the TeX source, and the offset mapping between layout text and index (in both directions)
 drives the caret, hit-testing, selection and the PDF's glyph-to-text mapping: clicking anywhere on
 the box lands inside its source, and copying yields the source once. Table cells and headings lay
 out through the same flat path. A display formula inside a paragraph is a block of its own
 (`.math-display{display:block}`), centred with KaTeX's 1em margins, with the surrounding text
-continuing on a new line. Document text also keeps an LTR base direction in every block (the app
+continuing on a new line - and the spaces hugging a block formula collapse in the copy index, as
+Chromium collapses them. Document text also keeps an LTR base direction in every block (the app
 sets no `direction` CSS): an Arabic-only paragraph is an RTL run in an LTR paragraph,
 left-aligned, exactly as in the WebView - an `Auto` base right-aligned the whole paragraph. Only
 the find bar's query, a text field that follows its content, uses `Auto`.
@@ -790,7 +795,7 @@ print), rules advance by their box, `pre` margins use the pre font, and print di
 quantization. Headings implement `text-wrap:balance` (the app's CSS, Chromium applies it, native
 did not): the narrowest width that keeps the line count, at most six lines, probed through the same
 math-aware layout the draw uses. The H1 of field-notes wrapped at a different word before this and
-moved every line below it. After the fixes the dy median is 0.70 pt on field-notes and 1.14 pt on
+moved every line below it. After the fixes the dy median is 0.70 pt on field-notes and 0.97 pt on
 prose. The remaining tail is root-caused to engine differences, not hidden in a tolerance:
 Chromium's platform font-metric selection (parley cannot match its hhea/win-metrics heuristic from
 the same font files), Chromium's per-script fallback faces (Thai renders in Tahoma; the native
@@ -825,13 +830,13 @@ boundary was drawn on both sheets (clipped at the bottom of one, whole at the to
 sheets are half-open now, with an invariant test that every painted item belongs to exactly one;
 and a media document's page count is decided by the media engines' box heights, so corpus.md's
 4-vs-3 sheets are pinned and asserted on both sides rather than silently accepted. Word positions
-are measured too: the median vertical error is gated (0.70 pt on field-notes, 1.14 pt on prose, 1.23
+are measured too: the median vertical error is gated (0.70 pt on field-notes, 0.97 pt on prose, 1.23
 pt on unicode-parity), the p90 is gated against a per-fixture pin whose cause is the replaced-media
 block-height deltas (pin 18 pt on field-notes, measured 17.4; 8 pt where measured 3.6), and any
 single word over 30 pt or any word pair over 500 pt apart on the same page fails. Emoji words are
 the one documented exception to the top-edge check: poppler computes their box top from the Type 3
 bitmap font's 63 pt bbox while both PDFs paint them on the line (PyMuPDF extracts both within 1 pt
-of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **228 native**,
+of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **230 native**,
 **111 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)
