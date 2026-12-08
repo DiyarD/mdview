@@ -78,11 +78,13 @@ const PINNED = {
       lo: -0.12,
       hi: -0.06,
       cause:
-        "a heading containing inline math: both engines grow the heading line to " +
-        "the formula's inline-block (Chromium h3 31.22 px vs plain 24.55, KaTeX " +
-        "base 31.22; native 28.39), but RaTeX's box for E=mc^2 is 28.39 px where " +
-        "KaTeX's base is 31.22 - an engine metric difference, not a layout rule. " +
-        "Body lines are at the strut in both (the formula fits it).",
+        "a heading containing inline math: KaTeX's `.base` is an inline-block whose height is " +
+        "the line box of KaTeX's own fonts (measured 31.22 px at h3 for every small formula - " +
+        "x, E=mc^2, \\sum - where a plain h3 line is 24.55), while RaTeX's box is the formula's " +
+        "glyph extent (28.39 px for E=mc^2). The glyphs are drawn at the same size; the " +
+        "difference is the engines' font metrics, not a layout rule. A tall formula grows both " +
+        "(KaTeX 39.47 px for a nested fraction). Body text is unaffected: its 1.8 line-height " +
+        "exceeds both boxes.",
     },
     {
       index: 18,
@@ -99,8 +101,8 @@ const PINNED = {
       hi: -0.46,
       cause:
         "the deliberately broken mermaid fence: Mermaid paints its error graphic " +
-        "(116 px) in Chromium, while native falls back to the source code block " +
-        "(57 px) - the same documented delta the PDF tool records.",
+        "(117 px) in Chromium, while native falls back to the source code block " +
+        "(60 px) - the same documented delta the PDF tool records.",
     },
     {
       index: 25,
@@ -154,7 +156,7 @@ const PINNED = {
 // Every block is compared (math and diagrams included); an analysed
 // divergence is pinned above with its cause and a tight asymmetric bound, so
 // these bounds measure unexplained layout error only. Current runs: max start
-// drift 7 px (field-notes), median height error 1.3 % (corpus, the only
+// drift 7 px (field-notes), median height error 0.9 % (corpus, the only
 // fixture with many replaced-media blocks), worst unpinned block 2 %
 // (field-notes), total height 3.7 % (corpus).
 const MAX_START_DRIFT_REL = 0.004;

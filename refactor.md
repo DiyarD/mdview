@@ -613,22 +613,21 @@ cache boundedness, image placement/scaling/alt fallback/painting, and the 2x-DPI
 
 `tools/compare-native-geometry.js` renders the same document in headless Chrome and natively and
 compares per-block extents: on `docs/demo/field-notes.md` the median height error is **0 %**, total
-height is within **2.0 %** (5797 vs 5666 px), max start drift is **7 px** (0.1 % of the document,
-after compensating the excluded math/diagram placeholders' height delta out of later starts), the
-worst block is **2 %**, and only math/diagram placeholders are excluded (reported). The tool fails
-on a block displaced by more than 1 % of the document (min 48 px), a median height error over 5 %,
-any block off by 25 %, or a total height error over 5 %; analysed divergences must be pinned by
-index and bound (one: a one-line wrap difference on an unbreakable URL token, where Chromium
-emergency-breaks and parley uses the legitimate `/` opportunity). Budget, release: native window
-**22–31 MB working set / ~8–10 MB private** (WebView2 baseline in §8.0 is 306–334 MB); exe
-**8,222,720 B default** and **10,388,992 B** with the `native` feature. The Phase 4 exit criteria
-are met: the corpus renders without WebView2, per-block geometry is within the documented
-tolerance, a 1 MB document scrolls inside the 60 fps frame budget, and frame-time/RAM are recorded
-here. Remaining polish (not exit-blocking): h5/h6 letter-spacing (parley LetterSpacing is now wired
-for table headers), header uppercase is applied only where UTF-8 offsets are preserved (multi-char
-expansions such as ß -> SS keep their form), inline-code horizontal padding (`.18em/.42em`, so
-code-heavy tables measure ~20 px narrow), mid-sentence inline images via parley inline boxes, and
-CSS margin collapsing between blocks (the main remaining source of start drift).
+height is within **0.0 %** (5584 vs 5582 px), max start drift is **7 px** (0.1 % of the document),
+and the worst block is **2 %**. Every block is compared, media included; an analysed divergence is
+pinned by index with a signed bound and a cause (the four fixtures pin Mermaid vs Merman and KaTeX
+vs RaTeX metrics and two line-breaking policy differences), so a regression or a new divergence
+fails. The tool fails on a block displaced by more than max(16 px, 0.4 % of the document), a median
+height error over 2 %, any unpinned block off by 5 %, or a total height error over 5 %. Budget,
+release: native window **22–31 MB working set / ~8–10 MB private** (WebView2 baseline in §8.0 is
+306–334 MB); exe **8,222,720 B default** and **10,388,992 B** with the `native` feature. The Phase 4
+exit criteria are met: the corpus renders without WebView2, per-block geometry is within the
+documented tolerance, a 1 MB document scrolls inside the 60 fps frame budget, and frame-time/RAM
+are recorded here. Remaining polish (not exit-blocking): h5/h6 letter-spacing (parley LetterSpacing
+is now wired for table headers), header uppercase is applied only where UTF-8 offsets are preserved
+(multi-char expansions such as ß -> SS keep their form), inline-code horizontal padding
+(`.18em/.42em`, so code-heavy tables measure ~20 px narrow), mid-sentence inline images via parley
+inline boxes, and CSS margin collapsing between blocks (the main remaining source of start drift).
 
 ### Phase 5 — Selection, copy, find, annotations (weeks)
 - One selection model over the text index; find bar with highlight-all and per-tab search; annotation
@@ -762,16 +761,22 @@ the line and a short one leaves it at the strut - the CSS rule, verified against
 formula and `\frac{1}{2}`: both lines 27.72 px; a nested fraction: Chromium 32.34 px, native
 32.36 px). Inline math is laid out in TeX text style and display math in display style, as KaTeX
 does (`$...$` is text style); laying inline math out in display style made every fraction
-display-sized and every math line far taller. The copy index keeps the TeX source, and the offset
-mapping between layout text and index (in both directions) drives the caret, hit-testing, selection
-and the PDF's glyph-to-text mapping: clicking anywhere on the box lands inside its source, and
-copying yields the source once. Table cells and headings lay out through the same flat path. A
-display formula inside a paragraph is a block of its own (`.math-display{display:block}`), centred
-with KaTeX's 1em margins, with the surrounding text continuing on a new line. Document text also
-keeps an LTR base direction in every block (the app sets no `direction` CSS): an Arabic-only
-paragraph is an RTL run in an LTR paragraph, left-aligned, exactly as in the WebView - an `Auto`
-base right-aligned the whole paragraph. Only the find bar's query, a text field that follows its
-content, uses `Auto`.
+display-sized and every math line far taller. A display formula is a block not only in a paragraph
+but in a heading too (`# H $$\frac{1}{2}$$`: Chromium 199 px, native 212 px), split out with its
+1em margins like `.math-display{display:block}`; inside a table cell it stays an inline display-style
+box (Chromium 121 px, native 93 px, a recorded delta). The heading line itself keeps a known
+difference: KaTeX's `.base` is a text line box whose height is its fonts' ascent+descent (KaTeX_Math:
+22 + 9.22 px at h3, formula-independent until the content exceeds it), while RaTeX's box is the
+formula's glyph extent - the same glyphs at the same size, different font metrics. The copy index
+keeps the TeX source, and the offset mapping between layout text and index (in both directions)
+drives the caret, hit-testing, selection and the PDF's glyph-to-text mapping: clicking anywhere on
+the box lands inside its source, and copying yields the source once. Table cells and headings lay
+out through the same flat path. A display formula inside a paragraph is a block of its own
+(`.math-display{display:block}`), centred with KaTeX's 1em margins, with the surrounding text
+continuing on a new line. Document text also keeps an LTR base direction in every block (the app
+sets no `direction` CSS): an Arabic-only paragraph is an RTL run in an LTR paragraph,
+left-aligned, exactly as in the WebView - an `Auto` base right-aligned the whole paragraph. Only
+the find bar's query, a text field that follows its content, uses `Auto`.
 
 **PDF block geometry (2026-12-07).** Word positions in the two PDFs are now measured, not just text
 (`pdftotext -bbox`, words aligned by text): before the fix the dy median was -3.5 pt and the error
@@ -785,7 +790,7 @@ print), rules advance by their box, `pre` margins use the pre font, and print di
 quantization. Headings implement `text-wrap:balance` (the app's CSS, Chromium applies it, native
 did not): the narrowest width that keeps the line count, at most six lines, probed through the same
 math-aware layout the draw uses. The H1 of field-notes wrapped at a different word before this and
-moved every line below it. After the fixes the dy median is 0.70 pt on field-notes and 1.23 pt on
+moved every line below it. After the fixes the dy median is 0.70 pt on field-notes and 1.14 pt on
 prose. The remaining tail is root-caused to engine differences, not hidden in a tolerance:
 Chromium's platform font-metric selection (parley cannot match its hhea/win-metrics heuristic from
 the same font files), Chromium's per-script fallback faces (Thai renders in Tahoma; the native
@@ -820,14 +825,14 @@ boundary was drawn on both sheets (clipped at the bottom of one, whole at the to
 sheets are half-open now, with an invariant test that every painted item belongs to exactly one;
 and a media document's page count is decided by the media engines' box heights, so corpus.md's
 4-vs-3 sheets are pinned and asserted on both sides rather than silently accepted. Word positions
-are measured too: the median vertical error is gated (0.70 pt on field-notes, 1.23 pt on prose, 1.23
+are measured too: the median vertical error is gated (0.70 pt on field-notes, 1.14 pt on prose, 1.23
 pt on unicode-parity), the p90 is gated against a per-fixture pin whose cause is the replaced-media
-block-height deltas (17.4 pt on field-notes, 3.6 on the others), and any single word over 30 pt or
-any word pair over 500 pt apart on the same page fails. Emoji words are the one documented
-exception to the vertical check: poppler computes their box from the Type 3 bitmap font's 63 pt
-bbox while both PDFs paint them on the line (PyMuPDF extracts both at y 567/568, the x advance
-matches and the ink matches); their x position is still gated. Tests: **227 native**, **111
-default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
+block-height deltas (pin 18 pt on field-notes, measured 17.4; 8 pt where measured 3.6), and any
+single word over 30 pt or any word pair over 500 pt apart on the same page fails. Emoji words are
+the one documented exception to the top-edge check: poppler computes their box top from the Type 3
+bitmap font's 63 pt bbox while both PDFs paint them on the line (PyMuPDF extracts both within 1 pt
+of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **228 native**,
+**111 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)
 - Swap the default; keep the old path behind `--webview` for one release; delete `wry`/`tao`, CM6, and

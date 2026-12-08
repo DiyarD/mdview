@@ -72,7 +72,7 @@ const PINNED_PAGES = {
 // pages 3-5), prose 3.6, unicode 3.6. Documents without replaced media get
 // the default 8 pt.
 const POSITION_P90 = {
-  "field-notes.md": 22,
+  "field-notes.md": 18,
   "prose.md": 8,
   "unicode-parity.md": 8,
 };
@@ -184,14 +184,15 @@ function positionDelta(chromeFile, nativeFile) {
   // same-page pair 500 pt apart is a misalignment (repeated word text) or a
   // gross error. Counted, never silently dropped.
   let dropped = 0;
-  // Emoji glyph boxes are not comparable vertically: poppler computes a word
-  // box from the font's descriptor, and the native PDF draws color emoji from
-  // a Type 3 bitmap font whose bbox is 63 pt tall at an 11 pt size (pdftotext
-  // reports 👩‍💻 at y 522..586 while the line is at 567). PyMuPDF, which uses
-  // the glyph's real metrics, extracts both emoji at y 567/568 in BOTH PDFs,
-  // the x advance matches to 0.1 pt, and the rendered ink matches (native
-  // 567.3..578.1, Chromium 568.1..579.0). Their horizontal position is still
-  // checked.
+  // Emoji glyph boxes are not comparable by their top edge: poppler computes
+  // a word box from the font's descriptor, and the native PDF draws color
+  // emoji from a Type 3 bitmap font whose bbox is 63 pt tall at an 11 pt size
+  // (pdftotext reports 👩‍💻 at y 522..586 while the line is at 567). The
+  // bottom edge is comparable (the baseline plus the font descent: measured
+  // 3.1 pt apart on both sides) and PyMuPDF, which uses the glyph's real
+  // metrics, extracts both emoji within 1 pt of Chromium's line. So emoji
+  // pairs are gated on x (1 pt) and on the box bottom (5 pt), never on the
+  // top.
   const emoji = [];
   const isEmoji = (t) => /[\u{1F000}-\u{1FAFF}]/u.test(t);
   // The worst pairs, for a useful failure message: a word paired with its
@@ -212,7 +213,7 @@ function positionDelta(chromeFile, nativeFile) {
         // Both words are on the same page (the walk is per page), so the
         // distance is a position difference, not pagination drift.
         if (isEmoji(a[i].t)) {
-          emoji.push({ t: a[i].t, dx: b[j].x - a[i].x });
+          emoji.push({ t: a[i].t, dx: b[j].x - a[i].x, dyBottom: b[j].y2 - a[i].y2 });
         } else if (Math.abs(d) < 500) {
           dy.push(d);
           dx.push(b[j].x - a[i].x);
@@ -612,12 +613,16 @@ async function compare(fixture) {
       problems.push(`${pos.dropped} same-page word pairs are over 500 pt apart`);
     }
     if (pos.emoji.length) {
-      const bad = pos.emoji.filter((e) => Math.abs(e.dx) > 1);
+      const bad = pos.emoji.filter((e) => Math.abs(e.dx) > 1 || Math.abs(e.dyBottom) > 5);
       if (bad.length) {
-        problems.push(`emoji word(s) shifted horizontally: ${bad.map((e) => `"${e.t}" ${e.dx.toFixed(1)} pt`).join(", ")}`);
+        problems.push(
+          `emoji word(s) shifted: ${bad
+            .map((e) => `"${e.t}" x ${e.dx.toFixed(1)} pt, bottom ${e.dyBottom.toFixed(1)} pt`)
+            .join(", ")}`
+        );
       }
       console.log(
-        `  note ${pos.emoji.length} emoji words: vertical check skipped (Type 3 glyph box), x matches within 1 pt`
+        `  note ${pos.emoji.length} emoji words: top edge skipped (Type 3 glyph box), x within 1 pt and bottom within 5 pt`
       );
     }
     if (problems.length) {

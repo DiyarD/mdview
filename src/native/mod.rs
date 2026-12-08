@@ -984,14 +984,22 @@ impl StyleRun {
     }
 }
 
+/// One math span in a flattened inline run: its byte range in the layout text
+/// and the TeX math style KaTeX would give it.
+#[derive(Clone, Debug)]
+pub struct MathSpan {
+    pub range: std::ops::Range<usize>,
+    pub style: ratex_types::MathStyle,
+}
+
 /// Flattened inline content: plain text plus the style ranges over it.
 #[derive(Default, Debug)]
 pub struct FlatInline {
     pub text: String,
     pub styles: Vec<StyleRun>,
-    /// Byte ranges of inline/display math in `text`: the copy index keeps
-    /// the TeX source, the layout turns each into an atomic inline box.
-    pub math: Vec<std::ops::Range<usize>>,
+    /// Inline/display math in `text`: the copy index keeps the TeX source,
+    /// the layout turns each into an atomic inline box.
+    pub math: Vec<MathSpan>,
     /// A space was just emitted; further collapsible spaces are dropped.
     pending_space: bool,
 }
@@ -1046,8 +1054,10 @@ impl FlatInline {
             Inline(&'a Inline, Option<InlineStyle>),
             Text(&'a str, Option<InlineStyle>),
             Owned(String, Option<InlineStyle>),
-            /// Math: pushed like text, then remembered as a layout box span.
-            Math(String),
+            /// Math: pushed like text, then remembered as a layout box span
+            /// with its TeX math style (`$...$` is text style, `$$...$$`
+            /// display style wherever KaTeX renders it).
+            Math(String, ratex_types::MathStyle),
             LinkEnd(usize, [u8; 4]),
         }
         let mut stack = vec![Job::Inlines(inlines, inherited)];
@@ -1064,8 +1074,11 @@ impl FlatInline {
                     // The math span's document text is its TeX source
                     // (without the delimiters), whitespace folded like
                     // Chromium's copy serializer.
-                    Inline::InlineMath(t) | Inline::DisplayMath(t) => {
-                        stack.push(Job::Math(math_copy_text(t)))
+                    Inline::InlineMath(t) => {
+                        stack.push(Job::Math(math_copy_text(t), ratex_types::MathStyle::Text))
+                    }
+                    Inline::DisplayMath(t) => {
+                        stack.push(Job::Math(math_copy_text(t), ratex_types::MathStyle::Display))
                     }
                     Inline::InlineHtml(html) | Inline::Html(html) => {
                         // An allowed <br> is a line break in copied text and
@@ -1118,11 +1131,11 @@ impl FlatInline {
                 },
                 Job::Text(t, style) => self.push(t, style),
                 Job::Owned(s, style) => self.push(&s, style),
-                Job::Math(tex) => {
+                Job::Math(tex, style) => {
                     let start = self.text.len();
                     self.push(&tex, None);
                     if self.text.len() > start {
-                        self.math.push(start..self.text.len());
+                        self.math.push(MathSpan { range: start..self.text.len(), style });
                     }
                 }
                 Job::LinkEnd(start, accent) => self.styles.push(StyleRun {
@@ -1175,14 +1188,15 @@ impl FlatInline {
         let mut out = String::with_capacity(base.len());
         let mut boxes = Vec::new();
         let mut last = 0;
-        for (k, range) in self.math.iter().enumerate() {
-            // Inline math is text style: KaTeX sets `$...$` in TeX text
-            // style, where fractions and scripts are smaller than display.
+        for (k, span) in self.math.iter().enumerate() {
+            let range = &span.range;
+            // The span's own TeX style: KaTeX sets `$...$` in text style and
+            // `$$...$$` in display style wherever it renders them.
             let Some(media) = media::math_media(
                 &self.text[range.clone()],
                 1.21 * size,
                 color,
-                ratex_types::MathStyle::Text,
+                span.style,
             ) else {
                 continue;
             };
@@ -1349,6 +1363,12 @@ enum Kind {
 
 const BODY: f32 = 16.5;
 const LINE: f32 = 1.68;
+
+/// `blockquote{font-size:1.05em}` compounds: the font size at quote depth
+/// `depth` (0 is the body).
+fn quote_font(depth: usize) -> f32 {
+    BODY * 1.05f32.powi(depth as i32)
+}
 /// `.page{ max-width:860px; margin:0 auto; padding:40px 36px 96px }`.
 const PAGE_MAX_WIDTH: f32 = 860.0;
 const PAGE_PAD_X: f32 = 36.0;
@@ -1896,7 +1916,7 @@ impl<'a> Cursor<'a> {
             // p{ margin:0 0 1.05em }; blockquote p{ margin:0 0 .6em }.
             Block::Paragraph(_) => (
                 0.0,
-                if self.quote > 0 { 0.6 * BODY * 1.05 * s } else { 1.05 * body },
+                if self.quote > 0 { 0.6 * self.quote_size() * s } else { 1.05 * body },
             ),
             // Tight-list content is written without a <p>: no margin.
             Block::Inline(_) => (0.0, 0.0),
@@ -1910,8 +1930,9 @@ impl<'a> Cursor<'a> {
                     (0.0, 1.4 * BODY * 0.84 * s)
                 }
             }
-            // blockquote{ margin:0 0 1.4em } at its own 1.05em font size.
-            Block::BlockQuote { .. } => (0.0, 1.4 * BODY * 1.05 * s),
+            // blockquote{ margin:0 0 1.4em } at its own compounded font size
+            // (the element's em, one level deeper than the content seen now).
+            Block::BlockQuote { .. } => (0.0, 1.4 * quote_font(self.quote + 1) * s),
             // ul,ol{ margin:0 0 1.05em }
             Block::List { .. } => (0.0, 1.05 * body),
             // li+li{ margin-top:.3em } is applied between items by the List arm.
@@ -2009,8 +2030,8 @@ impl<'a> Cursor<'a> {
             Block::BlockQuote { children, .. } => {
                 // `blockquote{ margin:0 0 1.4em; padding:.2em 0 .2em 1.1em;
                 // font-size:1.05em; border-left:2px }` - every em resolves
-                // against the quote's own 1.05em font, not the body's.
-                let quote = BODY * 1.05;
+                // against the quote's own font, one level deeper than now.
+                let quote = quote_font(self.quote + 1);
                 let bar = 2.0 * abs;
                 let pad_top = 0.2 * quote * s;
                 let pad_bottom = 0.2 * quote * s;
@@ -2296,6 +2317,13 @@ impl<'a> Cursor<'a> {
         self.indent += size + 6.0 * abs;
     }
 
+    /// The quote's own font size at the CURRENT depth: `blockquote{
+    /// font-size:1.05em}` compounds per nesting level, so content inside a
+    /// quote at depth `d` is set at `quote_font(d)`.
+    fn quote_size(&self) -> f32 {
+        quote_font(self.quote)
+    }
+
     fn text_run(&mut self, inlines: &[Inline], para: bool) {
         let flat = FlatInline::from_inlines(inlines, accent(*self.theme), &self.footnotes);
         let mut styles = flat.styles.clone();
@@ -2303,7 +2331,7 @@ impl<'a> Cursor<'a> {
             // `.markdown-body blockquote{ font-style:italic; font-size:1.05em;
             // line-height:1.6 }`
             styles.insert(0, StyleRun::new(0..flat.text.len(), InlineStyle::Emphasis));
-            (BODY * 1.05, 1.6)
+            (self.quote_size(), 1.6)
         } else {
             (BODY, LINE)
         };
@@ -2389,27 +2417,83 @@ impl<'a> Cursor<'a> {
     }
 
     fn heading(&mut self, heading: &Heading, left: f32, width: f32, _depth: usize) {
-        let size = heading_size(heading.level);        let flat = FlatInline::from_inlines(&heading.inlines, accent(*self.theme), &self.footnotes);
+        let size = heading_size(heading.level);
         let brush = if matches!(heading.level, pulldown_cmark::HeadingLevel::H6) {
             color(self.theme.quote)
         } else {
             color(self.theme.fg)
         };
-        let mut styles = flat.styles.clone();
-        styles.push(StyleRun::new(0..flat.text.len(), InlineStyle::Strong));
-        // `text-wrap:balance` on headings.
-        let width = self.balanced_width(&flat, width, size, SERIF, brush, &styles, 1.22);
-        let h = self.text_flat(
-            &flat, left, width, size, SERIF, brush, &styles, 1.22, "\n",
-        );
-        self.y += h;
+        // `.math-display{display:block}` is a block inside a heading too, so
+        // a display formula splits the heading into text runs around it,
+        // exactly as in a paragraph. KaTeX's `margin:1em 0` resolves at
+        // 1.21em of the heading's font.
+        let s = self.scale;
+        let mut segments: Vec<(usize, bool)> = vec![(0, false)];
+        for (i, inline) in heading.inlines.iter().enumerate() {
+            if matches!(inline, Inline::DisplayMath(_)) {
+                segments.push((i, true));
+                segments.push((i + 1, false));
+            }
+        }
+        segments.retain(|(i, _)| *i < heading.inlines.len());
+        let count = segments.len();
+        for (k, (start, is_math)) in segments.iter().enumerate() {
+            let end = segments.get(k + 1).map_or(heading.inlines.len(), |(i, _)| *i);
+            if *is_math {
+                let Inline::DisplayMath(text) = &heading.inlines[*start] else { continue };
+                let margin = 1.21 * size * s;
+                let rendered = media::math_media(
+                    text,
+                    1.21 * size,
+                    self.theme.fg,
+                    ratex_types::MathStyle::Display,
+                )
+                .is_some_and(|m| {
+                    self.media_block(&m, &math_copy_text(text), "\n", true, margin)
+                });
+                if !rendered {
+                    self.y += margin;
+                    let h = self.placeholder(
+                        &format!("math: {}", first_line(text)),
+                        self.indent,
+                        self.width - self.indent,
+                        72.0 * s,
+                    );
+                    self.y += h + margin;
+                }
+                continue;
+            }
+            if start >= &end {
+                continue;
+            }
+            let flat = FlatInline::from_inlines(
+                &heading.inlines[*start..end],
+                accent(*self.theme),
+                &self.footnotes,
+            );
+            let mut styles = flat.styles.clone();
+            styles.push(StyleRun::new(0..flat.text.len(), InlineStyle::Strong));
+            // `text-wrap:balance` on headings.
+            let width = self.balanced_width(&flat, width, size, SERIF, brush, &styles, 1.22);
+            let h = self.text_flat(
+                &flat,
+                left,
+                width,
+                size,
+                SERIF,
+                brush,
+                &styles,
+                1.22,
+                if k + 1 == count { "\n" } else { "" },
+            );
+            self.y += h;
+        }
         // h1/h2 carry a hairline rule in the app's stylesheet.
         let pad = match heading.level {
             pulldown_cmark::HeadingLevel::H1 => 0.35,
             pulldown_cmark::HeadingLevel::H2 => 0.3,
             _ => return,
         };
-        let s = self.scale;
         self.y += pad * size * s;
         let theme = *self.theme;
         self.line(
@@ -5881,6 +5965,22 @@ mod tests {
         Engine::new().layout(&fixture_document(), width, 1.0, None, &Theme::light())
     }
 
+    /// The painted horizontal span of a text item, from its shaped glyphs.
+    fn painted_span(t: &PlacedText) -> (f32, f32) {
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for line in t.layout.lines() {
+            for item in line.items() {
+                if let PositionedLayoutItem::GlyphRun(g) = item {
+                    for glyph in g.positioned_glyphs() {
+                        lo = lo.min(glyph.x);
+                        hi = hi.max(glyph.x + glyph.advance);
+                    }
+                }
+            }
+        }
+        (lo, hi)
+    }
+
     #[test]
     fn an_rtl_paragraph_starts_at_the_left_edge() {
         // The app's CSS sets no `direction`, so a block's base is LTR: an
@@ -5902,19 +6002,36 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-        for line in t.layout.lines() {
-            for item in line.items() {
-                if let PositionedLayoutItem::GlyphRun(g) = item {
-                    for glyph in g.positioned_glyphs() {
-                        lo = lo.min(glyph.x);
-                        hi = hi.max(glyph.x + glyph.advance);
-                    }
-                }
-            }
-        }
+        let (lo, hi) = painted_span(t);
         assert!(lo < 1.0, "RTL paragraph does not start at the left edge: {lo}");
         assert!(hi < 400.0, "RTL paragraph is right-aligned: {hi}");
+    }
+
+    #[test]
+    fn an_rtl_html_block_starts_at_the_left_edge() {
+        // A raw HTML block is laid out through `Cursor::text` ->
+        // `Engine::text_layout`, a different path from a markdown paragraph
+        // (`text_flat`). Its base direction is LTR too (the app sets no
+        // `direction`), so Arabic-only <details> content is left-aligned,
+        // exactly as Chromium renders it; `Auto` would right-align it.
+        let laid = Engine::new().layout(
+            &Document::parse("<details>\nمرحبا بالعالم\n</details>\n"),
+            800.0,
+            1.0,
+            None,
+            &Theme::light(),
+        );
+        let t = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Text(t) if laid.text[t.range.clone()].contains("مرحبا") => Some(t),
+                _ => None,
+            })
+            .expect("the HTML block's text is placed");
+        let (lo, hi) = painted_span(t);
+        assert!(lo < 1.0, "RTL HTML block does not start at the left edge: {lo}");
+        assert!(hi < 400.0, "RTL HTML block is right-aligned: {hi}");
     }
 
     #[test]
