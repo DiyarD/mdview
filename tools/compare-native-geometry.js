@@ -74,6 +74,17 @@ const PINNED = {
   ],
   "corpus.md": [
     {
+      index: 27,
+      lo: -0.05,
+      hi: -0.03,
+      cause:
+        "a standalone display formula in a heading: the same KaTeX `.base` " +
+        "line-box class as #9 - the display formula's `.base` is 38.94 px at h2 " +
+        "while RaTeX's box is its glyph extent, so the heading line is ~3.5 px " +
+        "shorter (web 97, native 93). The 1.2em floor is modeled on both sides; " +
+        "the residual is the engines' font metrics.",
+    },
+    {
       index: 9,
       lo: -0.12,
       hi: -0.06,
@@ -209,7 +220,7 @@ async function main() {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const port = server.address().port;
   const { chrome, wsUrl } = await spawnChrome({
-    userDir: path.join(ROOT, "target", "chrome-geometry-profile"),
+    userDir: path.join(work, "chrome-profile"),
     cdpPort: CDP_PORT,
   });
   if (!wsUrl) {

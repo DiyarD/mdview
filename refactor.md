@@ -766,8 +766,9 @@ display style made every fraction display-sized and every math line far taller. 
 is a block not only in a paragraph but in a heading too, even nested inside emphasis
 (`# H $$\frac{1}{2}$$`: Chromium 199 px, native 198 px), split out with its 1em margins - resolved
 at the heading's own font size, not at 1.21em - like `.math-display{display:block}`; inside a
-table cell it stays an inline display-style box (Chromium 121 px, native 93 px, a recorded delta:
-the cell path is a single text run). The heading line keeps a measured engine delta: KaTeX's
+table cell it is a block too: the cell stacks text lines around it, with KaTeX's 1em margins at
+the cell font (an empty formula's two margins collapse into one), and the cell's copy puts the
+formula on its own line ("a\nc\nb"). The heading line keeps a measured engine delta: KaTeX's
 `.base` line box is 31.22 px at h3, 38.94 at h2 and 50.92 at h1 for short formulas - Blink takes
 the max ascent from KaTeX_Main's root box and the max descent from KaTeX_Math's italic box - while
 1.2em is 29.23, 35.94 and 47.92 there; RaTeX's box is the formula's glyph extent (28.39 px for
@@ -776,15 +777,16 @@ the same size: the difference is the engines' font metrics. The copy index
 keeps the TeX source, and the offset mapping between layout text and index (in both directions)
 drives the caret, hit-testing, selection and the PDF's glyph-to-text mapping: clicking anywhere on
 the box lands inside its source, and copying yields the source once. Table cells and headings lay
-out through the same flat path - with one recorded delta: a display formula in a cell stays an
-inline display-style box (Chromium 121 px, native 93 px), so a cell's copy keeps it inline
-(native "acb" where Chromium copies "a\nc\nb"), because the cell path is a single text run.
+out through the same flat path.
 A display formula inside a paragraph is a block of its own
 (`.math-display{display:block}`), centred with KaTeX's 1em margins, with the surrounding text
 continuing on a new line - and the spaces hugging a block formula collapse in the copy index, as
-Chromium collapses them, including across block boundaries (a tight list item). An empty formula
-is a block with no line box: its two margins collapse into one and nothing is painted or copied
-(the KaTeX page loads no fonts for it, so the web harness cannot even measure it). Document text
+Chromium collapses them, including across block boundaries (a tight list item). A space that
+belongs to an image's alt attribute never collapses or trims: Chromium copies the attribute
+verbatim. An empty formula
+is a block with no line box: its two margins collapse into one and nothing is painted, but it
+still ends the line in the copy index ("Head\ning"), and a probe that waits for `.katex` instead
+of the font gate measures it in Chromium (69.22 px in a heading, 71.94 px in emphasis). Document text
 also keeps an LTR base direction in every block (the app
 sets no `direction` CSS): an Arabic-only paragraph is an RTL run in an LTR paragraph,
 left-aligned, exactly as in the WebView - an `Auto` base right-aligned the whole paragraph. Only
@@ -835,15 +837,16 @@ prose.md and unicode-parity.md exactly (each with a page-boundary note), field-n
 corpus.md by containment. Two more findings from that corpus: an item starting exactly on a sheet
 boundary was drawn on both sheets (clipped at the bottom of one, whole at the top of the next) -
 sheets are half-open now, with an invariant test that every painted item belongs to exactly one;
-and a media document's page count is decided by the media engines' box heights, so corpus.md's
-4-vs-3 sheets are pinned and asserted on both sides rather than silently accepted. Word positions
+and a media document's page count is decided by the media engines' box heights: corpus.md now
+needs the same 4 sheets on both sides (it needed 3 natively while a display formula in a cell was
+a single inline run), and a page-count divergence is a failure, not a tolerance. Word positions
 are measured too: the median vertical error is gated (0.70 pt on field-notes, 0.97 pt on prose, 1.23
 pt on unicode-parity), the p90 is gated against a per-fixture pin whose cause is the replaced-media
 block-height deltas (pin 18 pt on field-notes, measured 17.4; 8 pt where measured 3.6), and any
 single word over 30 pt or any word pair over 500 pt apart on the same page fails. Emoji words are
 the one documented exception to the top-edge check: poppler computes their box top from the Type 3
 bitmap font's 63 pt bbox while both PDFs paint them on the line (PyMuPDF extracts both within 1 pt
-of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **235 native**,
+of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **238 native**,
 **111 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)

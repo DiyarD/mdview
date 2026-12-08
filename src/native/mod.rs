@@ -736,7 +736,8 @@ impl Engine {
             pending: 0.0,
             first: true,
             next_box_id: 0,
-            math_end: usize::MAX,
+            at_line_start: true,
+            verbatim_end: 0,
         };
         for (index, block) in document.blocks.iter().enumerate() {
             let first_item = cursor.out.items.len();
@@ -1000,7 +1001,7 @@ pub struct MathSpan {
 }
 
 /// Flattened inline content: plain text plus the style ranges over it.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct FlatInline {
     pub text: String,
     pub styles: Vec<StyleRun>,
@@ -1009,6 +1010,10 @@ pub struct FlatInline {
     pub math: Vec<MathSpan>,
     /// A space was just emitted; further collapsible spaces are dropped.
     pending_space: bool,
+    /// Byte ranges copied verbatim (image alt text): Chromium copies an
+    /// alt attribute as-is, so its spaces neither collapse nor trim at a
+    /// block boundary.
+    verbatim: Vec<std::ops::Range<usize>>,
 }
 
 impl FlatInline {
@@ -1050,18 +1055,42 @@ impl FlatInline {
         }
     }
 
+    /// Mark the whole text as verbatim copy content (an image's alt
+    /// attribute): its spaces are never collapsed or trimmed.
+    fn mark_verbatim(&mut self) {
+        if !self.text.is_empty() {
+            self.verbatim = vec![0..self.text.len()];
+        }
+        self.pending_space = false;
+    }
+
+    /// Whether byte `at` is part of a verbatim range.
+    fn verbatim_at(&self, at: usize) -> bool {
+        self.verbatim.iter().any(|r| r.start <= at && at < r.end)
+    }
+
+    /// How many leading spaces a start trim removes: collapsible ones only.
+    fn leading_trim(&self) -> usize {
+        let mut n = 0;
+        while self.text[n..].starts_with(' ') && !self.verbatim_at(n) {
+            n += 1;
+        }
+        n
+    }
+
     /// A copy trimmed of collapsible spaces at the edges: a display formula is
     /// a block boundary, and the space hugging it collapses away (Chromium's
-    /// copy and the rendered line both drop it). Offsets are remapped.
+    /// copy and the rendered line both drop it). Verbatim alt text is never
+    /// trimmed. Offsets are remapped.
     fn trimmed(&self, start: bool, end: bool) -> FlatInline {
         let mut text = self.text.clone();
         let mut shift = 0;
         if start {
-            shift = text.len() - text.trim_start_matches(' ').len();
+            shift = self.leading_trim();
             text.drain(..shift);
         }
         if end {
-            while text.ends_with(' ') {
+            while text.ends_with(' ') && !self.verbatim_at(shift + text.len() - 1) {
                 text.pop();
             }
         }
@@ -1092,7 +1121,8 @@ impl FlatInline {
                 style: m.style,
             })
             .collect();
-        FlatInline { text, styles, math, pending_space: false }
+        let verbatim = remap_ranges(&self.verbatim, shift, len);
+        FlatInline { text, styles, math, verbatim, pending_space: false }
     }
 
     /// A copy of `range` of this run: text, clipped/remapped styles and the
@@ -1126,12 +1156,14 @@ impl FlatInline {
                 style: m.style,
             })
             .collect();
-        FlatInline { text, styles, math, pending_space: false }
+        let verbatim = remap_ranges(&self.verbatim, shift, len);
+        FlatInline { text, styles, math, verbatim, pending_space: false }
     }
 
     /// Split at display-math boxes: `.math-display{display:block}` makes each
     /// formula its own block wherever it sits in the inline tree (even inside
     /// emphasis or a link), so the surrounding text is laid out separately.
+    /// Text pieces carry their range in `self.text`.
     fn split_display_math(&self) -> Vec<FlatPiece> {
         let mut out = Vec::new();
         let mut at = 0;
@@ -1170,6 +1202,9 @@ impl FlatInline {
             /// display style wherever KaTeX renders it).
             Math(String, ratex_types::MathStyle),
             LinkEnd(usize, [u8; 4]),
+            /// Closes an image's alt text started at `usize`: it is verbatim
+            /// copy content (Chromium copies the attribute as-is).
+            VerbatimEnd(usize),
         }
         let mut stack = vec![Job::Inlines(inlines, inherited)];
         while let Some(job) = stack.pop() {
@@ -1236,7 +1271,14 @@ impl FlatInline {
                         stack.push(Job::Inlines(&link.content, inherited));
                     }
                     Inline::Image(image) => {
-                        // Chromium copies an image as its alt text.
+                        // Chromium copies an image as its alt attribute,
+                        // verbatim: it is not a text node, so its spaces
+                        // neither collapse against what precedes it nor trim
+                        // at block boundaries. Flatten it with a fresh
+                        // whitespace state, then mark its range verbatim.
+                        let start = self.text.len();
+                        self.pending_space = false;
+                        stack.push(Job::VerbatimEnd(start));
                         stack.push(Job::Inlines(&image.alt, None));
                     }
                 },
@@ -1271,6 +1313,14 @@ impl FlatInline {
                     style: InlineStyle::Link,
                     color: Some(accent),
                 }),
+                Job::VerbatimEnd(start) => {
+                    if start < self.text.len() {
+                        self.verbatim.push(start..self.text.len());
+                    }
+                    // The alt attribute is not a text node: a following
+                    // collapsible space does not merge with its last space.
+                    self.pending_space = false;
+                }
             }
         }
     }
@@ -1399,6 +1449,38 @@ fn remap_styles(styles: &[StyleRun], lead: usize, len: usize) -> Vec<StyleRun> {
         .collect()
 }
 
+/// Trim a run's copy text at the given edges and shift its style ranges to
+/// match: a style run keeps its own text, so removing leading spaces moves
+/// every range left by the same amount (see `remap_styles`). Verbatim alt
+/// text is never trimmed.
+fn trim_run(
+    flat: &FlatInline,
+    styles: &[StyleRun],
+    start: bool,
+    end: bool,
+) -> (FlatInline, Vec<StyleRun>) {
+    let lead = if start { flat.leading_trim() } else { 0 };
+    let trimmed = flat.trimmed(start, end);
+    let styles = remap_styles(styles, lead, trimmed.text.len());
+    (trimmed, styles)
+}
+
+/// Shift a range list into a window that dropped `shift` bytes and keeps
+/// `len`: used to carry verbatim runs through slices and trims.
+fn remap_ranges(
+    ranges: &[std::ops::Range<usize>],
+    shift: usize,
+    len: usize,
+) -> Vec<std::ops::Range<usize>> {
+    ranges
+        .iter()
+        .filter_map(|r| {
+            let range = r.start.saturating_sub(shift).min(len)..r.end.saturating_sub(shift).min(len);
+            (range.start < range.end).then_some(range)
+        })
+        .collect()
+}
+
 /// The number for a footnote name. `footnote_numbers` numbers every name the
 /// renderer can see, so the fallback is defensive; it takes the next free
 /// number rather than 1, which would collide with a real footnote's label.
@@ -1498,12 +1580,14 @@ struct Cursor<'a> {
     first: bool,
     /// Next parley inline-box id; box ids only need to be unique per layout.
     next_box_id: u64,
-    /// Index length right after the last display formula: the next text run is
-    /// the one that may start a new line, so its leading collapsible space
-    /// collapses - unless something painted a marker before it. `usize::MAX`
-    /// when no formula is pending (anything else that appends text cancels it
-    /// by changing the length).
-    math_end: usize,
+    /// Copy-index whitespace state: the index is at a line start (document
+    /// start, after a block separator, or right after a display formula - a
+    /// block of its own), so a collapsible space there disappears.
+    at_line_start: bool,
+    /// Index length right after the last verbatim push (image alt text):
+    /// its trailing spaces are attribute text, never trimmed at a block
+    /// boundary.
+    verbatim_end: usize,
 }
 
 /// What a paragraph segment is: a text run, an image (own row) or a painted
@@ -1516,6 +1600,38 @@ enum Kind {
     /// A display formula inside a paragraph: `.math-display{display:block}`
     /// gives it its own line, centred, even mid-sentence.
     Math,
+}
+
+/// One piece of a laid-out table cell.
+enum CellPiece {
+    /// A text line.
+    Text {
+        layout: Layout<Brush>,
+        /// The copy text, trimmed exactly like the layout.
+        text: String,
+        /// The painted text (a header cell is uppercased).
+        display: String,
+        /// Verbatim ranges in `text` (image alt text).
+        verbatim: Vec<std::ops::Range<usize>>,
+        math: Vec<InlineMathBox>,
+        height: f32,
+    },
+    /// A display formula block (`.katex-display`), with its 1em margins.
+    Math {
+        /// The rendered formula; `None` for an empty one.
+        media: Option<media::MediaSvg>,
+        /// The TeX source copied in its place; empty for an empty formula.
+        tex: String,
+        height: f32,
+    },
+}
+
+/// A cell as a vertical stack: `.katex-display{display:block}` breaks the
+/// cell's text into lines around each display formula.
+struct CellContent {
+    pieces: Vec<CellPiece>,
+    width: f32,
+    height: f32,
 }
 
 const BODY: f32 = 16.5;
@@ -1933,21 +2049,19 @@ impl<'a> Cursor<'a> {
         suffix: &str,
         trim: (bool, bool),
     ) -> f32 {
-        // A run that ends a line drops its trailing collapsible space:
-        // Chromium's copy never keeps a space before a line break.
+        // A run that starts a line (block start, or right after a display
+        // formula, which is a block of its own) drops its leading collapsible
+        // space; one that ends a line drops its trailing one: Chromium's copy
+        // never keeps a collapsible space at either edge.
+        let start_trim = trim.0 || self.at_line_start;
         let end_trim = trim.1 || suffix.starts_with('\n');
-        // The trims the styles have to be remapped through.
-        let lead = if trim.0 {
-            flat.text.len() - flat.text.trim_start_matches(' ').len()
+        let owned_flat;
+        let owned_styles;
+        let (flat, styles): (&FlatInline, &[StyleRun]) = if start_trim || end_trim {
+            (owned_flat, owned_styles) = trim_run(flat, styles, start_trim, end_trim);
+            (&owned_flat, &owned_styles)
         } else {
-            0
-        };
-        let trimmed;
-        let flat = if trim.0 || end_trim {
-            trimmed = flat.trimmed(trim.0, end_trim);
-            &trimmed
-        } else {
-            flat
+            (flat, styles)
         };
         let first_id = self.next_box_id;
         self.next_box_id += flat.math.len() as u64;
@@ -1960,10 +2074,7 @@ impl<'a> Cursor<'a> {
         if text.trim().is_empty() {
             return 0.0;
         }
-        // A style run keeps its text after the trims: shift it by the leading
-        // spaces removed and clamp it to the kept length.
-        let styles = remap_styles(styles, lead, flat.text.len());
-        let styles = map_styles(&styles, &math);
+        let styles = map_styles(styles, &math);
         let layout = self.engine.text_layout_boxes(
             &text,
             width,
@@ -1978,19 +2089,31 @@ impl<'a> Cursor<'a> {
         );
         // The line box is never shorter than the block's strut.
         let height = strut_height(&layout, size * line_height);
-        self.text_item_math(x, self.y, layout, &flat.text, suffix, math);
+        self.text_item_math(x, self.y, layout, &flat.text, suffix, &flat.verbatim, math);
         height
     }
 
     /// Push a text run and register its source text in the layout index,
     /// followed by `suffix` (the copy separator).
     fn text_item_with(&mut self, x: f32, y: f32, layout: Layout<Brush>, source: &str, suffix: &str) {
-        self.text_item_math(x, y, layout, source, suffix, Vec::new());
+        self.text_item_math(x, y, layout, source, suffix, &[], Vec::new());
+    }
+
+    /// Append to the copy index and track its whitespace state: after a line
+    /// break a collapsible space disappears, so the state says whether the
+    /// index is at a line start.
+    fn index_push(&mut self, text: &str) {
+        self.out.text.push_str(text);
+        if !text.is_empty() {
+            self.at_line_start = text.ends_with('\n');
+        }
     }
 
     /// [`Self::text_item_with`] for a run whose layout text is not its index
     /// text: inline math draws a U+FFFC object where the index has the TeX
-    /// source, and `math` carries the mapping between the two.
+    /// source, and `math` carries the mapping between the two. `verbatim`
+    /// are the source ranges copied as-is (image alt text).
+    #[allow(clippy::too_many_arguments)]
     fn text_item_math(
         &mut self,
         x: f32,
@@ -1998,11 +2121,17 @@ impl<'a> Cursor<'a> {
         layout: Layout<Brush>,
         source: &str,
         suffix: &str,
+        verbatim: &[std::ops::Range<usize>],
         math: Vec<InlineMathBox>,
     ) {
         let start = self.out.text.len();
-        self.out.text.push_str(source);
-        self.out.text.push_str(suffix);
+        self.index_push(source);
+        // The index state remembers a verbatim tail: its spaces must not be
+        // trimmed by a following block boundary.
+        if verbatim.iter().any(|r| r.end == source.len()) {
+            self.verbatim_end = self.out.text.len();
+        }
+        self.index_push(suffix);
         let extent = layout_inline_extent(&layout);
         self.push(Placed::Text(PlacedText {
             x,
@@ -2014,30 +2143,6 @@ impl<'a> Cursor<'a> {
             paint_text: None,
             math,
         }));
-    }
-
-    /// Like [`Self::text_item_with`], for a run whose painted text differs
-    /// from the indexed source (`text-transform`): the layout was built from
-    /// `display`, the copy index keeps `source`, and the painted text lets the
-    /// PDF map its glyphs back to the characters actually drawn.
-    #[allow(clippy::too_many_arguments)]
-    fn text_item_display(
-        &mut self,
-        x: f32,
-        y: f32,
-        layout: Layout<Brush>,
-        source: &str,
-        display: &str,
-        suffix: &str,
-        math: Vec<InlineMathBox>,
-    ) {
-        let differs = display != source;
-        self.text_item_math(x, y, layout, source, suffix, math);
-        if differs {
-            if let Some(Placed::Text(t)) = self.out.items.last_mut() {
-                t.paint_text = Some(display.to_string());
-            }
-        }
     }
 
     /// A plain block run: the next block starts on a new line.
@@ -2443,6 +2548,9 @@ impl<'a> Cursor<'a> {
             self.line(x1, y2, x2, y + 4.0 * abs, 1.6 * abs, [255, 255, 255, 255]);
         }
         self.indent += size + 6.0 * abs;
+        // The checkbox is content on the line: the space after it is not at
+        // a line start.
+        self.at_line_start = false;
     }
 
     /// The quote's own font size at the CURRENT depth: `blockquote{
@@ -2465,15 +2573,6 @@ impl<'a> Cursor<'a> {
         // emphasis or a link: split it out of the flattened run.
         let pieces = flat.split_display_math();
         let count = pieces.len();
-        // A run right after a display formula starts a new line: its leading
-        // collapsible space collapses (see `display_math`). A marker or image
-        // painted before the text keeps it - the space is not at the line's
-        // start then.
-        let leading = std::mem::replace(&mut self.math_end, usize::MAX) == self.out.text.len()
-            && !matches!(
-                inlines.first(),
-                Some(Inline::TaskListMarker(_) | Inline::Image(_))
-            );
         for (k, piece) in pieces.iter().enumerate() {
             let last = k + 1 == count;
             let suffix = if last { if para { "\n\n" } else { "\n" } } else { "\n" };
@@ -2492,10 +2591,11 @@ impl<'a> Cursor<'a> {
                         );
                     }
                     // The space hugging a display formula collapses away, and
-                    // so does one at the run's own block edge.
+                    // so does one at the run's own block edge; `text_flat`
+                    // also drops one at a line start.
                     let trim = (
                         (k > 0 && matches!(pieces[k - 1], FlatPiece::Math(_)))
-                            || (k == 0 && (trim.0 || leading)),
+                            || (k == 0 && trim.0),
                         (k + 1 < count && matches!(pieces[k + 1], FlatPiece::Math(_)))
                             || (last && trim.1),
                     );
@@ -2524,9 +2624,11 @@ impl<'a> Cursor<'a> {
     /// still indexes its alt text (as Chromium copies `<img alt>`), with
     /// `alt_suffix` as the copy separator.
     fn image(&mut self, image: &ImageInline, s: f32, alt_suffix: &str) {
-        let alt = FlatInline::from_inlines(&image.alt, accent(*self.theme), &self.footnotes);
+        let mut alt = FlatInline::from_inlines(&image.alt, accent(*self.theme), &self.footnotes);
         let Some(pixmap) = load_image(&image.dest, self.base) else {
             if !alt.text.trim().is_empty() {
+                // A broken image still copies its alt attribute verbatim.
+                alt.mark_verbatim();
                 let h = self.text_flat(
                     &alt,
                     self.indent,
@@ -2570,10 +2672,15 @@ impl<'a> Cursor<'a> {
             descent,
             data: ImageData::Pixels(pixmap),
         }));
+        // The placed image is content on the line: a following collapsible
+        // space is not at a line start.
+        self.at_line_start = false;
         if !alt.text.is_empty() {
             let start = self.out.text.len();
-            self.out.text.push_str(&alt.text);
-            self.out.text.push_str(alt_suffix);
+            self.index_push(&alt.text);
+            // Chromium copies an alt attribute verbatim.
+            self.verbatim_end = self.out.text.len();
+            self.index_push(alt_suffix);
             self.push(Placed::IndexOnly(PlacedIndex {
                 range: start..start + alt.text.len(),
                 x: self.indent,
@@ -2689,23 +2796,26 @@ impl<'a> Cursor<'a> {
 
     /// A display formula block: KaTeX's `.katex-display` with its 1em
     /// margins. An empty formula has no line box at all, so its two margins
-    /// collapse into one and nothing is painted or copied. A formula RaTeX
+    /// collapse into one and nothing is painted - but it is still a block
+    /// boundary in the copy index. A formula RaTeX
     /// cannot render leaves a placeholder box: its TeX source stays in the
     /// copy index (a browser still copies the source text), while the
     /// placeholder's label is paint-only.
     fn display_math(&mut self, tex: &str, suffix: &str, margin: f32, font_size: f32) {
         // A display formula is a block: it starts on its own line in the copy
         // index even when the preceding content left no line break (an
-        // image's alt text), and the space hugging it collapses away.
-        if self.out.text.ends_with(' ') {
+        // image's alt text), and a collapsible space hugging it collapses
+        // away. Verbatim alt text is not collapsible: Chromium copies its
+        // spaces, so only an ordinary trailing space is popped.
+        if self.out.text.ends_with(' ') && self.out.text.len() != self.verbatim_end {
             self.out.text.pop();
         }
         if !self.out.text.is_empty() && !self.out.text.ends_with('\n') {
-            self.out.text.push('\n');
+            self.index_push("\n");
         }
         if tex.trim().is_empty() {
             self.y += margin;
-            self.math_end = self.out.text.len();
+            self.at_line_start = true;
             return;
         }
         let rendered =
@@ -2724,7 +2834,8 @@ impl<'a> Cursor<'a> {
             );
             self.y += h + margin;
         }
-        self.math_end = self.out.text.len();
+        // What follows a formula starts on a new line.
+        self.at_line_start = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3049,9 +3160,124 @@ impl<'a> Cursor<'a> {
     fn table_cell_width(&mut self, cell: &[Inline], size: f32, cap: f32, header: bool) -> f32 {
         let theme = *self.theme;
         let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
-        let (layout, _, _) =
-            self.cell_layout(&flat, header, 1.0e6, size, color(theme.fg), Alignment::Start);
-        layout.width().min(cap)
+        let content = self.cell_content(
+            &flat,
+            header,
+            1.0e6,
+            size,
+            color(theme.fg),
+            Alignment::Start,
+            true,
+        );
+        content.width.min(cap)
+    }
+
+    /// Lay out one table cell as a vertical stack: text lines and display
+    /// formula blocks. `at_line` is whether the cell's copy text starts a
+    /// line (the first cell of a row; later cells follow a tab).
+    fn cell_content(
+        &mut self,
+        flat: &FlatInline,
+        header: bool,
+        avail: f32,
+        size: f32,
+        brush: Brush,
+        align: Alignment,
+        at_line: bool,
+    ) -> CellContent {
+        let s = self.scale;
+        let line = if self.quote > 0 { 1.6 } else { LINE };
+        let rgb = [brush.color[0], brush.color[1], brush.color[2]];
+        let margin = size * s;
+        let min_h = 1.2 * 1.21 * size * s;
+        let mut pieces = Vec::new();
+        let mut width: f32 = 0.0;
+        let mut height: f32 = 0.0;
+        let mut at_line_start = at_line;
+        let split = flat.split_display_math();
+        for (k, piece) in split.iter().enumerate() {
+            match piece {
+                FlatPiece::Text(part) => {
+                    let mut part: FlatInline = (*part).clone();
+                    // A display span at the slice edge has no text: the
+                    // splitter already handled it.
+                    part.math.retain(|m| m.style != ratex_types::MathStyle::Display);
+                    if part.text.trim().is_empty() {
+                        continue;
+                    }
+                    // A text line drops the collapsible spaces at its edges:
+                    // the space hugging a display formula is a line edge.
+                    let next_math = matches!(split.get(k + 1), Some(FlatPiece::Math(_)));
+                    let trimmed;
+                    let part = if at_line_start || next_math {
+                        trimmed = part.trimmed(at_line_start, next_math);
+                        &trimmed
+                    } else {
+                        &part
+                    };
+                    at_line_start = false;
+                    let (layout, display, math) =
+                        self.cell_layout(part, header, avail, size, brush, align);
+                    let h = strut_height(&layout, size * line);
+                    width = width.max(layout.width());
+                    height += h;
+                    pieces.push(CellPiece::Text {
+                        layout,
+                        text: part.text.clone(),
+                        display,
+                        verbatim: part.verbatim.clone(),
+                        math,
+                        height: h,
+                    });
+                }
+                FlatPiece::Math(span) => {
+                    let tex = &flat.text[span.range.clone()];
+                    // The formula is a block in the cell too: what follows
+                    // starts a new line, and an empty one has no line box at
+                    // all - its two margins collapse into one.
+                    at_line_start = true;
+                    if tex.trim().is_empty() {
+                        height += margin;
+                        pieces.push(CellPiece::Math {
+                            media: None,
+                            tex: String::new(),
+                            height: margin,
+                        });
+                        continue;
+                    }
+                    match media::math_media(tex, 1.21 * size, rgb, span.style) {
+                        Some(m) => {
+                            let glyph = m.size.1 * s;
+                            let h = margin + glyph.max(min_h) + margin;
+                            width = width.max(m.size.0 * s);
+                            height += h;
+                            pieces.push(CellPiece::Math {
+                                media: Some(m),
+                                tex: tex.to_string(),
+                                height: h,
+                            });
+                        }
+                        // Unrenderable: the TeX stays as a text line.
+                        None => {
+                            let layout =
+                                self.engine.text_layout(tex, avail, size, SANS, brush, &[], line);
+                            let h = strut_height(&layout, size * line);
+                            width = width.max(layout.width());
+                            height += h;
+                            pieces.push(CellPiece::Text {
+                                layout,
+                                text: tex.to_string(),
+                                display: tex.to_string(),
+                                verbatim: Vec::new(),
+                                math: Vec::new(),
+                                height: h,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        CellContent { pieces, width, height }
     }
 
     fn table_row_height(
@@ -3063,23 +3289,23 @@ impl<'a> Cursor<'a> {
     ) -> f32 {
         let theme = *self.theme;
         let s = self.scale;
-        let line = if self.quote > 0 { 1.6 } else { LINE };
         let size = quote_font(self.quote) * 0.86 * if header { 0.8 } else { 1.0 };
         let mut h: f32 = 26.0 * s;
         for (i, cell) in cells.iter().enumerate() {
             let avail = wrap.get(i).copied().unwrap_or(wrap[0]);
             let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
-            let (layout, _, _) = self.cell_layout(
+            let content = self.cell_content(
                 &flat,
                 header,
                 avail,
                 size,
                 color(theme.fg),
                 table_alignment(aligns.get(i)),
+                i == 0,
             );
-            // `th,td{ padding:9px 16px }`; the line box keeps the cell font's
+            // `th,td{ padding:9px 16px }`; the stack keeps the cell font's
             // strut even when the only inline is smaller (e.g. code).
-            h = h.max(strut_height(&layout, size * line) + 18.0 * self.abs);
+            h = h.max(content.height + 18.0 * self.abs);
         }
         h
     }
@@ -3116,38 +3342,84 @@ impl<'a> Cursor<'a> {
             let col_w = widths.get(i).copied().unwrap_or(widths[0]);
             let avail = wrap.get(i).copied().unwrap_or(wrap[0]);
             let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
-            let line = if self.quote > 0 { 1.6 } else { LINE };
             let size = quote_font(self.quote) * 0.86 * if header { 0.8 } else { 1.0 };
-            let (layout, text, math) = self.cell_layout(
-                &flat,
-                header,
-                avail,
-                size,
-                // `thead th{ color:var(--quote) }`
-                if header { color(theme.quote) } else { color(theme.fg) },
-                table_alignment(aligns.get(i)),
-            );
-            let h = strut_height(&layout, size * line);
-            row_h = row_h.max(h + 18.0 * self.abs);
-            let y = top + 9.0 * self.abs;
+            // `thead th{ color:var(--quote) }`
+            let brush = if header { color(theme.quote) } else { color(theme.fg) };
+            let align = table_alignment(aligns.get(i));
+            let content =
+                self.cell_content(&flat, header, avail, size, brush, align, self.at_line_start);
+            row_h = row_h.max(content.height + 18.0 * self.abs);
+            let cell_x = x + self.abs + pad;
+            let mut y = top + 9.0 * self.abs;
             if non_empty.contains(&i) {
                 if non_empty.first().copied() != Some(i) {
                     // The tab between cells is a separator, not owned text.
-                    self.out.text.push('\t');
+                    self.index_push("\t");
                 }
-                // The index keeps the original text: the header's uppercase is
-                // offset-preserving, so cluster ranges still map 1:1 and copy
-                // yields the source casing; the painted text is the uppercase
-                // the layout drew, which the PDF uses for its glyph mapping.
-                self.text_item_display(x + self.abs + pad, y, layout, &flat.text, &text, "", math);
+                let count = content.pieces.len();
+                for (k, piece) in content.pieces.into_iter().enumerate() {
+                    match piece {
+                        // The index keeps the original text: the header's
+                        // uppercase is offset-preserving, so cluster ranges
+                        // still map 1:1 and copy yields the source casing; the
+                        // painted text is the uppercase the layout drew, which
+                        // the PDF uses for its glyph mapping.
+                        CellPiece::Text { layout, text, display, verbatim, math, height } => {
+                            let differs = display != text;
+                            self.text_item_math(
+                                cell_x, y, layout, &text, "", &verbatim, math,
+                            );
+                            if differs {
+                                if let Some(Placed::Text(t)) = self.out.items.last_mut() {
+                                    t.paint_text = Some(display);
+                                }
+                            }
+                            y += height;
+                        }
+                        CellPiece::Math { media, tex, height } => {
+                            // Block boundary: the space hugging the formula
+                            // is a line edge (verbatim alt text is not).
+                            if self.out.text.ends_with(' ')
+                                && self.out.text.len() != self.verbatim_end
+                            {
+                                self.out.text.pop();
+                            }
+                            if let Some(m) = &media {
+                                if !self.out.text.is_empty()
+                                    && !self.out.text.ends_with('\n')
+                                {
+                                    self.index_push("\n");
+                                }
+                                let saved = (self.indent, self.width, self.y);
+                                self.indent = cell_x;
+                                self.width = cell_x + avail;
+                                self.y = y;
+                                self.media_block_min(
+                                    m,
+                                    &math_copy_text(&tex),
+                                    if k + 1 < count { "\n" } else { "" },
+                                    true,
+                                    size * s,
+                                    1.2 * 1.21 * size * s,
+                                );
+                                self.indent = saved.0;
+                                self.width = saved.1;
+                                self.y = saved.2;
+                            }
+                            self.at_line_start = true;
+                            y += height;
+                        }
+                    }
+                }
                 if Some(i) == last {
                     // The row terminator belongs to the row, not the cell:
                     // a triple click on a cell copies the cell text only.
-                    self.out.text.push('\n');
+                    self.index_push("\n");
                 }
             } else {
                 // An empty cell is still hit-testable, but copies nothing.
-                self.text_item_with(x + self.abs + pad, y, layout, "", "");
+                let (layout, _, _) = self.cell_layout(&flat, header, avail, size, brush, align);
+                self.text_item_with(cell_x, y, layout, "", "");
             }
             x += col_w;
         }
@@ -9436,6 +9708,7 @@ mod tests {
             styles: Vec::new(),
             math: Vec::new(),
             pending_space: false,
+            verbatim: Vec::new(),
         };
         let (display, styles) = cell_display(&flat, true);
         assert_eq!(display, "MMM");
@@ -10041,11 +10314,73 @@ mod tests {
             None,
             &Theme::light(),
         );
+        let bullet = laid
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Placed::Text(t) if t.paint_text.as_deref() == Some("• ") => Some(t),
+                _ => None,
+            })
+            .expect("no bullet was painted for a task item");
+        // The marker is right-aligned against the 1.7em content edge, like a
+        // browser's outside marker.
         assert!(
-            laid.items
-                .iter()
-                .any(|i| matches!(i, Placed::Text(t) if t.paint_text.as_deref() == Some("• "))),
-            "no bullet was painted for a task item"
+            (bullet.x + bullet.extent.1 - 1.7 * BODY).abs() < 0.01,
+            "marker edge {} != 1.7em {}",
+            bullet.x + bullet.extent.1,
+            1.7 * BODY
         );
+    }
+
+    #[test]
+    fn trim_run_moves_styles_with_the_text_it_trims() {
+        // The coordinate between the trim and the style remap: the leading
+        // space removed from a run shifts its style ranges by the same
+        // amount, or the first character of a link after a formula loses its
+        // accent.
+        let flat = FlatInline {
+            text: " x".into(),
+            styles: vec![StyleRun::new(1..2, InlineStyle::Link)],
+            ..Default::default()
+        };
+        let (text, styles) = trim_run(&flat, &flat.styles, true, false);
+        assert_eq!(text.text, "x");
+        assert_eq!(styles.len(), 1);
+        assert_eq!(styles[0].range, 0..1);
+        // A verbatim alt-text space is never trimmed.
+        let mut flat = FlatInline { text: " alt".into(), ..Default::default() };
+        flat.mark_verbatim();
+        let (text, _) = trim_run(&flat, &[], true, false);
+        assert_eq!(text.text, " alt");
+    }
+
+    #[test]
+    fn a_checkbox_keeps_the_space_after_a_display_formula() {
+        // The checkbox is content on the line: the space that follows it is
+        // not at a line start, even right after a display formula
+        // (Chromium copies " task").
+        let laid = Engine::new().layout(
+            &Document::parse("$$m$$\n\n- [ ] task\n"),
+            788.0,
+            1.0,
+            None,
+            &Theme::light(),
+        );
+        assert!(laid.text.ends_with(" task"), "{:?}", laid.text);
+    }
+
+    #[test]
+    fn a_display_formula_starts_its_own_copy_line() {
+        // Even when the preceding content left no break (an image's alt
+        // text), a block formula starts a new line in the copy index. The
+        // alt's trailing space is verbatim attribute text, so it survives.
+        let laid = Engine::new().layout(
+            &Document::parse("![alt ](missing.png) $$m$$\n"),
+            788.0,
+            1.0,
+            None,
+            &Theme::light(),
+        );
+        assert!(laid.text.contains("alt \nm"), "{:?}", laid.text);
     }
 }

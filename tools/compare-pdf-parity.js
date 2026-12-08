@@ -55,13 +55,6 @@ const SENTINELS = {
 // change on either side fails until it is re-measured and explained. This is
 // not a tolerance for a text-layout difference - prose documents must match
 // exactly.
-const PINNED_PAGES = {
-  // 46 media blocks: KaTeX and Mermaid boxes are not the same height as
-  // RaTeX's and Merman's, so the same content needs 4 Chromium sheets and 3
-  // native ones. The text itself is compared by the containment checks.
-  "corpus.md": { chrome: 4, native: 3 },
-};
-
 // Bound on the 90th percentile vertical word error, per fixture. The median
 // (2 pt) checks the global text flow; the p90 catches a whole block displaced
 // by a line, which is a minority of the words and leaves the median at zero.
@@ -392,18 +385,7 @@ async function compare(fixture) {
       `native ${nativeInfo.pages} pages ${nativeInfo.size && nativeInfo.size.map((n) => n.toFixed(1)).join("x")} pt`
   );
   if (chromeInfo.pages !== nativeInfo.pages) {
-    const pinned = PINNED_PAGES[name];
-    if (
-      pinned &&
-      chromeInfo.pages === pinned.chrome &&
-      nativeInfo.pages === pinned.native
-    ) {
-      console.log(
-        `note page count: chrome ${pinned.chrome}, native ${pinned.native} (pinned: media engines paginate differently)`
-      );
-    } else {
-      problems.push(`page count: chrome ${chromeInfo.pages}, native ${nativeInfo.pages}`);
-    }
+    problems.push(`page count: chrome ${chromeInfo.pages}, native ${nativeInfo.pages}`);
   }
   // A4 is 210 x 297 mm = 595.276 x 841.89 pt. The native export is asserted
   // exactly; Chromium's paper is its own conversion.
