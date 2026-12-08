@@ -770,9 +770,9 @@ table cell it stays an inline display-style box (Chromium 121 px, native 93 px, 
 the cell path is a single text run). The heading line keeps a measured engine delta: KaTeX's
 `.base` line box is 31.22 px at h3, 38.94 at h2 and 50.92 at h1 for short formulas - Blink takes
 the max ascent from KaTeX_Main's root box and the max descent from KaTeX_Math's italic box - while
-1.2em is 29.23, 35.94 and 47.92 there; RaTeX's box is the formula's glyph extent, so the floor is
-modeled and the 2-3 px crossing remains. The glyphs are the same size: the difference is the
-engines' font metrics. The copy index
+1.2em is 29.23, 35.94 and 47.92 there; RaTeX's box is the formula's glyph extent (28.39 px for
+E=mc^2), so the inline box has no floor and the difference is pinned in corpus #9. The glyphs are
+the same size: the difference is the engines' font metrics. The copy index
 keeps the TeX source, and the offset mapping between layout text and index (in both directions)
 drives the caret, hit-testing, selection and the PDF's glyph-to-text mapping: clicking anywhere on
 the box lands inside its source, and copying yields the source once. Table cells and headings lay
@@ -843,7 +843,7 @@ block-height deltas (pin 18 pt on field-notes, measured 17.4; 8 pt where measure
 single word over 30 pt or any word pair over 500 pt apart on the same page fails. Emoji words are
 the one documented exception to the top-edge check: poppler computes their box top from the Type 3
 bitmap font's 63 pt bbox while both PDFs paint them on the line (PyMuPDF extracts both within 1 pt
-of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **232 native**,
+of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **235 native**,
 **111 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)

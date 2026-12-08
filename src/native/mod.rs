@@ -736,8 +736,7 @@ impl Engine {
             pending: 0.0,
             first: true,
             next_box_id: 0,
-            after_math: false,
-            last_run_end: 0,
+            math_end: usize::MAX,
         };
         for (index, block) in document.blocks.iter().enumerate() {
             let first_item = cursor.out.items.len();
@@ -1255,12 +1254,16 @@ impl FlatInline {
                     self.push(&tex, None);
                     if self.text.len() > start {
                         self.math.push(MathSpan { range: start..self.text.len(), style });
-                        if display {
-                            // The next collapsible space belongs to the block
-                            // boundary (see `push`'s newline handling, which
-                            // never pops a non-space).
-                            self.pending_space = true;
-                        }
+                    } else if display {
+                        // An empty display formula still breaks the line: keep
+                        // a zero-length span so the block splitter sees it.
+                        self.math.push(MathSpan { range: start..start, style });
+                    }
+                    if display {
+                        // The next collapsible space belongs to the block
+                        // boundary (see `push`'s newline handling, which
+                        // never pops a non-space).
+                        self.pending_space = true;
                     }
                 }
                 Job::LinkEnd(start, accent) => self.styles.push(StyleRun {
@@ -1377,6 +1380,25 @@ fn map_styles(styles: &[StyleRun], math: &[InlineMathBox]) -> Vec<StyleRun> {
         .collect()
 }
 
+/// Shift style ranges past text trimmed from the start of a run and clamp
+/// them to the kept length: a style run keeps its own text after a trim, so
+/// its range must move with the text - otherwise the first character of a
+/// link after a display formula loses its accent.
+fn remap_styles(styles: &[StyleRun], lead: usize, len: usize) -> Vec<StyleRun> {
+    styles
+        .iter()
+        .filter_map(|r| {
+            let range = r.range.start.saturating_sub(lead).min(len)
+                ..r.range.end.saturating_sub(lead).min(len);
+            (range.start < range.end).then_some(StyleRun {
+                range,
+                style: r.style,
+                color: r.color,
+            })
+        })
+        .collect()
+}
+
 /// The number for a footnote name. `footnote_numbers` numbers every name the
 /// renderer can see, so the fallback is defensive; it takes the next free
 /// number rather than 1, which would collide with a real footnote's label.
@@ -1476,14 +1498,12 @@ struct Cursor<'a> {
     first: bool,
     /// Next parley inline-box id; box ids only need to be unique per layout.
     next_box_id: u64,
-    /// The last emitted block was a display formula: a text run right after
-    /// it starts a new block, so its leading collapsible space collapses.
-    after_math: bool,
-    /// Length of the copy index right after the last paragraph text run: a
-    /// display formula directly after one collapses the hugging space, and
-    /// this tells it the trailing space belongs to running text (not to a
-    /// code block, where spaces are preserved).
-    last_run_end: usize,
+    /// Index length right after the last display formula: the next text run is
+    /// the one that may start a new line, so its leading collapsible space
+    /// collapses - unless something painted a marker before it. `usize::MAX`
+    /// when no formula is pending (anything else that appends text cancels it
+    /// by changing the length).
+    math_end: usize,
 }
 
 /// What a paragraph segment is: a text run, an image (own row) or a painted
@@ -1916,6 +1936,12 @@ impl<'a> Cursor<'a> {
         // A run that ends a line drops its trailing collapsible space:
         // Chromium's copy never keeps a space before a line break.
         let end_trim = trim.1 || suffix.starts_with('\n');
+        // The trims the styles have to be remapped through.
+        let lead = if trim.0 {
+            flat.text.len() - flat.text.trim_start_matches(' ').len()
+        } else {
+            0
+        };
         let trimmed;
         let flat = if trim.0 || end_trim {
             trimmed = flat.trimmed(trim.0, end_trim);
@@ -1934,19 +1960,9 @@ impl<'a> Cursor<'a> {
         if text.trim().is_empty() {
             return 0.0;
         }
-        // A style run may cover the trimmed tail; clamp it to the kept text.
-        let len = flat.text.len();
-        let styles: Vec<StyleRun> = styles
-            .iter()
-            .filter_map(|r| {
-                let range = r.range.start.min(len)..r.range.end.min(len);
-                (range.start < range.end).then_some(StyleRun {
-                    range,
-                    style: r.style,
-                    color: r.color,
-                })
-            })
-            .collect();
+        // A style run keeps its text after the trims: shift it by the leading
+        // spaces removed and clamp it to the kept length.
+        let styles = remap_styles(styles, lead, flat.text.len());
         let styles = map_styles(&styles, &math);
         let layout = self.engine.text_layout_boxes(
             &text,
@@ -2213,10 +2229,6 @@ impl<'a> Cursor<'a> {
                 self.rect(left, start, bar, h, [theme.quote_bar[0], theme.quote_bar[1], theme.quote_bar[2], 255], 0.0);
             }
             Block::List { items, start } => {
-                // `ul.contains-task-list{ list-style:none; padding-left:0 }`:
-                // a list holding any task item paints no markers and keeps no
-                // marker indent at all (the checkbox is the marker).
-                let task_list = start.is_none() && items.iter().any(has_task_marker);
                 let mut number = start.unwrap_or(1);
                 for (i, item) in items.iter().enumerate() {
                     let Block::ListItem(children) = item else { continue };
@@ -2226,34 +2238,29 @@ impl<'a> Cursor<'a> {
                         self.y += self.pending.max(0.3 * quote_font(self.quote) * s);
                         self.pending = 0.0;
                     }
-                    // `ul,ol{ padding-left:1.7em }` with the marker outside:
-                    // right-aligned against the content edge.
-                    let text_x = if task_list {
-                        left
-                    } else {
-                        let marker = match start {
-                            Some(_) => format!("{number}. "),
-                            None => "• ".to_string(),
-                        };
-                        // The marker is laid out first and its real advance is
-                        // the marker box: a guess like 9px per character is
-                        // wrong for every font ("• " is ~10px, not 18px).
-                        let marker_layout = self.text_layout(
-                            &marker,
-                            f32::MAX,
-                            quote_font(self.quote),
-                            SERIF,
-                            color(self.theme.quote),
-                            &[],
-                            LINE,
-                        );
-                        let marker_w = marker_layout.width();
-                        let text_x = left + 1.7 * quote_font(self.quote) * s;
-                        // A browser bullet is not selectable and never copied.
-                        self.text_marker(text_x - marker_w, self.y, marker_layout, &marker);
-                        text_x
+                    let marker = match start {
+                        Some(_) => format!("{number}. "),
+                        None => "• ".to_string(),
                     };
                     number += 1;
+                    // The marker is laid out first and its real advance is
+                    // the marker box: a guess like 9px per character is
+                    // wrong for every font ("• " is ~10px, not 18px).
+                    let marker_layout = self.text_layout(
+                        &marker,
+                        f32::MAX,
+                        quote_font(self.quote),
+                        SERIF,
+                        color(self.theme.quote),
+                        &[],
+                        LINE,
+                    );
+                    let marker_w = marker_layout.width();
+                    // `ul,ol{ padding-left:1.7em }` with the marker outside:
+                    // right-aligned against the content edge.
+                    let text_x = left + 1.7 * quote_font(self.quote) * s;
+                    // A browser bullet is not selectable and never copied.
+                    self.text_marker(text_x - marker_w, self.y, marker_layout, &marker);
                     self.indent = text_x;
                     let before = self.out.items.len();
                     for child in children {
@@ -2458,9 +2465,15 @@ impl<'a> Cursor<'a> {
         // emphasis or a link: split it out of the flattened run.
         let pieces = flat.split_display_math();
         let count = pieces.len();
-        // A run right after a display formula starts a new block: its
-        // leading collapsible space collapses (see `display_math`).
-        let leading = std::mem::take(&mut self.after_math);
+        // A run right after a display formula starts a new line: its leading
+        // collapsible space collapses (see `display_math`). A marker or image
+        // painted before the text keeps it - the space is not at the line's
+        // start then.
+        let leading = std::mem::replace(&mut self.math_end, usize::MAX) == self.out.text.len()
+            && !matches!(
+                inlines.first(),
+                Some(Inline::TaskListMarker(_) | Inline::Image(_))
+            );
         for (k, piece) in pieces.iter().enumerate() {
             let last = k + 1 == count;
             let suffix = if last { if para { "\n\n" } else { "\n" } } else { "\n" };
@@ -2504,8 +2517,6 @@ impl<'a> Cursor<'a> {
         }
         // The paragraph margin belongs to the block (see `css_margins`), not
         // to each run: a paragraph split around an image still gets one.
-        self.last_run_end = self.out.text.len();
-        self.after_math = false;
     }
 
     /// Place one image, scaled to the column. Undecodable or remote images
@@ -2683,16 +2694,18 @@ impl<'a> Cursor<'a> {
     /// copy index (a browser still copies the source text), while the
     /// placeholder's label is paint-only.
     fn display_math(&mut self, tex: &str, suffix: &str, margin: f32, font_size: f32) {
-        // A display formula is a block boundary: the space hugging it
-        // collapses away, as in Chromium's copy (the following run trims its
-        // own leading space via `after_math`). Only a space that running text
-        // just wrote is removed - a code block's spaces are preserved.
-        if self.out.text.len() == self.last_run_end && self.out.text.ends_with(' ') {
+        // A display formula is a block: it starts on its own line in the copy
+        // index even when the preceding content left no line break (an
+        // image's alt text), and the space hugging it collapses away.
+        if self.out.text.ends_with(' ') {
             self.out.text.pop();
         }
-        self.after_math = true;
+        if !self.out.text.is_empty() && !self.out.text.ends_with('\n') {
+            self.out.text.push('\n');
+        }
         if tex.trim().is_empty() {
             self.y += margin;
+            self.math_end = self.out.text.len();
             return;
         }
         let rendered =
@@ -2711,6 +2724,7 @@ impl<'a> Cursor<'a> {
             );
             self.y += h + margin;
         }
+        self.math_end = self.out.text.len();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3278,19 +3292,6 @@ fn is_mermaid(code: &CodeBlock) -> bool {
         info.split_whitespace()
             .next()
             .is_some_and(|word| word.starts_with("mermaid"))
-    })
-}
-
-/// Whether a list item starts with a task-list checkbox: cmark puts the
-/// `TaskListMarker` inline first in the item's first paragraph (or inline
-/// run, in a tight list). `ul.contains-task-list` then drops every marker.
-fn has_task_marker(item: &Block) -> bool {
-    let Block::ListItem(children) = item else { return false };
-    children.iter().any(|child| match child {
-        Block::Inline(inlines) | Block::Paragraph(inlines) => {
-            matches!(inlines.first(), Some(Inline::TaskListMarker(_)))
-        }
-        _ => false,
     })
 }
 
@@ -9964,10 +9965,75 @@ mod tests {
     }
 
     #[test]
-    fn task_lists_paint_no_bullet() {
-        // `ul.contains-task-list{ list-style:none; padding-left:0 }`: the
-        // checkbox is the marker, no bullet is painted and nothing is
-        // indented.
+    fn a_style_run_follows_text_trimmed_before_it() {
+        // A leading collapsible space is trimmed from a run; the style ranges
+        // must shift with the text, or the first character of a link after a
+        // display formula loses its accent.
+        let styles = [StyleRun::new(1..5, InlineStyle::Link)];
+        let out = remap_styles(&styles, 1, 4);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].range, 0..4);
+        // A run entirely inside the trimmed part disappears.
+        assert!(remap_styles(&[StyleRun::new(0..1, InlineStyle::Link)], 1, 4).is_empty());
+    }
+
+    #[test]
+    fn empty_display_math_is_a_block_in_headings_and_emphasis() {
+        // An empty display formula still breaks the line: Chromium's measured
+        // heights are the oracle (69.22 px for the heading, 71.94 px for the
+        // emphasis paragraph).
+        let laid = |md: &str| Engine::new().layout(&Document::parse(md), 788.0, 1.0, None, &Theme::light());
+        let heading = laid("### Head $$ $$ ing\n");
+        assert!(
+            (heading.height - 69.22).abs() < 0.5,
+            "heading {} vs Chromium 69.22",
+            heading.height
+        );
+        assert_eq!(heading.text.trim_end(), "Head\ning");
+        let emphasis = laid("*em* $$ $$ *phasis* and plain\n");
+        assert!(
+            (emphasis.height - 71.94).abs() < 0.5,
+            "emphasis {} vs Chromium 71.94",
+            emphasis.height
+        );
+        assert_eq!(emphasis.text.trim_end(), "em\nphasis and plain");
+    }
+
+    #[test]
+    fn quoted_table_cells_use_the_inherited_line_height() {
+        // `table{font-size:.86em}` inherits the quote's compounded font, and
+        // `blockquote{line-height:1.6}` is inherited too (the body is 1.68):
+        // a cell's line box is its size times 1.6.
+        let laid = Engine::new().layout(
+            &Document::parse("> | a |\n> |---|\n> | b |\n"),
+            600.0,
+            1.0,
+            None,
+            &Theme::light(),
+        );
+        let head = quote_font(1) * 0.86 * 0.8 * 1.6;
+        let body = quote_font(1) * 0.86 * 1.6;
+        let mut seen = 0;
+        for item in &laid.items {
+            if let Placed::Text(t) = item {
+                let h = t.layout.height();
+                assert!(
+                    (h - head).abs() < 0.01 || (h - body).abs() < 0.01,
+                    "cell line {h} is neither header {head} nor body {body}"
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen >= 2, "no cell text was laid out");
+    }
+
+    #[test]
+    fn task_lists_paint_a_bullet_like_the_webview() {
+        // The app's stylesheet has `ul.contains-task-list{ list-style:none }`
+        // but the HTML renderer never emits that class, so the WebView paints
+        // the bullet and keeps the 1.7em indent (measured in Chromium).
+        // Styling task lists means styling BOTH renderers; until then native
+        // matches the WebView.
         let laid = Engine::new().layout(
             &Document::parse("- [ ] task\n"),
             788.0,
@@ -9976,11 +10042,10 @@ mod tests {
             &Theme::light(),
         );
         assert!(
-            !laid
-                .items
+            laid.items
                 .iter()
-                .any(|i| matches!(i, Placed::Text(t) if t.range.start == t.range.end && t.range.start == 0 && t.paint_text.as_deref() == Some("• "))),
-            "a bullet was painted for a task item"
+                .any(|i| matches!(i, Placed::Text(t) if t.paint_text.as_deref() == Some("• "))),
+            "no bullet was painted for a task item"
         );
     }
 }

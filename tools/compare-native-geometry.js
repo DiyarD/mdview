@@ -80,11 +80,11 @@ const PINNED = {
       cause:
         "a heading containing inline math: KaTeX's `.base` is an inline-block whose height is " +
         "the line box of KaTeX's own fonts (measured 31.22 px at h3 for x and E=mc^2 - where a " +
-        "plain h3 line is 24.55 - and 38.97 px for \\sum, which grows the box), while RaTeX's box " +
-        "is the formula's glyph extent (28.39 px for E=mc^2). The glyphs are drawn at the same " +
-        "size; the difference is the engines' font metrics, not a layout rule. A tall formula " +
-        "grows both (KaTeX 39.47 px for a nested fraction). Body text is unaffected: its 1.8 " +
-        "line-height exceeds both boxes.",
+        "plain h3 line is 24.55 - and 38.97 px for a display-style \\sum, which grows the box), " +
+        "while RaTeX's box is the formula's glyph extent (28.39 px for E=mc^2). The glyphs are " +
+        "drawn at the same size; the difference is the engines' font metrics, not a layout rule. " +
+        "A tall formula grows both (KaTeX 39.47 px for a nested fraction). Body text is " +
+        "unaffected: its 1.8 line-height exceeds both boxes.",
     },
     {
       index: 18,
