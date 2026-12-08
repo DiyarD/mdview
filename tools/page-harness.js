@@ -106,8 +106,15 @@ async function waitForEnhancements(send, timeoutMs = 15000) {
         const settled = [...document.fonts].every(
           (f) => f.status === "loaded" || f.status === "unloaded"
         );
-        return settled &&
-          (!document.querySelector('.math') || document.fonts.check('16px KaTeX_Main'));
+        // An empty formula ('$$ $$') loads no glyphs, so requiring its font
+        // would wait forever: only a math box whose VISIBLE part paints text
+        // needs one (the MathML annotation always carries the source).
+        const paints = [...document.querySelectorAll('.math')].some((el) =>
+          [...el.querySelectorAll('.katex-html, .katex-error')].some(
+            (v) => v.textContent.replace(/[\u200b\s]/g, "").length > 0
+          )
+        );
+        return settled && (!paints || document.fonts.check('16px KaTeX_Main'));
       };
       const tick = () => {
         if (enhanced() && fonts()) resolve("ok");

@@ -2888,14 +2888,18 @@ impl<'a> Cursor<'a> {
             self.y += margin;
             // KaTeX renders a failed formula as its source text in red at
             // 1.21em with a 1.2 line box, inside the same 1em margins (its
-            // measured `.katex` box is exactly 1.2em tall).
+            // measured `.katex` box is exactly 1.2em tall). The text is set
+            // in KaTeX_Main (a serif) and does not wrap: display math is
+            // `white-space: nowrap`, so a long source overflows its box
+            // instead of growing it (measured: a 93-char source in a 243 px
+            // cell is one 21.59 px line).
             let flat = FlatInline { text: math_copy_text(tex), ..Default::default() };
             let h = self.text_flat(
                 &flat,
                 self.indent,
-                self.width - self.indent,
+                f32::MAX,
                 font_size,
-                MONO,
+                SERIF,
                 color([204, 0, 0]),
                 &[],
                 1.2,
@@ -3305,20 +3309,20 @@ impl<'a> Cursor<'a> {
                             });
                         }
                         // Unrenderable: KaTeX paints the source in red at
-                        // 1.21em with a 1.2 line box, inside the margins.
+                        // 1.21em with a 1.2 line box, inside the margins, in
+                        // KaTeX_Main (a serif), on one non-wrapping line.
                         None => {
                             let layout = self.engine.text_layout(
                                 tex,
-                                avail,
+                                f32::MAX,
                                 1.21 * size,
-                                MONO,
+                                SERIF,
                                 color([204, 0, 0]),
                                 &[],
                                 1.2,
                             );
                             let line_h = strut_height(&layout, 1.2 * 1.21 * size * s);
                             let h = margin + line_h + margin;
-                            width = width.max(layout.width());
                             height += h;
                             pieces.push(CellPiece::Text {
                                 layout,
@@ -3427,8 +3431,12 @@ impl<'a> Cursor<'a> {
                             }
                         } else if self.line_break_pending {
                             // A block formula before this line left a break.
+                            // The row terminator may already have ended the
+                            // line: never double it.
                             self.line_break_pending = false;
-                            self.index_push("\n");
+                            if !self.out.text.is_empty() && !self.out.text.ends_with('\n') {
+                                self.index_push("\n");
+                            }
                         }
                         let differs = display != text;
                         self.text_item_math(cell_x, y + dy, layout, &text, "", &verbatim, math);
