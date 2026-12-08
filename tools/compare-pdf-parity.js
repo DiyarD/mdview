@@ -75,8 +75,6 @@ const POSITION_P90 = {
 // fonts' glyph boxes.
 const MAX_WORD_SHIFT = 30;
 
-const CDP_PORT = 9417;
-
 const read = (p) => fs.readFileSync(p, "utf8");
 const squash = (text) => text.replace(/\s+/g, "");
 
@@ -296,7 +294,6 @@ async function chromePdf(mdPath, mdText, mdDir, work) {
   const port = server.address().port;
   const { chrome, wsUrl } = await spawnChrome({
     userDir: path.join(work, "chrome-profile"),
-    cdpPort: CDP_PORT,
   });
   try {
     if (!wsUrl) throw new Error("could not reach Chrome DevTools");

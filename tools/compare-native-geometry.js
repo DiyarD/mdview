@@ -24,7 +24,6 @@ const {
   newPage, waitForRender, settle, cdp,
 } = require("./page-harness");
 
-const CDP_PORT = 9335;
 // Analysed divergences: a block whose difference is fully explained, pinned by
 // document and index with an asymmetric bound (`lo` <= relative height error
 // <= `hi`; negative means native is shorter), so a regression in either
@@ -134,12 +133,14 @@ const PINNED = {
     },
     {
       index: 7,
-      lo: -0.12,
-      hi: -0.06,
+      lo: -0.03,
+      hi: -0.01,
       cause:
         "a display equation inside a paragraph ($$x + y = z$$): both render it " +
-        "as a centred block with 1em margins, but RaTeX's display-style box is " +
-        "10 px shorter than KaTeX's (web 114, native 104).",
+        "as a centred block with 1em margins; RaTeX's display box is 2 px shorter " +
+        "than KaTeX's (web 114, native 112) - the `.base` line-box crossing " +
+        "pinned in #9, where Blink takes the max ascent and descent from " +
+        "different KaTeX font boxes.",
     },
     {
       index: 26,
@@ -221,7 +222,6 @@ async function main() {
   const port = server.address().port;
   const { chrome, wsUrl } = await spawnChrome({
     userDir: path.join(work, "chrome-profile"),
-    cdpPort: CDP_PORT,
   });
   if (!wsUrl) {
     chrome.kill();

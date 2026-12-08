@@ -656,13 +656,14 @@ the native index. On `docs/demo/field-notes.md` both are **6811 characters**, wi
 blank lines after the tool's normalization.
 Getting there pinned the actual serialization rules rather than guessing: a block boundary copies
 as one newline and a paragraph boundary as a blank line; list markers and the checkbox glyph are
-never copied (a checkbox contributes the following space); table cells join with tabs and empty
-cells contribute nothing; footnote references and definitions carry the same numbers; a hard break
+never copied (a checkbox contributes the following space); table cells join with tabs, a trailing
+empty cell keeps its tab, and a block formula inside a cell replaces the tab with its line break;
+footnote references and definitions carry the same numbers; a hard break
 is a newline while a soft break is a space; HTML whitespace collapses (`white-space: normal`);
-images copy their alt text (indexed as a paint-free `IndexOnly` entry that highlights the image
-when selected); and the trailing separator is trimmed. Math and Mermaid are stripped from the
-input by the parity tool because they are Phase 7 placeholders in the native renderer - the
-exclusion happens on the shared input, so any real difference still fails.
+images copy their alt attribute verbatim (indexed as a paint-free `IndexOnly` entry that
+highlights the image when selected), including math delimiters and spaces that never collapse; and
+the trailing separator is trimmed. The tool compares every fixture the same way - field-notes
+(which has display math and a Mermaid fence) included - so any real difference still fails.
 
 Still open for the Phase 5 exit: keyboard caret movement, the native annotation store wiring, and
 the documented word-selection edge cases (shift+double-click after a click, shift+click after a
@@ -767,8 +768,8 @@ is a block not only in a paragraph but in a heading too, even nested inside emph
 (`# H $$\frac{1}{2}$$`: Chromium 199 px, native 198 px), split out with its 1em margins - resolved
 at the heading's own font size, not at 1.21em - like `.math-display{display:block}`; inside a
 table cell it is a block too: the cell stacks text lines around it, with KaTeX's 1em margins at
-the cell font (an empty formula's two margins collapse into one), and the cell's copy puts the
-formula on its own line ("a\nc\nb"). The heading line keeps a measured engine delta: KaTeX's
+the cell font (an empty formula's two margins collapse into one), and the cell's copy puts a
+non-empty formula on its own line ("a\nc\nb"). The heading line keeps a measured engine delta: KaTeX's
 `.base` line box is 31.22 px at h3, 38.94 at h2 and 50.92 at h1 for short formulas - Blink takes
 the max ascent from KaTeX_Main's root box and the max descent from KaTeX_Math's italic box - while
 1.2em is 29.23, 35.94 and 47.92 there; RaTeX's box is the formula's glyph extent (28.39 px for

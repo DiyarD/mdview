@@ -15,7 +15,6 @@ const {
   ROOT, buildPage, startServer, waitFor, sleep, spawnChrome, newPage,
 } = require("./page-harness");
 
-const CDP_PORT = 9334;
 // Fixture renderer: a deliberately small stand-in for the Rust side, good for
 // the simple documents this suite pastes (headings, paragraphs, lists, code
 // fences and quotes are all it distinguishes). It emits wrapped blocks that
@@ -210,7 +209,7 @@ async function main() {
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   const port = server.address().port;
 
-  const { chrome, wsUrl } = await spawnChrome({ userDir, cdpPort: CDP_PORT });
+  const { chrome, wsUrl } = await spawnChrome({ userDir });
   if (!wsUrl) { console.error("could not reach Chrome DevTools"); chrome.kill(); server.close(); process.exit(1); }
   const ws = new WebSocket(wsUrl);
   await new Promise((r, j) => { ws.addEventListener("open", r); ws.addEventListener("error", j); });

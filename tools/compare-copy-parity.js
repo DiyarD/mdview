@@ -31,8 +31,6 @@ const {
   ROOT, buildPage, startServer, spawnChrome, newPage, waitForRender, settle,
 } = require("./page-harness");
 
-const CDP_PORT = 9343;
-
 async function main() {
   const mdPath = path.resolve(process.argv[2] || path.join(ROOT, "docs", "demo", "field-notes.md"));
   const mdDir = path.dirname(mdPath);
@@ -82,7 +80,6 @@ async function main() {
   const port = server.address().port;
   const { chrome, wsUrl } = await spawnChrome({
     userDir: path.join(work, "chrome-profile"),
-    cdpPort: CDP_PORT,
   });
   const ws = new WebSocket(wsUrl);
   await new Promise((r, j) => { ws.addEventListener("open", r); ws.addEventListener("error", j); });

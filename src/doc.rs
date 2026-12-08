@@ -916,6 +916,55 @@ fn drain_model(blocks: &mut Vec<Block>, inlines: &mut Vec<Inline>) {
     }
 }
 
+/// The plain text of an image's alt content, exactly as the HTML renderer
+/// puts it in the `alt` attribute (the `RawText` task above): math keeps its
+/// delimiters, breaks become spaces, footnote references their number, and a
+/// nested image contributes its own alt. This is what a browser copies for
+/// an `<img>`. Only the native renderer needs it: the HTML renderer writes
+/// the attribute directly.
+#[cfg(feature = "native")]
+pub fn alt_text(inlines: &[Inline], mut footnote: impl FnMut(&str) -> usize) -> String {
+    enum Job<'a> {
+        List(&'a [Inline]),
+        One(&'a Inline),
+    }
+    let mut out = String::new();
+    let mut stack: Vec<Job> = vec![Job::List(inlines)];
+    while let Some(job) = stack.pop() {
+        match job {
+            Job::List(list) => stack.extend(list.iter().rev().map(Job::One)),
+            Job::One(inline) => match inline {
+                Inline::Text(t) | Inline::Code(t) | Inline::InlineHtml(t) => out.push_str(t),
+                Inline::Html(_) => {}
+                Inline::InlineMath(t) => {
+                    out.push('$');
+                    out.push_str(t);
+                    out.push('$');
+                }
+                Inline::DisplayMath(t) => {
+                    out.push_str("$$");
+                    out.push_str(t);
+                    out.push_str("$$");
+                }
+                Inline::SoftBreak | Inline::HardBreak | Inline::Rule => out.push(' '),
+                Inline::FootnoteReference(name) => {
+                    out.push_str(&format!("[{}]", footnote(name)));
+                }
+                Inline::TaskListMarker(true) => out.push_str("[x]"),
+                Inline::TaskListMarker(false) => out.push_str("[ ]"),
+                Inline::Emphasis(children)
+                | Inline::Strong(children)
+                | Inline::Strikethrough(children)
+                | Inline::Subscript(children)
+                | Inline::Superscript(children) => stack.push(Job::List(children)),
+                Inline::Link(link) => stack.push(Job::List(&link.content)),
+                Inline::Image(image) => stack.push(Job::List(&image.alt)),
+            },
+        }
+    }
+    out
+}
+
 impl Drop for Document {
     fn drop(&mut self) {
         let mut blocks = std::mem::take(&mut self.blocks);

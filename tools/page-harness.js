@@ -11,6 +11,7 @@ const fs = require("fs");
 const path = require("path");
 const zlib = require("zlib");
 const http = require("http");
+const net = require("net");
 const { spawn, spawnSync } = require("child_process");
 
 const ROOT = path.resolve(__dirname, "..");
@@ -192,7 +193,21 @@ async function docHeight(send) {
 
 // Spawn headless Chrome and wait for its DevTools endpoint.
 // Returns { chrome, wsUrl } — wsUrl may be null if Chrome never came up.
+// A free loopback port for Chrome's CDP endpoint: each run gets its own, so
+// parallel runs (or a leftover Chrome) cannot collide on a fixed number.
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
 async function spawnChrome({ userDir, cdpPort }) {
+  cdpPort = cdpPort || (await freePort());
   fs.rmSync(userDir, { recursive: true, force: true });
   const chrome = spawn(CHROME, [
     "--headless=new", "--disable-gpu", "--hide-scrollbars", "--no-first-run",

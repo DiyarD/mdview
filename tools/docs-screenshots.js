@@ -27,7 +27,6 @@ const {
   cdp, newPage, waitForRender, settle, docHeight, spawnChrome,
 } = require("./page-harness");
 
-const CDP_PORT = 9333;
 const SCALE = 2;       // device pixel ratio for crisp README images
 
 // ---- shots -----------------------------------------------------------------
@@ -163,7 +162,7 @@ async function main() {
   const port = server.address().port;
 
   const userDir = path.join(ROOT, "target", "chrome-fixture-profile");
-  const { chrome, wsUrl } = await spawnChrome({ userDir, cdpPort: CDP_PORT });
+  const { chrome, wsUrl } = await spawnChrome({ userDir });
   if (!wsUrl) { console.error("could not reach Chrome DevTools"); chrome.kill(); server.close(); process.exit(1); }
 
   const ws = new WebSocket(wsUrl);
