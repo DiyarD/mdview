@@ -2561,7 +2561,7 @@ impl<'a> Cursor<'a> {
                     } else {
                         ""
                     };
-                    self.image(image, s, suffix);
+                    self.image(image, suffix);
                 }
                 Kind::Checkbox => {
                     let done = matches!(inlines[*start], Inline::TaskListMarker(true));
@@ -2702,7 +2702,7 @@ impl<'a> Cursor<'a> {
     /// fall back to their alt text rather than vanishing; a placed image
     /// still indexes its alt text (as Chromium copies `<img alt>`), with
     /// `alt_suffix` as the copy separator.
-    fn image(&mut self, image: &ImageInline, s: f32, alt_suffix: &str) {
+    fn image(&mut self, image: &ImageInline, alt_suffix: &str) {
         // Chromium copies an <img> as its alt attribute, verbatim.
         let alt = alt_text(&image.alt, |name| footnote_number(&self.footnotes, name));
         // The image is content on the line whether or not it loads and
@@ -2722,19 +2722,27 @@ impl<'a> Cursor<'a> {
             let mut flat = FlatInline { text: alt.clone(), ..Default::default() };
             // A broken image still copies its alt attribute as-is.
             flat.mark_verbatim();
+            // Chromium paints a broken <img> as its alt text in the
+            // paragraph's own font and line box (measured: 16.5 px serif,
+            // line-height 27.72, the body color at 1x).
+            let (size, line) = if self.quote > 0 {
+                (self.quote_size(), 1.6)
+            } else {
+                (BODY, LINE)
+            };
             let h = self.text_flat(
                 &flat,
                 self.indent,
                 self.width - self.indent,
-                13.0,
-                SANS,
-                color(self.theme.quote),
+                size,
+                SERIF,
+                color(self.theme.fg),
                 &[],
-                1.4,
+                line,
                 alt_suffix,
                 (false, false),
             );
-            self.y += h + 6.0 * s;
+            self.y += h;
             return;
         };
         let max_w = (self.width - self.indent).max(40.0);
@@ -10470,8 +10478,11 @@ mod tests {
 
     #[test]
     fn a_display_formula_in_a_cell_is_a_block_in_the_copy() {
-        // Chromium's cell copy: a block formula sits on its own line and
-        // replaces the tab separator that follows it.
+        // Chromium's cell copy, on the tool's documented oracle: the page as
+        // rendered from the document model, BEFORE the KaTeX enhancement
+        // (once KaTeX runs, its MathML annotation and glyph spans duplicate
+        // the formula text in the clipboard). A block formula sits on its
+        // own line and replaces the tab separator that follows it.
         let laid = |md: &str| {
             Engine::new().layout(&Document::parse(md), 788.0, 1.0, None, &Theme::light())
         };

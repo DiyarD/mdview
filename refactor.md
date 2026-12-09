@@ -664,6 +664,12 @@ is a newline while a soft break is a space; HTML whitespace collapses (`white-sp
 images copy their alt attribute verbatim (indexed as a paint-free `IndexOnly` entry that
 highlights the image when selected), including math delimiters and spaces that never collapse.
 
+The oracle is the page as rendered from the document model, **before** the KaTeX/Mermaid
+enhancement: those bundles are presentation-only, and once they run Chromium's clipboard holds
+their DOM fragments (for KaTeX, the MathML annotation *and* the glyph spans both serialize, so a
+formula is copied twice). The native index copies the document text once - the text the model
+contains - and the tool header states this divergence explicitly.
+
 Blink's block separators are not a pure function of the document, so the tool pins the one page
 state they depend on. `TextIterator::ExitNode` emits a block's trailing newline only when
 `ShouldEmitNewlineAfterNode` finds a laid-out node later in the document (`text_iterator.cc`), and

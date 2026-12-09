@@ -315,7 +315,17 @@ async function chromePdf(mdPath, mdText, mdDir, work) {
       const { result } = await tab.send("Runtime.evaluate", {
         returnByValue: true,
         expression: `(() => {
+          const live = [...document.querySelectorAll('.markdown-body img')];
           const body = document.querySelector('.markdown-body').cloneNode(true);
+          // A broken image paints its alt text (Chromium's own PDF shows it),
+          // but innerText omits a replaced element's fallback content: put the
+          // alt back so the prose oracle matches what is painted. Decided from
+          // the live elements - a clone starts loading again and would look
+          // broken for a moment.
+          body.querySelectorAll('img').forEach((n, i) => {
+            const o = live[i];
+            if (o && (!o.complete || !o.naturalWidth)) n.replaceWith(n.alt);
+          });
           body.querySelectorAll('.math, .katex, .katex-display').forEach((n) => n.replaceWith('\\uE000'));
           // A mermaid block that rendered is an SVG; one that failed keeps
           // its source text, which the native side prints as a code block.
