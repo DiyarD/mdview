@@ -1038,6 +1038,10 @@ enum FlatPiece {
 pub struct MathSpan {
     pub range: std::ops::Range<usize>,
     pub style: ratex_types::MathStyle,
+    /// The formula sits inside emphasis. Its TeX source is pushed with no
+    /// style of its own, so a failed formula reads this to inherit the
+    /// surrounding italic (KaTeX's bare `.katex-error` is in the em).
+    pub emphasis: bool,
 }
 
 /// Flattened inline content: plain text plus the style ranges over it.
@@ -1171,6 +1175,7 @@ impl FlatInline {
             .map(|m| MathSpan {
                 range: m.range.start - shift..m.range.end - shift,
                 style: m.style,
+                emphasis: m.emphasis,
             })
             .collect();
         let verbatim = remap_ranges(&self.verbatim, shift, len);
@@ -1206,6 +1211,7 @@ impl FlatInline {
             .map(|m| MathSpan {
                 range: m.range.start - shift..m.range.end - shift,
                 style: m.style,
+                emphasis: m.emphasis,
             })
             .collect();
         let verbatim = remap_ranges(&self.verbatim, shift, len);
@@ -1345,11 +1351,19 @@ impl FlatInline {
                     let start = self.text.len();
                     self.push(&tex, None);
                     if self.text.len() > start {
-                        self.math.push(MathSpan { range: start..self.text.len(), style });
+                        self.math.push(MathSpan {
+                            range: start..self.text.len(),
+                            style,
+                            emphasis: inherited == Some(InlineStyle::Emphasis),
+                        });
                     } else if display {
                         // An empty display formula still breaks the line: keep
                         // a zero-length span so the block splitter sees it.
-                        self.math.push(MathSpan { range: start..start, style });
+                        self.math.push(MathSpan {
+                            range: start..start,
+                            style,
+                            emphasis: inherited == Some(InlineStyle::Emphasis),
+                        });
                     }
                     if display {
                         // The next collapsible space belongs to the block
@@ -2759,12 +2773,7 @@ impl<'a> Cursor<'a> {
                         1.21 * quote_font(self.quote),
                         if self.quote > 0 { 1.6 } else { LINE },
                         false,
-                        self.quote > 0
-                            || flat.styles.iter().any(|st| {
-                                matches!(st.style, InlineStyle::Emphasis)
-                                    && st.range.start <= m.range.start
-                                    && st.range.end >= m.range.end
-                            }),
+                        self.quote > 0 || m.emphasis,
                     );
                 }
                 FlatPiece::Text(piece) => {
