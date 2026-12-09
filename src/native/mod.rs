@@ -749,6 +749,11 @@ impl Engine {
             text_seen: false,
             last_leaf_start: 0,
         };
+        // The last leaf start reached inside each top-level block, recorded
+        // when that block finishes: the final trim anchors on the last
+        // significant block's own leaves, not on blocks after it that emit
+        // nothing.
+        let mut leaf_at_block_end = Vec::with_capacity(document.blocks.len());
         for (index, block) in document.blocks.iter().enumerate() {
             let first_item = cursor.out.items.len();
             let start = cursor.block(block, 0);
@@ -762,6 +767,7 @@ impl Engine {
             }
             let (y0, y1) = if bottom > top { (top, bottom) } else { (start, cursor.y) };
             cursor.out.blocks.push(BlockBox { index, y0, y1 });
+            leaf_at_block_end.push(cursor.last_leaf_start);
         }
         // The trailing margin is dropped: last-child has margin-bottom 0.
         cursor.out.height = cursor.y;
@@ -785,26 +791,19 @@ impl Engine {
             keep -= 1;
         }
         keep = keep.max(cursor.protected_end);
-        // A final container (list, quote, heading, pre) or a replaced
-        // element still reaches its exit node, so the PREVIOUS block's
-        // separator is emitted rather than pending: measured, a document
-        // ending in an empty list item, quote or pre keeps it, while one
-        // ending in an hr, an empty display formula or an empty styled
-        // paragraph does not.
-        let keeps_pending = match document.blocks.last() {
-            Some(
-                Block::List { .. }
-                | Block::BlockQuote { .. }
-                | Block::Heading(_)
-                | Block::CodeBlock(_),
-            ) => true,
-            Some(Block::Paragraph(inlines) | Block::Inline(inlines)) => {
-                inlines.iter().any(|i| matches!(i, Inline::Image(_)))
-            }
-            _ => false,
-        };
-        if keeps_pending {
-            keep = keep.max(cursor.last_leaf_start);
+        // A separator stays only when a later block still reaches its exit
+        // node: scan back past blocks that emit nothing (a void hr, an empty
+        // display formula or whitespace-only styled text) to the first that
+        // does. Measured: `hello\n\n- \n\n---\n` keeps `hello\n\n`, while
+        // `hello\n\n---\n` copies `hello`.
+        let significant = document
+            .blocks
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, block)| exit_decision(block).map(|decides| (i, decides)));
+        if let Some((i, true)) = significant {
+            keep = keep.max(leaf_at_block_end[i]);
         }
         let keep = keep.min(cursor.out.text.len());
         cursor.out.text.truncate(keep);
@@ -1055,6 +1054,8 @@ pub struct MathSpan {
     /// style of its own, so a failed formula reads this to inherit the
     /// surrounding italic (KaTeX's bare `.katex-error` is in the em).
     pub emphasis: bool,
+    /// The formula sits inside strong text (the bare error is bold there).
+    pub strong: bool,
 }
 
 /// Flattened inline content: plain text plus the style ranges over it.
@@ -1189,6 +1190,7 @@ impl FlatInline {
                 range: m.range.start - shift..m.range.end - shift,
                 style: m.style,
                 emphasis: m.emphasis,
+                strong: m.strong,
             })
             .collect();
         let verbatim = remap_ranges(&self.verbatim, shift, len);
@@ -1225,6 +1227,7 @@ impl FlatInline {
                 range: m.range.start - shift..m.range.end - shift,
                 style: m.style,
                 emphasis: m.emphasis,
+                strong: m.strong,
             })
             .collect();
         let verbatim = remap_ranges(&self.verbatim, shift, len);
@@ -1261,18 +1264,29 @@ impl FlatInline {
         accent: [u8; 4],
         footnotes: &std::collections::HashMap<String, usize>,
     ) {
+        // The styles an inline inherits, accumulated: the innermost one
+        // styles the text, but a failed formula's bare error keeps every
+        // enclosing em/strong (nested `<em><strong>` is both italic and
+        // bold in the page).
+        #[derive(Clone, Copy, Default)]
+        struct Ctx {
+            style: Option<InlineStyle>,
+            strong: bool,
+            emphasis: bool,
+        }
+        let inherited = Ctx { style: inherited, ..Ctx::default() };
         // Iterative for the same reason as the model: inline nesting has no
         // depth limit and this runs on untrusted documents.
         enum Job<'a> {
-            Inlines(&'a [Inline], Option<InlineStyle>),
-            Inline(&'a Inline, Option<InlineStyle>),
+            Inlines(&'a [Inline], Ctx),
+            Inline(&'a Inline, Ctx),
             Text(&'a str, Option<InlineStyle>),
             Owned(String, Option<InlineStyle>),
             /// Math: pushed like text, then remembered as a layout box span
             /// with its TeX math style (`$...$` is text style, `$$...$$`
-            /// display style wherever KaTeX renders it) and the style it
+            /// display style wherever KaTeX renders it) and the styles it
             /// inherits (a failed formula's bare error is italic in an em).
-            Math(String, ratex_types::MathStyle, Option<InlineStyle>),
+            Math(String, ratex_types::MathStyle, Ctx),
             LinkEnd(usize, [u8; 4]),
             /// Copy text pushed verbatim (an image's alt attribute).
             Verbatim(String),
@@ -1286,7 +1300,7 @@ impl FlatInline {
                     }
                 }
                 Job::Inline(inline, inherited) => match inline {
-                    Inline::Text(t) => stack.push(Job::Text(t, inherited)),
+                    Inline::Text(t) => stack.push(Job::Text(t, inherited.style)),
                     Inline::Code(t) => stack.push(Job::Text(t, Some(InlineStyle::Code))),
                     // The math span's document text is its TeX source
                     // (without the delimiters), whitespace folded like
@@ -1332,19 +1346,26 @@ impl FlatInline {
                     // renderer; its text contribution is the space that
                     // follows it (measured from Chromium's copy).
                     Inline::TaskListMarker(_) => stack.push(Job::Text(" ", None)),
-                    Inline::Emphasis(c) => {
-                        stack.push(Job::Inlines(c, Some(InlineStyle::Emphasis)))
-                    }
-                    Inline::Strong(c) => stack.push(Job::Inlines(c, Some(InlineStyle::Strong))),
-                    Inline::Strikethrough(c) => {
-                        stack.push(Job::Inlines(c, Some(InlineStyle::Strike)))
-                    }
-                    Inline::Subscript(c) => {
-                        stack.push(Job::Inlines(c, Some(InlineStyle::Subscript)))
-                    }
-                    Inline::Superscript(c) => {
-                        stack.push(Job::Inlines(c, Some(InlineStyle::Superscript)))
-                    }
+                    Inline::Emphasis(c) => stack.push(Job::Inlines(
+                        c,
+                        Ctx { style: Some(InlineStyle::Emphasis), emphasis: true, ..inherited },
+                    )),
+                    Inline::Strong(c) => stack.push(Job::Inlines(
+                        c,
+                        Ctx { style: Some(InlineStyle::Strong), strong: true, ..inherited },
+                    )),
+                    Inline::Strikethrough(c) => stack.push(Job::Inlines(
+                        c,
+                        Ctx { style: Some(InlineStyle::Strike), ..inherited },
+                    )),
+                    Inline::Subscript(c) => stack.push(Job::Inlines(
+                        c,
+                        Ctx { style: Some(InlineStyle::Subscript), ..inherited },
+                    )),
+                    Inline::Superscript(c) => stack.push(Job::Inlines(
+                        c,
+                        Ctx { style: Some(InlineStyle::Superscript), ..inherited },
+                    )),
                     Inline::Link(link) => {
                         stack.push(Job::LinkEnd(self.text.len(), accent));
                         stack.push(Job::Inlines(&link.content, inherited));
@@ -1367,7 +1388,8 @@ impl FlatInline {
                     // hugging it collapses away, as in Chromium's copy and on
                     // screen, so the index keeps no space around the block.
                     let display = style == ratex_types::MathStyle::Display;
-                    let emphasis = inherited == Some(InlineStyle::Emphasis);
+                    let emphasis = inherited.emphasis;
+                    let strong = inherited.strong;
                     if display && self.text.ends_with(' ') {
                         self.text.pop();
                     }
@@ -1378,11 +1400,12 @@ impl FlatInline {
                             range: start..self.text.len(),
                             style,
                             emphasis,
+                            strong,
                         });
                     } else if display {
                         // An empty display formula still breaks the line: keep
                         // a zero-length span so the block splitter sees it.
-                        self.math.push(MathSpan { range: start..start, style, emphasis });
+                        self.math.push(MathSpan { range: start..start, style, emphasis, strong });
                     }
                     if display {
                         // The next collapsible space belongs to the block
@@ -2791,7 +2814,7 @@ impl<'a> Cursor<'a> {
                         margin,
                         1.21 * quote_font(self.quote),
                         if self.quote > 0 { 1.6 } else { LINE },
-                        false,
+                        m.strong,
                         self.quote > 0 || m.emphasis,
                     );
                 }
@@ -3567,7 +3590,10 @@ impl<'a> Cursor<'a> {
                             // font-weight:600 }).
                             let display = if header { tex.to_uppercase() } else { tex.to_string() };
                             let styles = if header {
-                                vec![StyleRun::new(0..display.len(), InlineStyle::Strong)]
+                                // `th{font-weight:600;letter-spacing:.07em}`:
+                                // the bare error inherits the header style,
+                                // not a generic strong.
+                                vec![StyleRun::new(0..display.len(), InlineStyle::TableHeader)]
                             } else {
                                 Vec::new()
                             };
@@ -3901,6 +3927,76 @@ fn is_mermaid(code: &CodeBlock) -> bool {
             .next()
             .is_some_and(|word| word.starts_with("mermaid"))
     })
+}
+
+/// Whether any inline in the tree paints something: a non-space character, a
+/// formula with source, a replaced element (an image, even with empty alt), a
+/// footnote mark, or a hard break. Iterative: inline nesting has no depth
+/// limit and this runs on untrusted documents.
+fn inlines_produce_content(inlines: &[Inline]) -> bool {
+    let mut stack: Vec<&Inline> = inlines.iter().collect();
+    while let Some(inline) = stack.pop() {
+        match inline {
+            Inline::Text(t) if !t.trim().is_empty() => return true,
+            Inline::Code(_) | Inline::Image(_) | Inline::FootnoteReference(_)
+            | Inline::TaskListMarker(_) | Inline::HardBreak => return true,
+            Inline::InlineMath(t) | Inline::DisplayMath(t) if !t.trim().is_empty() => return true,
+            Inline::Html(h) | Inline::InlineHtml(h)
+                if !crate::sanitize::raw_text(h).trim().is_empty() =>
+            {
+                return true
+            }
+            Inline::Link(link) => stack.extend(link.content.iter()),
+            Inline::Emphasis(c)
+            | Inline::Strong(c)
+            | Inline::Strikethrough(c)
+            | Inline::Subscript(c)
+            | Inline::Superscript(c) => stack.extend(c.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the tree contains an image: a replaced element reaches its exit
+/// node even with empty alt text. Iterative for the same reason.
+fn inlines_contain_image(inlines: &[Inline]) -> bool {
+    let mut stack: Vec<&Inline> = inlines.iter().collect();
+    while let Some(inline) = stack.pop() {
+        match inline {
+            Inline::Image(_) => return true,
+            Inline::Link(link) => stack.extend(link.content.iter()),
+            Inline::Emphasis(c)
+            | Inline::Strong(c)
+            | Inline::Strikethrough(c)
+            | Inline::Subscript(c)
+            | Inline::Superscript(c) => stack.extend(c.iter()),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a block still emits an exit newline, which makes the previous
+/// block's separator non-pending. `None` means the block emits nothing at all
+/// (a void hr, an empty paragraph or display formula, whitespace-only styled
+/// text): the scan continues to the block before it.
+fn exit_decision(block: &Block) -> Option<bool> {
+    match block {
+        Block::Rule => None,
+        Block::Paragraph(inlines) | Block::Inline(inlines) => {
+            inlines_produce_content(inlines).then(|| inlines_contain_image(inlines))
+        }
+        // Containers, pre and headings reach their exit node even when empty
+        // (measured: an empty final list item, quote, heading or pre keeps
+        // the previous separator).
+        Block::List { .. }
+        | Block::BlockQuote { .. }
+        | Block::Heading(_)
+        | Block::CodeBlock(_)
+        | Block::Table(_) => Some(true),
+        _ => Some(false),
+    }
 }
 
 /* ================================ painting =============================== */
@@ -10854,6 +10950,31 @@ mod tests {
         // A final empty pre keeps the paragraph separator, dropping only its
         // own pending exit.
         assert_eq!(laid("para\n\n```\n```\n").text, "para\n\n");
+        // An intermediate empty container emits the separator even when a
+        // final hr follows (the hr itself emits nothing).
+        assert_eq!(laid("hello\n\n- \n\n---\n").text, "hello\n\n");
+        assert_eq!(laid("hello\n\n- \n\n** **\n").text, "hello\n\n");
+    }
+
+    #[test]
+    fn math_spans_carry_the_enclosing_emphasis_and_strong() {
+        // The error path reads this context: nested em/strong is both italic
+        // and bold in the page, so neither may overwrite the other.
+        let flat = |md: &str| {
+            let doc = Document::parse(md);
+            let Block::Paragraph(inlines) = &doc.blocks[0] else {
+                panic!("expected a paragraph");
+            };
+            FlatInline::from_inlines(inlines, [0, 0, 0, 255], &Default::default())
+        };
+        let em = flat("*em $$x$$*\n");
+        assert_eq!(em.math.len(), 1);
+        assert!(em.math[0].emphasis && !em.math[0].strong);
+        let nested = flat("*em **$$x$$***\n");
+        assert_eq!(nested.math.len(), 1);
+        assert!(nested.math[0].emphasis && nested.math[0].strong);
+        let strong = flat("**$$x$$**\n");
+        assert!(strong.math[0].strong && !strong.math[0].emphasis);
     }
 
     #[test]
