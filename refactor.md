@@ -615,7 +615,7 @@ cache boundedness, image placement/scaling/alt fallback/painting, and the 2x-DPI
 compares per-block extents: on `docs/demo/field-notes.md` the median height error is **0 %**, total
 height is within **0.0 %** (5584 vs 5582 px), max start drift is **7 px** (0.1 % of the document),
 and the worst block is **2 %**. Every block is compared, media included; an analysed divergence is
-pinned by index with a signed bound and a cause (the four fixtures pin Mermaid vs Merman and KaTeX
+pinned by index with a signed bound and a cause (the five fixtures pin Mermaid vs Merman and KaTeX
 vs RaTeX metrics and two line-breaking policy differences), so a regression or a new divergence
 fails. The tool fails on a block displaced by more than max(16 px, 0.4 % of the document), a median
 height error over 2 %, any unpinned block off by 5 %, or a total height error over 5 %. Budget,
@@ -686,11 +686,14 @@ row before its end-of-range guard, so the clipboard keeps them (a table at the e
 row terminator, and an empty display formula in the last cell copies its line break even with the
 TOC hidden). A paragraph that contains only an image copies a single newline until real text
 appears anywhere in the document, because `ExitNode` is gated on `last_text_node_` and alt text is
-emitted as the element, not as a text node. One measured quirk is documented rather than
-reproduced: when the document's last block ends in `<br>`, Chromium stops at `past_end_node_`
-before handling the final break and copies one newline fewer than the index; no corpus fixture
-ends in a break. The tool compares every fixture the same way - field-notes (which has display
-math and a Mermaid fence) and the media corpus included - so any real difference still fails.
+emitted as the element, not as a text node. When the document's last block ends in text that
+carries its own newlines, Chromium stops at `past_end_node_` before handling the last one and
+copies one newline fewer: n final hard breaks copy n-1 newlines, and a code block whose final line
+is blank copies its text node minus that last newline (the pre's newlines are run content, not
+separators). `tools/parity/corpus.md` ends in two breaks and the copy tool covers a fence ending
+in a blank line, so the rule stays measured rather than assumed. The tool compares every fixture
+the same way - field-notes (which has display math and a Mermaid fence) and the media corpus
+included - so any real difference still fails.
 
 Still open for the Phase 5 exit: keyboard caret movement, the native annotation store wiring, and
 the documented word-selection edge cases (shift+double-click after a click, shift+click after a
@@ -799,7 +802,8 @@ non-empty formula on its own line ("a\nc\nb"). The heading line keeps a measured
 `.base` line box is 31.22 px at h3, 38.94 at h2 and 50.92 at h1 for short formulas - Blink takes
 the max ascent from KaTeX_Main's root box and the max descent from KaTeX_Math's italic box - while
 1.2em is 29.23, 35.94 and 47.92 there; RaTeX's box is the formula's glyph extent (28.39 px for
-E=mc^2), so the inline box has no floor and the difference is pinned in corpus #9. The glyphs are
+E=mc^2), so the inline box has no floor and the difference is pinned in corpus #9 (h3) and in
+`tools/parity/h1-math.md` for h1. The glyphs are
 the same size: the difference is the engines' font metrics. The copy index
 keeps the TeX source, and the offset mapping between layout text and index (in both directions)
 drives the caret, hit-testing, selection and the PDF's glyph-to-text mapping: clicking anywhere on
@@ -873,7 +877,7 @@ block-height deltas (pin 18 pt on field-notes, measured 17.4; 8 pt where measure
 single word over 30 pt or any word pair over 500 pt apart on the same page fails. Emoji words are
 the one documented exception to the top-edge check: poppler computes their box top from the Type 3
 bitmap font's 63 pt bbox while both PDFs paint them on the line (PyMuPDF extracts both within 1 pt
-of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **244 native**,
+of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **249 native**,
 **111 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)

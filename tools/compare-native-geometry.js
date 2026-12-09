@@ -44,6 +44,22 @@ const PINNED = {
         "host-dependent Mermaid measurement as a documented Merman delta.",
     },
   ],
+  "h1-math.md": [
+    {
+      index: 0,
+      lo: -0.20,
+      hi: -0.16,
+      cause:
+        "a heading containing inline math at h1: the same KaTeX `.base` " +
+        "line-box class as corpus #9. Blink's line box takes the max ascent from " +
+        "KaTeX_Main's root box and the max descent from KaTeX_Math's italic box " +
+        "(50.92 px at h1 for a short formula), while RaTeX's inline box is the " +
+        "formula's glyph extent - the heading strut (40.26 px) still exceeds it - " +
+        "so the heading line is ~11 px shorter (web 63, native 52). The glyphs are " +
+        "drawn at the same size; the difference is the engines' font metrics, not " +
+        "a layout rule.",
+    },
+  ],
   "prose.md": [
     {
       index: 54,

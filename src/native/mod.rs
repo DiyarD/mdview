@@ -189,10 +189,6 @@ pub struct PlacedText {
     /// Inline math boxes in this run, in text order. The layout's text has
     /// one U+FFFC for each where the index has the TeX source.
     pub math: Vec<InlineMathBox>,
-    /// Trailing newlines in this run's own source (a final hard break, math
-    /// annotation text). Blink drops exactly one trailing newline at the
-    /// document end, so the last run keeps all but one of these.
-    pub tail_newlines: usize,
 }
 
 impl PlacedText {
@@ -768,40 +764,36 @@ impl Engine {
         }
         // The trailing margin is dropped: last-child has margin-bottom 0.
         cursor.out.height = cursor.y;
-        // Separators trail the last block too; a selection to the document
-        // end must not carry them (measured: Chromium copies no trailing
-        // newline after the last block's own exit is suppressed). A newline
-        // emitted inside a table row is different: Chromium exits the row
-        // and cell blocks before its end-of-range guard, so the clipboard
-        // keeps it (measured after a table, and after an empty display
-        // formula in a cell). A run may own trailing newlines of its own
-        // source (math copied from its annotation), so only unowned ones are
-        // trimmed.
+        // Blink never emits the last block's exit newline: exactly one
+        // trailing newline is dropped. The index's own separators are all
+        // trimmed; a newline owned by a run (a hard break, a code block's
+        // final line, math annotation text) is kept except that last one.
+        // A newline emitted inside a table row is different: Chromium exits
+        // the row and cell blocks before its end-of-range guard, so the
+        // clipboard keeps it (measured after a table, and after an empty
+        // display formula in a cell - see `protected_end`).
         let mut keep = cursor.out.text.trim_end_matches('\n').len();
-        keep = keep.max(cursor.protected_end);
-        // Blink drops exactly ONE trailing newline (the last block's pending
-        // exit); everything before it stays. A run whose own source ends in
-        // newlines - a final hard break, math annotation text - therefore
-        // keeps all but one of them.
-        let mut tail = 0;
         for item in &cursor.out.items {
             match item {
-                Placed::Text(t) if !t.range.is_empty() => {
-                    keep = keep.max(t.range.end - t.tail_newlines);
-                    tail = t.tail_newlines;
-                }
+                Placed::Text(t) if !t.range.is_empty() => keep = keep.max(t.range.end),
                 Placed::IndexOnly(i) => keep = keep.max(i.range.end),
                 _ => {}
             }
         }
-        keep = (keep + tail.saturating_sub(1)).min(cursor.out.text.len());
+        if cursor.out.text[..keep].ends_with('\n') {
+            keep -= 1;
+        }
+        keep = keep.max(cursor.protected_end).min(cursor.out.text.len());
         cursor.out.text.truncate(keep);
         // A run whose trailing separator was trimmed must not point past the
         // index: selection, hit testing and the PDF text map all slice it.
+        // Clamp the end first, then the start, so a range can never invert.
         for item in &mut cursor.out.items {
             if let Placed::Text(t) = item {
-                if t.range.end > keep {
-                    t.range.end = keep;
+                let end = t.range.end.min(keep);
+                let start = t.range.start.min(end);
+                if end != t.range.end {
+                    t.range = start..end;
                     t.suffix_len = 0;
                 }
             }
@@ -2224,7 +2216,6 @@ impl<'a> Cursor<'a> {
             suffix_len: suffix.len(),
             paint_text: None,
             math,
-            tail_newlines: source.len() - source.trim_end_matches('\n').len(),
         }));
     }
 
@@ -2256,7 +2247,6 @@ impl<'a> Cursor<'a> {
             suffix_len: 0,
             paint_text: Some(text.to_string()),
             math: Vec::new(),
-            tail_newlines: 0,
         }));
     }
 
@@ -2366,9 +2356,14 @@ impl<'a> Cursor<'a> {
                 let text = code.chunks.concat();
                 let mut layouts = Vec::new();
                 let mut total = 0.0f32;
-                for line in text.lines() {
+                // `split_inclusive` keeps each line's own newline in the copy
+                // source: the pre's text node contains them verbatim, so they
+                // are run content, not block separators (the last one is the
+                // pending exit Blink drops at the document end).
+                for line in text.split_inclusive('\n') {
+                    let bare = line.trim_end_matches('\n');
                     let layout = self.text_layout(
-                        line,
+                        bare,
                         width - (pad_x + abs) * 2.0,
                         quote_font(self.quote) * 0.84,
                         MONO,
@@ -2386,7 +2381,10 @@ impl<'a> Cursor<'a> {
                 let mut inner_y = self.y + pad + abs;
                 for (line, layout) in layouts {
                     let lh = layout.height();
-                    self.text_item(left + abs + pad_x, inner_y, layout, &line);
+                    // The line's own newline is its copy separator; only a
+                    // final line without one needs the block's.
+                    let suffix = if line.ends_with('\n') { "" } else { "\n" };
+                    self.text_item_with(left + abs + pad_x, inner_y, layout, &line, suffix);
                     inner_y += lh;
                 }
                 self.y += h;
@@ -2520,7 +2518,15 @@ impl<'a> Cursor<'a> {
                 // inside the `overflow-x:auto` math span: its margins are
                 // part of the block and never collapse out of it.
                 let margin = quote_font(self.quote) * s;
-                self.display_math(text, "\n", margin, 1.21 * quote_font(self.quote));
+                self.display_math(
+                    text,
+                    "\n",
+                    margin,
+                    1.21 * quote_font(self.quote),
+                    if self.quote > 0 { 1.6 } else { LINE },
+                    false,
+                    self.quote > 0,
+                );
             }
         }
         // Collapse this block's bottom margin with anything its children left.
@@ -2545,6 +2551,9 @@ impl<'a> Cursor<'a> {
                 if para { "\n\n" } else { "\n" },
                 margin,
                 1.21 * quote_font(self.quote),
+                if self.quote > 0 { 1.6 } else { LINE },
+                false,
+                self.quote > 0,
             );
             return;
         }
@@ -2608,7 +2617,15 @@ impl<'a> Cursor<'a> {
                     let Inline::DisplayMath(text) = &inlines[*start] else { continue };
                     let margin = quote_font(self.quote) * s;
                     let suffix = if last { if para { "\n\n" } else { "\n" } } else { "\n" };
-                    self.display_math(text, suffix, margin, 1.21 * quote_font(self.quote));
+                    self.display_math(
+                        text,
+                        suffix,
+                        margin,
+                        1.21 * quote_font(self.quote),
+                        if self.quote > 0 { 1.6 } else { LINE },
+                        false,
+                        self.quote > 0,
+                    );
                 }
                 Kind::Text => {
                     if start < &end {
@@ -2688,7 +2705,20 @@ impl<'a> Cursor<'a> {
                 FlatPiece::Math(m) => {
                     let tex = &flat.text[m.range.clone()];
                     let margin = quote_font(self.quote) * self.scale;
-                    self.display_math(tex, suffix, margin, 1.21 * quote_font(self.quote));
+                    self.display_math(
+                        tex,
+                        suffix,
+                        margin,
+                        1.21 * quote_font(self.quote),
+                        if self.quote > 0 { 1.6 } else { LINE },
+                        false,
+                        self.quote > 0
+                            || flat.styles.iter().any(|st| {
+                                matches!(st.style, InlineStyle::Emphasis)
+                                    && st.range.start <= m.range.start
+                                    && st.range.end >= m.range.end
+                            }),
+                    );
                 }
                 FlatPiece::Text(piece) => {
                     let mut styles = piece.styles.clone();
@@ -2846,7 +2876,7 @@ impl<'a> Cursor<'a> {
                 FlatPiece::Math(m) => {
                     let tex = &flat.text[m.range.clone()];
                     let margin = size * s;
-                    self.display_math(tex, "\n", margin, 1.21 * size);
+                    self.display_math(tex, "\n", margin, 1.21 * size, 1.22, true, false);
                 }
                 FlatPiece::Text(piece) => {
                     let mut styles = piece.styles.clone();
@@ -2931,7 +2961,19 @@ impl<'a> Cursor<'a> {
     /// cannot render leaves a placeholder box: its TeX source stays in the
     /// copy index (a browser still copies the source text), while the
     /// placeholder's label is paint-only.
-    fn display_math(&mut self, tex: &str, suffix: &str, margin: f32, font_size: f32) {
+    /// `line`, `strong` and `italic` are the surrounding text's context: a
+    /// failed formula is ordinary text (KaTeX's error span inherits them).
+    #[allow(clippy::too_many_arguments)]
+    fn display_math(
+        &mut self,
+        tex: &str,
+        suffix: &str,
+        margin: f32,
+        font_size: f32,
+        line: f32,
+        strong: bool,
+        italic: bool,
+    ) {
         // A display formula is a block: it starts on its own line in the copy
         // index even when the preceding content left no line break (an
         // image's alt text), and a collapsible space hugging it collapses
@@ -2961,7 +3003,13 @@ impl<'a> Cursor<'a> {
             // `.math-display` margins 0). `font_size` is 1.21em of the
             // inherited size.
             let flat = FlatInline { text: math_copy_text(tex), ..Default::default() };
-            let line = if self.quote > 0 { 1.6 } else { LINE };
+            let mut styles = Vec::new();
+            if strong {
+                styles.push(StyleRun::new(0..flat.text.len(), InlineStyle::Strong));
+            }
+            if italic {
+                styles.push(StyleRun::new(0..flat.text.len(), InlineStyle::Emphasis));
+            }
             let h = self.text_flat(
                 &flat,
                 self.indent,
@@ -2969,7 +3017,7 @@ impl<'a> Cursor<'a> {
                 font_size / 1.21,
                 SERIF,
                 color([204, 0, 0]),
-                &[],
+                &styles,
                 line,
                 suffix,
                 (false, false),
@@ -3379,7 +3427,7 @@ impl<'a> Cursor<'a> {
                                 tex,
                                 avail,
                                 size,
-                                SERIF,
+                                SANS,
                                 color([204, 0, 0]),
                                 &[],
                                 line,
@@ -5843,7 +5891,6 @@ impl NativeView {
             suffix_len: 0,
             paint_text: None,
             math: Vec::new(),
-            tail_newlines: 0,
         };
         paint_text(out, &placed, 0.0, &mut self.cache, Some((area0, area1)));
         if !find.query.is_empty() {
@@ -5869,8 +5916,7 @@ impl NativeView {
                 suffix_len: 0,
                 paint_text: None,
                 math: Vec::new(),
-                tail_newlines: 0,
-            };
+                };
             paint_text(out, &placed, 0.0, &mut self.cache, None);
         }
     }
@@ -6090,7 +6136,6 @@ fn paint_tabs(
             suffix_len: 0,
             paint_text: None,
             math: Vec::new(),
-            tail_newlines: 0,
         };
         paint_text(out, &placed, 0.0, cache, Some((text_x, x + card_w - close_w - pad)));
         // Close box: a small ×.
@@ -6165,7 +6210,6 @@ fn paint_tabs(
             suffix_len: 0,
             paint_text: None,
             math: Vec::new(),
-            tail_newlines: 0,
         };
         paint_text(out, &placed, 0.0, cache, None);
     }
@@ -7626,7 +7670,13 @@ mod tests {
                             );
                             continue;
                         }
-                        assert_eq!(t.range.len(), t.layout.text_len(), "range {:?}", t.range);
+                        // A code line's source carries its own line break,
+                        // which has no glyph to paint: the run may own one
+                        // trailing '\n' beyond its painted text.
+                        let owns = t.range.len() == t.layout.text_len()
+                            || (t.range.len() == t.layout.text_len() + 1
+                                && laid.text[t.range.clone()].ends_with('\n'));
+                        assert!(owns, "range {:?}", t.range);
                         t.range.clone()
                     }
                     Placed::IndexOnly(i) => i.range.clone(),
@@ -9760,14 +9810,15 @@ mod tests {
         }
 
         // An empty item at the very end: the marker sits on the separator
-        // the index trims, and a caret must never land past the text.
+        // the index trims. Its range is clamped to the index, and a caret
+        // must never land past the text.
         let mut view = NativeView::new("- one\n- \n", String::new(), (250, 247, 241, 255));
         view.resize(800, 600);
         view.layout();
         let markers = marker_clicks(&view);
         let (x, y, boundary) = *markers.last().unwrap();
         let len = view.laid.as_ref().unwrap().text.len();
-        assert!(boundary > len, "the final marker really is past the trimmed index");
+        assert_eq!(boundary, len, "the final marker is clamped to the trimmed index");
         assert_eq!(view.position_at(x, y), Some(len), "caret past the index end");
     }
 
@@ -10620,6 +10671,55 @@ mod tests {
         assert_eq!(laid("some text<br>\n").text, "some text");
         assert_eq!(laid("some text<br><br>\n").text, "some text\n");
         assert_eq!(laid("some text\n").text, "some text");
+    }
+
+    #[test]
+    fn a_code_block_ending_in_a_blank_line_keeps_its_text_node_minus_one() {
+        // The pre's text node contains the source newlines verbatim ("code
+        // line\n\n" is Chromium's own textContent) and the last is Blink's
+        // pending exit: the clipboard has one fewer (measured: web copies
+        // "paragraph\n\ncode line\n").
+        let laid = |md: &str| {
+            Engine::new().layout(&Document::parse(md), 788.0, 1.0, None, &Theme::light())
+        };
+        assert_eq!(
+            laid("paragraph\n\n```\ncode line\n\n```\n").text,
+            "paragraph\n\ncode line\n"
+        );
+        assert_eq!(
+            laid("paragraph\n\n```\ncode line\n```\n").text,
+            "paragraph\n\ncode line"
+        );
+    }
+
+    #[test]
+    fn every_run_stays_inside_the_copy_index() {
+        // Selection, hit testing and the PDF text map slice `text[range]`:
+        // the final trim must never leave a run pointing past the index or
+        // inverted (it aborted the PDF export when it did).
+        let docs = [
+            "paragraph\n\n```\ncode line\n\n```\n",
+            "some text<br><br>\n",
+            "- one\n- two\n",
+            "| h |\n|---|\n| c |\n",
+            "$$\n\\frac{1}{2}\n$$\n",
+            "a ![](pixel.png) b\n",
+        ];
+        for md in docs {
+            let laid =
+                Engine::new().layout(&Document::parse(md), 788.0, 1.0, None, &Theme::light());
+            for item in &laid.items {
+                if let Placed::Text(t) = item {
+                    assert!(
+                        t.range.start <= t.range.end && t.range.end <= laid.text.len(),
+                        "{:?}: run {:?} outside the {}-byte index",
+                        md,
+                        t.range,
+                        laid.text.len()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
