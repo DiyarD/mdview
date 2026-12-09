@@ -1396,6 +1396,19 @@ impl FlatInline {
                     let start = self.text.len();
                     self.push(&tex, None);
                     if self.text.len() > start {
+                        // A formula that cannot render keeps its TeX source as
+                        // plain text: it inherits the surrounding em/strong
+                        // (the page's bare `.katex-error` does). A rendered one
+                        // becomes an object character that inherits the same
+                        // style harmlessly.
+                        if inherited.emphasis {
+                            self.styles
+                                .push(StyleRun::new(start..self.text.len(), InlineStyle::Emphasis));
+                        }
+                        if inherited.strong {
+                            self.styles
+                                .push(StyleRun::new(start..self.text.len(), InlineStyle::Strong));
+                        }
                         self.math.push(MathSpan {
                             range: start..self.text.len(),
                             style,
@@ -3984,6 +3997,13 @@ fn inlines_contain_image(inlines: &[Inline]) -> bool {
 fn exit_decision(block: &Block) -> Option<bool> {
     match block {
         Block::Rule => None,
+        Block::MetadataBlock { .. } => None,
+        Block::HtmlBlock(html) => {
+            // A comment or doctype leaves no node and no text: it emits
+            // nothing, like a void element.
+            (!crate::sanitize::raw_text(html).trim().is_empty()).then_some(false)
+        }
+        Block::DisplayMath(tex) => (!tex.trim().is_empty()).then_some(false),
         Block::Paragraph(inlines) | Block::Inline(inlines) => {
             inlines_produce_content(inlines).then(|| inlines_contain_image(inlines))
         }
@@ -10975,6 +10995,47 @@ mod tests {
         assert!(nested.math[0].emphasis && nested.math[0].strong);
         let strong = flat("**$$x$$**\n");
         assert!(strong.math[0].strong && !strong.math[0].emphasis);
+        // The outer style must survive the inner one in both orders.
+        let reversed = flat("**strong *$$x$$***\n");
+        assert_eq!(reversed.math.len(), 1);
+        assert!(reversed.math[0].emphasis && reversed.math[0].strong);
+    }
+
+    #[test]
+    fn a_failed_formula_paints_the_inherited_font() {
+        // End to end: the laid-out run's resolved font attributes, not just
+        // the intermediate flags. KaTeX's bare `.katex-error` is italic in an
+        // em and bold in a strong (nested: both).
+        let attrs = |md: &str| {
+            let laid =
+                Engine::new().layout(&Document::parse(md), 788.0, 1.0, None, &Theme::light());
+            let mut out = Vec::new();
+            for item in &laid.items {
+                let Placed::Text(t) = item else { continue };
+                for line in t.layout.lines() {
+                    for run in line.runs() {
+                        let a = run.font_attrs();
+                        out.push((a.style, a.weight));
+                    }
+                }
+            }
+            out
+        };
+        let italic = |v: &Vec<(parley::style::FontStyle, parley::style::FontWeight)>| {
+            v.iter().any(|(s, _)| *s == parley::style::FontStyle::Italic)
+        };
+        let bold = |v: &Vec<(parley::style::FontStyle, parley::style::FontWeight)>| {
+            v.iter().any(|(_, w)| *w != parley::style::FontWeight::NORMAL)
+        };
+        let em = attrs(concat!("*$$", r"\begin{matrix} a & b", "$$*\n"));
+        assert!(italic(&em) && !bold(&em), "{em:?}");
+        let nested = attrs(concat!("*em **$$", r"\begin{matrix} a & b", "$$***\n"));
+        assert!(italic(&nested) && bold(&nested), "{nested:?}");
+        // Inline (single-$) failures keep their source too.
+        let inline = attrs("*em $\\frac$*\n");
+        assert!(italic(&inline), "{inline:?}");
+        let inline_strong = attrs("**strong $\\frac$**\n");
+        assert!(bold(&inline_strong), "{inline_strong:?}");
     }
 
     #[test]

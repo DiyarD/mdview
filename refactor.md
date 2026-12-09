@@ -691,13 +691,14 @@ carries its own newlines, Chromium stops at `past_end_node_` before handling the
 copies one newline fewer: n final hard breaks copy n-1 newlines, and a code block whose final line
 is blank copies its text node minus that last newline (the pre's newlines are run content, not
 separators). A separator stays only when a later block still reaches its exit node: scanning back
-from the end, blocks that emit nothing at all (a void hr, an empty display formula, whitespace-only
-styled text) are skipped, and the first block that does emit decides. Containers, pre, headings and
-replaced elements keep the previous separator (measured: `- one\n- \n` copies `one\n`, and
-`para\n\n```\n```\n` keeps `para\n\n`), while a document whose last emitting block is ordinary text
-trims it (`hello\n\n---\n` copies `hello`). The copy gate runs `tools/parity/corpus.md`,
-`tools/parity/code-blank.md` (a fence ending in a blank line) and `tools/parity/endings.md`, so the
-rules stay measured rather than assumed. The tool compares every fixture
+from the end, blocks that emit nothing at all (a void hr, a text-less HTML block, an empty display
+formula, whitespace-only styled text) are skipped, and the first block that does emit decides.
+Containers, pre, headings and replaced elements keep the previous separator (measured:
+`- one\n- \n` copies `one\n`, and `para\n\n```\n```\n` keeps `para\n\n`), while a document whose
+last emitting block is ordinary text trims it (`hello\n\n---\n` copies `hello`). The copy gate runs
+`tools/parity/corpus.md`, `tools/parity/code-blank.md` (a fence ending in a blank line) and
+`tools/parity/endings.md`, so the rules stay measured rather than assumed. The tool compares every
+fixture
 the same way - field-notes (which has display math and a Mermaid fence) and the media corpus
 included - so any real difference still fails.
 
@@ -883,8 +884,8 @@ block-height deltas (pin 18 pt on field-notes, measured 17.4; 8 pt where measure
 single word over 30 pt or any word pair over 500 pt apart on the same page fails. Emoji words are
 the one documented exception to the top-edge check: poppler computes their box top from the Type 3
 bitmap font's 63 pt bbox while both PDFs paint them on the line (PyMuPDF extracts both within 1 pt
-of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **251 native**,
-**111 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
+of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **253 native**,
+**112 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)
 - Swap the default; keep the old path behind `--webview` for one release; delete `wry`/`tao`, CM6, and

@@ -2562,6 +2562,10 @@ fn build_html(initial: &InitialDoc) -> String {
     let template = include_str!("../frontend/index.html");
     let init_json = serde_json::to_string(&json!({ "name": initial.name, "text": initial.text, "base": initial.base, "source": initial.source }))
         .unwrap_or_else(|_| "{\"name\":\"\",\"text\":\"\",\"base\":\"\"}".into());
+    // The JSON is embedded in an inline <script>: a document containing
+    // "</script>" must not close it. '<' is escaped as \u003c, which parses
+    // back to the same string.
+    let init_json = init_json.replace('<', "\\u003c");
     template
         .replacen("__MDVIEW_INITIAL_JSON__", &init_json, 1)
         .replacen("__MDVIEW_PREFS_JSON__", &load_prefs_json(), 1)
@@ -2748,6 +2752,22 @@ mod tests {
         for p in ["C:\\docs\\a.pdf", "C:\\docs\\a.mp4", "C:\\docs\\a.png", "C:\\docs\\a.md"] {
             assert!(!is_launchable_path(p), "must stay openable: {p}");
         }
+    }
+
+    #[test]
+    fn a_document_cannot_close_the_initial_json_script() {
+        // The initial document JSON is embedded in an inline <script>: a
+        // "</script>" in the document text would end it early and break the
+        // whole page. '<' is escaped as \u003c, the same JSON string after
+        // parsing.
+        let html = build_html(&InitialDoc {
+            name: "x".into(),
+            text: "before</script><b>after</b>".into(),
+            base: String::new(),
+            source: String::new(),
+        });
+        assert!(!html.contains("</script><b>after"), "raw document text reached the page");
+        assert!(html.contains("\\u003c/script"), "the '<' is not escaped");
     }
 
     #[test]
