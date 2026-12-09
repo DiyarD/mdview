@@ -20,7 +20,13 @@
 // a deliberate divergence from the clipboard after enhancement, not a claim
 // that the enhanced clipboard equals this one.
 //
-// Any difference is printed as a context window around the first mismatch.
+// Any difference is printed region by region (a line LCS, so nothing hides
+// behind an earlier mismatch): the comparison is exact, character for
+// character, including blank lines. `MDVIEW_COPY_DUMP=1` keeps both normalized
+// strings in a temp directory. The page's TOC pill is pinned visible (see the
+// note at the copy step): it is page chrome, and Blink's block-separator
+// emission depends on whether any laid-out node follows the content, so its
+// visibility must not decide the oracle text.
 
 const { execFileSync } = require("child_process");
 const fs = require("fs");
@@ -93,15 +99,30 @@ async function main() {
   });
   await tab.send("Page.bringToFront");
   await tab.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  // Pin the page chrome to its fully laid-out state. Blink's TextIterator
+  // decides whether to emit a block's trailing newline with a forward walk
+  // over the whole document (ShouldEmitNewlineAfterNode in
+  // text_iterator.cc): if no laid-out node follows the block, the newline is
+  // dropped. The app's blocks are wrapped in .md-block{display:contents},
+  // which the walk skips, so the TOC pill is the only laid-out node after the
+  // content, and hiding it silently drops every paragraph blank line and the
+  // final block newline. The pill is page chrome; its visibility must not
+  // decide the oracle text, so it is forced visible for both copies. This is
+  // the state the app shows for any scrollable document with two headings.
+  // Pinned in the same task as the selection so no pending rAF can re-hide it.
   await tab.send("Runtime.evaluate", {
     expression: `(() => {
+      const t = document.getElementById('toc');
+      t.hidden = false;
       const el = document.querySelector('.markdown-body');
       const r = document.createRange();
       r.selectNodeContents(el);
       const s = getSelection();
       s.removeAllRanges();
       s.addRange(r);
+      return t.getBoundingClientRect().height;
     })()`,
+    returnByValue: true,
   });
   // A fixed sleep can read the PREVIOUS clipboard contents, which would make
   // this tool compare stale text. Write a unique sentinel, then poll until
@@ -148,23 +169,19 @@ async function main() {
   );
   const native = fs.readFileSync(nativeFile, "utf8");
 
-  // 4. Compare: the clipboard holds CRLF on Windows; the index is LF.
+  // 4. Compare exactly: the clipboard holds CRLF on Windows; the index is LF.
   const norm = (s) => s.replace(/\r\n/g, "\n");
   const a = norm(web);
   const b = norm(native);
-  // Blank-line runs are the one thing Chromium does not serialize
-  // consistently: Blink's TextIterator emits block newlines from layout-state
-  // internals its own source marks as wrong (FIXMEs in text_iterator.cc), while
-  // the HTML innerText algorithm it cites mandates two line breaks after a <p>
-  // -- which is what the index does. The number of blank lines is therefore
-  // normalized (and reported), but every line of text, its order and every tab
-  // must still match exactly.
+  if (process.env.MDVIEW_COPY_DUMP) {
+    const dump = fs.mkdtempSync(path.join(os.tmpdir(), "mdview-copy-dump-"));
+    fs.writeFileSync(path.join(dump, "web.txt"), a);
+    fs.writeFileSync(path.join(dump, "native.txt"), b);
+    console.log(`dumped ${dump}`);
+  }
   const blanks = (s) => s.split("\n").filter((l) => l === "").length;
-  const collapse = (s) => s.replace(/\n{2,}/g, "\n");
-  if (collapse(a) === collapse(b)) {
-    console.log(
-      `PASS  copy text parity (${collapse(a).length} chars); blank lines differ: web ${blanks(a)}, native ${blanks(b)}`
-    );
+  if (a === b) {
+    console.log(`PASS  copy text parity (${a.length} chars, ${blanks(a)} blank lines)`);
     return;
   }
   // Longest common subsequence over lines: every difference is shown, not
@@ -187,12 +204,6 @@ async function main() {
     diffs.push({ web: webLine, native: nativeLine });
   }
   console.log(`web ${a.length} chars, native ${b.length} chars, ${diffs.length} differing region(s)`);
-  if (process.env.MDVIEW_COPY_DUMP) {
-    const dump = fs.mkdtempSync(path.join(os.tmpdir(), "mdview-copy-dump-"));
-    fs.writeFileSync(path.join(dump, "web.txt"), a);
-    fs.writeFileSync(path.join(dump, "native.txt"), b);
-    console.log(`dumped ${dump}`);
-  }
   for (const d of diffs.slice(0, 20)) {
     for (const l of d.web) console.log("  web:    " + JSON.stringify(l));
     for (const l of d.native) console.log("  native: " + JSON.stringify(l));

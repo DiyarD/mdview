@@ -745,6 +745,8 @@ impl Engine {
             at_line_start: true,
             verbatim_end: 0,
             line_break_pending: false,
+            protected_end: 0,
+            text_seen: false,
         };
         for (index, block) in document.blocks.iter().enumerate() {
             let first_item = cursor.out.items.len();
@@ -764,9 +766,15 @@ impl Engine {
         cursor.out.height = cursor.y;
         // Separators trail the last block too; a selection to the document
         // end must not carry them (measured: Chromium copies no trailing
-        // newline). A run may own trailing newlines of its own source (math
-        // copied from its annotation), so only unowned ones are trimmed.
+        // newline after the last block's own exit is suppressed). A newline
+        // emitted inside a table row is different: Chromium exits the row
+        // and cell blocks before its end-of-range guard, so the clipboard
+        // keeps it (measured after a table, and after an empty display
+        // formula in a cell). A run may own trailing newlines of its own
+        // source (math copied from its annotation), so only unowned ones are
+        // trimmed.
         let mut keep = cursor.out.text.trim_end_matches('\n').len();
+        keep = keep.max(cursor.protected_end);
         for item in &cursor.out.items {
             match item {
                 Placed::Text(t) if !t.range.is_empty() => keep = keep.max(t.range.end),
@@ -1602,6 +1610,19 @@ struct Cursor<'a> {
     /// materialized before the next content, and a cell separator at that
     /// point is dropped (the break replaces it).
     line_break_pending: bool,
+    /// Index length up to the last newline that Chromium cannot trim: a
+    /// newline emitted inside a table row (a block formula's line break or
+    /// the row terminator) is produced by nodes the TextIterator exits before
+    /// its end-of-range guard, so the clipboard keeps it even though it ends
+    /// the document. The document-end trim in `layout` keeps this prefix.
+    protected_end: usize,
+    /// A real text node has been copied. Chromium's ExitNode only emits the
+    /// newline after a block when its `last_text_node_` is set
+    /// (text_iterator.cc), and an image's alt text is emitted as the element,
+    /// not as a text node: a document that starts with image-only paragraphs
+    /// gets one newline between blocks instead of a paragraph blank line
+    /// until some actual text appears.
+    text_seen: bool,
 }
 
 /// What a paragraph segment is: a text run, an image (own row) or a painted
@@ -2151,6 +2172,13 @@ impl<'a> Cursor<'a> {
     ) {
         let start = self.out.text.len();
         self.index_push(source);
+        // Alt text is not a text node to Chromium: only real text lifts the
+        // ExitNode gate (see `text_seen`).
+        if !source.is_empty()
+            && !verbatim.iter().any(|r| r.start == 0 && r.end == source.len())
+        {
+            self.text_seen = true;
+        }
         // The index state remembers a verbatim tail: its spaces must not be
         // trimmed by a following block boundary.
         if verbatim.iter().any(|r| r.end == source.len()) {
@@ -2528,7 +2556,11 @@ impl<'a> Cursor<'a> {
             match kind {
                 Kind::Image => {
                     let Inline::Image(image) = &inlines[*start] else { continue };
-                    let suffix = if last { if para { "\n\n" } else { "\n" } } else { "" };
+                    let suffix = if last {
+                        if para && self.text_seen { "\n\n" } else { "\n" }
+                    } else {
+                        ""
+                    };
                     self.image(image, s, suffix);
                 }
                 Kind::Checkbox => {
@@ -3428,6 +3460,7 @@ impl<'a> Cursor<'a> {
                             self.line_break_pending = false;
                             if !self.out.text.is_empty() && !self.out.text.ends_with('\n') {
                                 self.index_push("\n");
+                                self.protected_end = self.out.text.len();
                             }
                         } else if self.line_break_pending {
                             // A block formula before this line left a break.
@@ -3436,6 +3469,7 @@ impl<'a> Cursor<'a> {
                             self.line_break_pending = false;
                             if !self.out.text.is_empty() && !self.out.text.ends_with('\n') {
                                 self.index_push("\n");
+                                self.protected_end = self.out.text.len();
                             }
                         }
                         let differs = display != text;
@@ -3464,6 +3498,7 @@ impl<'a> Cursor<'a> {
                             self.line_break_pending = false;
                             if !self.out.text.is_empty() && !self.out.text.ends_with('\n') {
                                 self.index_push("\n");
+                                self.protected_end = self.out.text.len();
                             }
                             let saved = (self.indent, self.width, self.y);
                             self.indent = cell_x;
@@ -3480,6 +3515,14 @@ impl<'a> Cursor<'a> {
                             self.indent = saved.0;
                             self.width = saved.1;
                             self.y = saved.2;
+                        } else if !self.out.text.is_empty() && !self.out.text.ends_with('\n') {
+                            // An empty display formula has no line box, but it
+                            // is still a block: Chromium enters its
+                            // .math-display span and emits the line break
+                            // before it, and that break is kept by the
+                            // clipboard (end-of-range exits the row first).
+                            self.index_push("\n");
+                            self.protected_end = self.out.text.len();
                         }
                         self.line_break_pending = true;
                         self.at_line_start = true;
@@ -3496,6 +3539,7 @@ impl<'a> Cursor<'a> {
         if !self.out.text.is_empty() && !self.out.text.ends_with('\n') {
             self.index_push("\n");
         }
+        self.protected_end = self.out.text.len();
         self.y += row_h;
         row_h
     }
@@ -6715,13 +6759,16 @@ mod tests {
         }
         // The app's reading column; copy text must not depend on width.
         let laid = Engine::new().layout(&document, 788.0, 1.0, base.as_deref(), &Theme::light());
-        // Exactly what Ctrl+A / Ctrl+C yields: the index minus the separator
-        // after the last run.
-        let mut text = laid.text.clone();
-        if text.ends_with('\n') {
-            text.pop();
-        }
-        std::fs::write(out, &text).unwrap();
+        // Exactly what Ctrl+A / Ctrl+C yields: select_all selects the whole
+        // index and selection_text returns that exact slice, separators and
+        // all.
+        let mut view = NativeView::new(&text, "fixture".into(), (255, 255, 255, 255));
+        view.base = base.clone();
+        view.resize(788, 750);
+        view.select_all();
+        let copied = view.selection_text().unwrap_or_default();
+        assert_eq!(copied, laid.text, "Ctrl+A copy must be the whole index");
+        std::fs::write(out, &copied).unwrap();
     }
 
     #[test]
@@ -10429,16 +10476,16 @@ mod tests {
             Engine::new().layout(&Document::parse(md), 788.0, 1.0, None, &Theme::light())
         };
         assert_eq!(
-            laid("| h1 | h2 |\n|---|---|\n| a $$ $$ b | c |\n").text.trim_end_matches('\n'),
-            "h1\th2\na\nb\tc"
+            laid("| h1 | h2 |\n|---|---|\n| a $$ $$ b | c |\n").text,
+            "h1\th2\na\nb\tc\n"
         );
         assert_eq!(
-            laid("| h1 | h2 |\n|---|---|\n| $$m$$ | c |\n").text.trim_end_matches('\n'),
-            "h1\th2\nm\nc"
+            laid("| h1 | h2 |\n|---|---|\n| $$m$$ | c |\n").text,
+            "h1\th2\nm\nc\n"
         );
         assert_eq!(
-            laid("| h1 | h2 |\n|---|---|\n| x | $$ $$ |\n").text.trim_end_matches('\n'),
-            "h1\th2\nx\t"
+            laid("| h1 | h2 |\n|---|---|\n| x | $$ $$ |\n").text,
+            "h1\th2\nx\t\n"
         );
     }
 
@@ -10471,6 +10518,31 @@ mod tests {
             &Document::parse("![a ](missing.png) $$x$$\n"), 788.0, 1.0, None, &Theme::light(),
         );
         assert!(laid.text.starts_with("a "), "{:?}", laid.text);
+    }
+
+    #[test]
+    fn an_image_only_paragraph_copies_one_newline_until_text_appears() {
+        // Chromium's ExitNode is gated on last_text_node_, and an image's alt
+        // text is emitted as the element, not as a text node: paragraphs that
+        // only hold images copy a single newline (the next block's entry)
+        // instead of a paragraph blank line, until some real text is copied.
+        let laid = Engine::new().layout(
+            &Document::parse("![a](missing.png)\n\n![b](missing.png)\n\ntext\n"),
+            788.0,
+            1.0,
+            None,
+            &Theme::light(),
+        );
+        assert_eq!(laid.text, "a\nb\ntext");
+        // The same rule means a lone image paragraph has no trailing newline.
+        let laid = Engine::new().layout(
+            &Document::parse("![a](missing.png)\n"),
+            788.0,
+            1.0,
+            None,
+            &Theme::light(),
+        );
+        assert_eq!(laid.text, "a");
     }
 
     #[test]

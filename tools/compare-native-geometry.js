@@ -73,6 +73,17 @@ const PINNED = {
   ],
   "corpus.md": [
     {
+      index: 32,
+      lo: -0.37,
+      hi: -0.34,
+      cause:
+        "the image-alt paragraph: pixel.png does not exist next to the corpus, so " +
+        "Chromium paints a broken image whose alt text sits in the paragraph's line " +
+        "box (28 px at the body font), while the native broken-image fallback sets " +
+        "the alt in a 13 px sans run with a 1.4 line-height (18 px). The copy text " +
+        "is identical (the alt attribute); the delta is the fallback's line metrics.",
+    },
+    {
       index: 27,
       lo: -0.05,
       hi: -0.03,
@@ -168,9 +179,9 @@ const PINNED = {
 // Every block is compared (math and diagrams included); an analysed
 // divergence is pinned above with its cause and a tight asymmetric bound, so
 // these bounds measure unexplained layout error only. Current runs: max start
-// drift 7 px (field-notes), median height error 0.9 % (corpus, the only
-// fixture with many replaced-media blocks), worst unpinned block 2 %
-// (field-notes), total height 3.7 % (corpus).
+// drift 7 px (field-notes), median height error 0.0 % on every fixture, worst
+// unpinned block 3 % (corpus, the only fixture with many replaced-media
+// blocks), total height 3.0 % (corpus).
 const MAX_START_DRIFT_REL = 0.004;
 const MAX_START_DRIFT_MIN = 16;
 const MEDIAN_BOUND = 0.02;

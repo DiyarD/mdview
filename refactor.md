@@ -652,8 +652,9 @@ trip), **101 default**; UI **156/156**; geometry **PASS**.
 
 Copy parity is exact against Chromium, not approximated: `tools/compare-copy-parity.js` copies the
 whole rendered document in headless Chrome with a real Ctrl+C and compares the clipboard text to
-the native index. On `docs/demo/field-notes.md` both are **6811 characters**, with the same 24
-blank lines after the tool's normalization.
+the native index character for character, blank lines included. On `docs/demo/field-notes.md` both
+are **6835 characters** with 24 blank lines; on `tools/parity/corpus.md` both are **1760
+characters** with 17 blank lines.
 Getting there pinned the actual serialization rules rather than guessing: a block boundary copies
 as one newline and a paragraph boundary as a blank line; list markers and the checkbox glyph are
 never copied (a checkbox contributes the following space); table cells join with tabs, a trailing
@@ -661,9 +662,29 @@ empty cell keeps its tab, and a block formula inside a cell replaces the tab wit
 footnote references and definitions carry the same numbers; a hard break
 is a newline while a soft break is a space; HTML whitespace collapses (`white-space: normal`);
 images copy their alt attribute verbatim (indexed as a paint-free `IndexOnly` entry that
-highlights the image when selected), including math delimiters and spaces that never collapse; and
-the trailing separator is trimmed. The tool compares every fixture the same way - field-notes
-(which has display math and a Mermaid fence) included - so any real difference still fails.
+highlights the image when selected), including math delimiters and spaces that never collapse.
+
+Blink's block separators are not a pure function of the document, so the tool pins the one page
+state they depend on. `TextIterator::ExitNode` emits a block's trailing newline only when
+`ShouldEmitNewlineAfterNode` finds a laid-out node later in the document (`text_iterator.cc`), and
+the app wraps every block in `.md-block{display:contents}` - which that forward walk skips,
+subtrees included. The TOC pill is therefore the only laid-out node after the content, and hiding
+it (the app hides it for documents with fewer than two headings, and for pages that do not
+scroll) silently drops every paragraph blank line and the final block newline. The pill is page
+chrome, not document text, so the tool forces it visible - the state the app shows for any
+scrollable document with two headings - before copying.
+
+The index also models the cases where Chromium's iterator does not reach the end of the range.
+The final separator is trimmed, except newlines emitted inside a table row: Chromium exits the
+row before its end-of-range guard, so the clipboard keeps them (a table at the end copies its last
+row terminator, and an empty display formula in the last cell copies its line break even with the
+TOC hidden). A paragraph that contains only an image copies a single newline until real text
+appears anywhere in the document, because `ExitNode` is gated on `last_text_node_` and alt text is
+emitted as the element, not as a text node. One measured quirk is documented rather than
+reproduced: when the document's last block ends in `<br>`, Chromium stops at `past_end_node_`
+before handling the final break and copies one newline fewer than the index; no corpus fixture
+ends in a break. The tool compares every fixture the same way - field-notes (which has display
+math and a Mermaid fence) and the media corpus included - so any real difference still fails.
 
 Still open for the Phase 5 exit: keyboard caret movement, the native annotation store wiring, and
 the documented word-selection edge cases (shift+double-click after a click, shift+click after a
@@ -707,12 +728,11 @@ Unicode corpus (`tools/unicode-parity.md`): Arabic, Hebrew, Sorani Kurdish, Pers
 Japanese, Chinese, Korean, Thai, Devanagari, Tamil, Khmer, combining marks, ZWJ emoji/flags/skin
 tones, symbols, zero-width joiners, an unbreakable URL, RTL lists/tables and a multi-script code
 block. Geometry against Chromium is **PASS** (median height error 0 %, max start drift 0 px, total
-2.1 %). Copy text matches Chromium character for character; blank-line counts are normalized by the
-tool and reported (Chromium copied the whole document with no blank lines at all, while the demo
-document matches the index exactly at 23/23). The reason is documented in the tool: Blink's
-TextIterator emits block newlines from layout-state internals its own source marks as wrong
-(FIXMEs), while the HTML innerText algorithm it cites mandates two line breaks after a `<p>` - the
-index follows the spec and the content is never tolerated.
+2.1 %). Copy text matches Chromium exactly, blank lines included (**1358 characters, 19 blank
+lines**): the earlier report that Chromium copied the whole document with no blank lines at all was
+the TOC pill being hidden for a document with fewer than two headings, which drops Blink's block
+separators document-wide - the page-chrome effect the copy-parity note above explains and the tool
+pins.
 
 Footnote numbering is document-wide in both renderers: the reference writer is instantiated per
 block, so its counter restarted and two different footnotes were both labelled "1"; the oracle is
