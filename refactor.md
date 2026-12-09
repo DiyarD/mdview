@@ -653,8 +653,8 @@ trip), **101 default**; UI **156/156**; geometry **PASS**.
 Copy parity is exact against Chromium, not approximated: `tools/compare-copy-parity.js` copies the
 whole rendered document in headless Chrome with a real Ctrl+C and compares the clipboard text to
 the native index character for character, blank lines included. On `docs/demo/field-notes.md` both
-are **6835 characters** with 24 blank lines; on `tools/parity/corpus.md` both are **1760
-characters** with 17 blank lines.
+are **6835 characters** with 24 blank lines; on `tools/parity/corpus.md` both are **1773
+characters** with 15 blank lines.
 Getting there pinned the actual serialization rules rather than guessing: a block boundary copies
 as one newline and a paragraph boundary as a blank line; list markers and the checkbox glyph are
 never copied (a checkbox contributes the following space); table cells join with tabs, a trailing
@@ -873,7 +873,7 @@ block-height deltas (pin 18 pt on field-notes, measured 17.4; 8 pt where measure
 single word over 30 pt or any word pair over 500 pt apart on the same page fails. Emoji words are
 the one documented exception to the top-edge check: poppler computes their box top from the Type 3
 bitmap font's 63 pt bbox while both PDFs paint them on the line (PyMuPDF extracts both within 1 pt
-of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **238 native**,
+of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **244 native**,
 **111 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)

@@ -189,6 +189,10 @@ pub struct PlacedText {
     /// Inline math boxes in this run, in text order. The layout's text has
     /// one U+FFFC for each where the index has the TeX source.
     pub math: Vec<InlineMathBox>,
+    /// Trailing newlines in this run's own source (a final hard break, math
+    /// annotation text). Blink drops exactly one trailing newline at the
+    /// document end, so the last run keeps all but one of these.
+    pub tail_newlines: usize,
 }
 
 impl PlacedText {
@@ -775,14 +779,33 @@ impl Engine {
         // trimmed.
         let mut keep = cursor.out.text.trim_end_matches('\n').len();
         keep = keep.max(cursor.protected_end);
+        // Blink drops exactly ONE trailing newline (the last block's pending
+        // exit); everything before it stays. A run whose own source ends in
+        // newlines - a final hard break, math annotation text - therefore
+        // keeps all but one of them.
+        let mut tail = 0;
         for item in &cursor.out.items {
             match item {
-                Placed::Text(t) if !t.range.is_empty() => keep = keep.max(t.range.end),
+                Placed::Text(t) if !t.range.is_empty() => {
+                    keep = keep.max(t.range.end - t.tail_newlines);
+                    tail = t.tail_newlines;
+                }
                 Placed::IndexOnly(i) => keep = keep.max(i.range.end),
                 _ => {}
             }
         }
+        keep = (keep + tail.saturating_sub(1)).min(cursor.out.text.len());
         cursor.out.text.truncate(keep);
+        // A run whose trailing separator was trimmed must not point past the
+        // index: selection, hit testing and the PDF text map all slice it.
+        for item in &mut cursor.out.items {
+            if let Placed::Text(t) = item {
+                if t.range.end > keep {
+                    t.range.end = keep;
+                    t.suffix_len = 0;
+                }
+            }
+        }
         cursor.out
     }
 
@@ -2121,8 +2144,12 @@ impl<'a> Cursor<'a> {
             return 0.0;
         }
         let styles = map_styles(styles, &math);
+        // CSS gives a trailing <br> no line box of its own, while parley gives
+        // a trailing newline an empty line: lay out all but the last one. The
+        // copy index keeps the full source (Blink copies n-1 of n breaks).
+        let layout_text = text.strip_suffix('\n').unwrap_or(&text);
         let layout = self.engine.text_layout_boxes(
-            &text,
+            layout_text,
             width,
             size,
             family,
@@ -2197,6 +2224,7 @@ impl<'a> Cursor<'a> {
             suffix_len: suffix.len(),
             paint_text: None,
             math,
+            tail_newlines: source.len() - source.trim_end_matches('\n').len(),
         }));
     }
 
@@ -2228,6 +2256,7 @@ impl<'a> Cursor<'a> {
             suffix_len: 0,
             paint_text: Some(text.to_string()),
             math: Vec::new(),
+            tail_newlines: 0,
         }));
     }
 
@@ -2925,34 +2954,27 @@ impl<'a> Cursor<'a> {
                     self.math_block(&m, &math_copy_text(tex), suffix, true, margin, font_size)
                 });
         if !rendered {
-            self.y += margin;
-            // KaTeX renders a failed formula as its source text in red at
-            // 1.21em with a 1.2 line box, inside the same 1em margins (its
-            // measured `.katex` box is exactly 1.2em tall). The text is set
-            // in KaTeX_Main (a serif) and does not wrap: display math is
-            // `white-space: nowrap`, so a long source overflows its box
-            // instead of growing it (measured: a 93-char source in a 243 px
-            // cell is one 21.59 px line).
+            // KaTeX renders a failed formula as its bare source in red at
+            // the INHERITED font and line box: there is no `.katex-display`
+            // wrapper for an error, so no margins, no 1.21em, no nowrap
+            // (measured at 1x: 16.5 px serif, line-height 27.72, wrapping,
+            // `.math-display` margins 0). `font_size` is 1.21em of the
+            // inherited size.
             let flat = FlatInline { text: math_copy_text(tex), ..Default::default() };
+            let line = if self.quote > 0 { 1.6 } else { LINE };
             let h = self.text_flat(
                 &flat,
                 self.indent,
-                f32::MAX,
-                font_size,
+                self.width - self.indent,
+                font_size / 1.21,
                 SERIF,
                 color([204, 0, 0]),
                 &[],
-                1.2,
+                line,
                 suffix,
                 (false, false),
             );
-            self.y += h + margin;
-            // The display margins are inside the formula's overflow block:
-            // they belong to its box extent, not to the flow between blocks.
-            if let Some(Placed::Text(t)) = self.out.items.last_mut() {
-                t.pad_top = margin;
-                t.pad_bottom = margin;
-            }
+            self.y += h;
         }
         // What follows a formula starts on a new line.
         self.at_line_start = true;
@@ -3348,21 +3370,22 @@ impl<'a> Cursor<'a> {
                                 height: h,
                             });
                         }
-                        // Unrenderable: KaTeX paints the source in red at
-                        // 1.21em with a 1.2 line box, inside the margins, in
-                        // KaTeX_Main (a serif), on one non-wrapping line.
+                        // Unrenderable: KaTeX shows the bare source in red
+                        // at the cell's own font and line box, wrapping
+                        // normally - an error has no `.katex-display`
+                        // wrapper, so no 1.21em and no margins.
                         None => {
                             let layout = self.engine.text_layout(
                                 tex,
-                                f32::MAX,
-                                1.21 * size,
+                                avail,
+                                size,
                                 SERIF,
                                 color([204, 0, 0]),
                                 &[],
-                                1.2,
+                                line,
                             );
-                            let line_h = strut_height(&layout, 1.2 * 1.21 * size * s);
-                            let h = margin + line_h + margin;
+                            let h = strut_height(&layout, size * line * s);
+                            width = width.max(layout.width());
                             height += h;
                             pieces.push(CellPiece::Text {
                                 layout,
@@ -3370,7 +3393,7 @@ impl<'a> Cursor<'a> {
                                 display: tex.to_string(),
                                 verbatim: Vec::new(),
                                 math: Vec::new(),
-                                dy: margin,
+                                dy: 0.0,
                                 block: true,
                                 height: h,
                             });
@@ -5820,6 +5843,7 @@ impl NativeView {
             suffix_len: 0,
             paint_text: None,
             math: Vec::new(),
+            tail_newlines: 0,
         };
         paint_text(out, &placed, 0.0, &mut self.cache, Some((area0, area1)));
         if !find.query.is_empty() {
@@ -5845,6 +5869,7 @@ impl NativeView {
                 suffix_len: 0,
                 paint_text: None,
                 math: Vec::new(),
+                tail_newlines: 0,
             };
             paint_text(out, &placed, 0.0, &mut self.cache, None);
         }
@@ -6065,6 +6090,7 @@ fn paint_tabs(
             suffix_len: 0,
             paint_text: None,
             math: Vec::new(),
+            tail_newlines: 0,
         };
         paint_text(out, &placed, 0.0, cache, Some((text_x, x + card_w - close_w - pad)));
         // Close box: a small ×.
@@ -6139,6 +6165,7 @@ fn paint_tabs(
             suffix_len: 0,
             paint_text: None,
             math: Vec::new(),
+            tail_newlines: 0,
         };
         paint_text(out, &placed, 0.0, cache, None);
     }
@@ -10554,6 +10581,45 @@ mod tests {
             &Theme::light(),
         );
         assert_eq!(laid.text, "a");
+    }
+
+
+    #[test]
+    fn a_failed_formula_is_plain_red_source_text() {
+        // KaTeX's error output is the bare source span at the INHERITED font
+        // and line box (no `.katex-display` wrapper, no margins, normal
+        // wrapping): Chromium measures a 27.72 px block at 1x.
+        let laid = Engine::new().layout(
+            &Document::parse("$$\\begin{matrix} a & b$$\n"),
+            788.0, 1.0, None, &Theme::light(),
+        );
+        let h = laid.blocks[0].y1 - laid.blocks[0].y0;
+        assert!((h - 27.72).abs() < 0.2, "standalone error block {h} != 27.72");
+        assert_eq!(laid.text, "\\begin{matrix} a & b");
+    }
+
+    #[test]
+    fn a_failed_formula_in_a_cell_keeps_the_cell_line_box() {
+        // One cell line box (23.84) inside the row's 18 px padding plus the
+        // header: Chromium measures the table at 82 px.
+        let laid = Engine::new().layout(
+            &Document::parse("| h |\n|---|\n| $$\\begin{matrix} a & b$$ |\n"),
+            788.0, 1.0, None, &Theme::light(),
+        );
+        let h = laid.blocks[0].y1 - laid.blocks[0].y0;
+        assert!((h - 82.0).abs() < 0.5, "cell error table {h} != Chromium's 82");
+    }
+
+    #[test]
+    fn a_final_hard_break_drops_one_newline() {
+        // Blink's Advance stops at the end of the range before handling the
+        // document's last <br>: n breaks copy n-1 newlines.
+        let laid = |md: &str| {
+            Engine::new().layout(&Document::parse(md), 788.0, 1.0, None, &Theme::light())
+        };
+        assert_eq!(laid("some text<br>\n").text, "some text");
+        assert_eq!(laid("some text<br><br>\n").text, "some text\n");
+        assert_eq!(laid("some text\n").text, "some text");
     }
 
     #[test]

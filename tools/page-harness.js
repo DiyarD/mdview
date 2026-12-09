@@ -106,13 +106,12 @@ async function waitForEnhancements(send, timeoutMs = 15000) {
         const settled = [...document.fonts].every(
           (f) => f.status === "loaded" || f.status === "unloaded"
         );
-        // An empty formula ('$$ $$') loads no glyphs, so requiring its font
-        // would wait forever: only a math box whose VISIBLE part paints text
-        // needs one (the MathML annotation always carries the source).
-        const paints = [...document.querySelectorAll('.math')].some((el) =>
-          [...el.querySelectorAll('.katex-html, .katex-error')].some(
-            (v) => v.textContent.replace(/[\u200b\s]/g, "").length > 0
-          )
+        // An empty formula ('$$ $$') loads no glyphs, and an error is plain
+        // text in the page's own font (the katex-error span, no KaTeX faces),
+        // so requiring a font for either would wait forever: only a math box
+        // whose VISIBLE glyph container paints text needs one.
+        const paints = [...document.querySelectorAll('.math .katex-html')].some(
+          (v) => v.textContent.replace(/[\u200b\s]/g, "").length > 0
         );
         return settled && (!paints || document.fonts.check('16px KaTeX_Main'));
       };

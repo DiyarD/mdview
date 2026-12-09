@@ -110,7 +110,7 @@ async function main() {
   // decide the oracle text, so it is forced visible for both copies. This is
   // the state the app shows for any scrollable document with two headings.
   // Pinned in the same task as the selection so no pending rAF can re-hide it.
-  await tab.send("Runtime.evaluate", {
+  const pinned = await tab.send("Runtime.evaluate", {
     expression: `(() => {
       const t = document.getElementById('toc');
       t.hidden = false;
@@ -124,6 +124,11 @@ async function main() {
     })()`,
     returnByValue: true,
   });
+  if (!(pinned.result.value > 0)) {
+    throw new Error(
+      "the TOC pill is still not laid out after the pin: Blink would silently drop the block newlines the index models"
+    );
+  }
   // A fixed sleep can read the PREVIOUS clipboard contents, which would make
   // this tool compare stale text. Write a unique sentinel, then poll until
   // the copy actually replaces it (bounded).

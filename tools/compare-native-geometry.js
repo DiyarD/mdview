@@ -73,17 +73,6 @@ const PINNED = {
   ],
   "corpus.md": [
     {
-      index: 32,
-      lo: -0.37,
-      hi: -0.34,
-      cause:
-        "the image-alt paragraph: pixel.png does not exist next to the corpus, so " +
-        "Chromium paints a broken image whose alt text sits in the paragraph's line " +
-        "box (28 px at the body font), while the native broken-image fallback sets " +
-        "the alt in a 13 px sans run with a 1.4 line-height (18 px). The copy text " +
-        "is identical (the alt attribute); the delta is the fallback's line metrics.",
-    },
-    {
       index: 27,
       lo: -0.05,
       hi: -0.03,
