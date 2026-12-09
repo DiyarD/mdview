@@ -773,27 +773,40 @@ impl Engine {
         // the row and cell blocks before its end-of-range guard, so the
         // clipboard keeps it (measured after a table, and after an empty
         // display formula in a cell - see `protected_end`).
-        let keep = if cursor.out.text.len() == cursor.last_leaf_start {
-            // The last block contributed no text: its exit was never emitted,
-            // so nothing is pending and every earlier separator stays
-            // (measured: a document ending in an empty list item or quote
-            // keeps the previous block's newline).
-            cursor.out.text.len()
-        } else {
-            let mut keep = cursor.out.text.trim_end_matches('\n').len();
-            for item in &cursor.out.items {
-                match item {
-                    Placed::Text(t) if !t.range.is_empty() => keep = keep.max(t.range.end),
-                    Placed::IndexOnly(i) => keep = keep.max(i.range.end),
-                    _ => {}
-                }
+        let mut keep = cursor.out.text.trim_end_matches('\n').len();
+        for item in &cursor.out.items {
+            match item {
+                Placed::Text(t) if !t.range.is_empty() => keep = keep.max(t.range.end),
+                Placed::IndexOnly(i) => keep = keep.max(i.range.end),
+                _ => {}
             }
-            if cursor.out.text[..keep].ends_with('\n') {
-                keep -= 1;
-            }
-            keep.max(cursor.protected_end)
         }
-        .min(cursor.out.text.len());
+        if cursor.out.text[..keep].ends_with('\n') {
+            keep -= 1;
+        }
+        keep = keep.max(cursor.protected_end);
+        // A final container (list, quote, heading, pre) or a replaced
+        // element still reaches its exit node, so the PREVIOUS block's
+        // separator is emitted rather than pending: measured, a document
+        // ending in an empty list item, quote or pre keeps it, while one
+        // ending in an hr, an empty display formula or an empty styled
+        // paragraph does not.
+        let keeps_pending = match document.blocks.last() {
+            Some(
+                Block::List { .. }
+                | Block::BlockQuote { .. }
+                | Block::Heading(_)
+                | Block::CodeBlock(_),
+            ) => true,
+            Some(Block::Paragraph(inlines) | Block::Inline(inlines)) => {
+                inlines.iter().any(|i| matches!(i, Inline::Image(_)))
+            }
+            _ => false,
+        };
+        if keeps_pending {
+            keep = keep.max(cursor.last_leaf_start);
+        }
+        let keep = keep.min(cursor.out.text.len());
         cursor.out.text.truncate(keep);
         // A run whose trailing separator was trimmed must not point past the
         // index: selection, hit testing and the PDF text map all slice it.
@@ -1257,8 +1270,9 @@ impl FlatInline {
             Owned(String, Option<InlineStyle>),
             /// Math: pushed like text, then remembered as a layout box span
             /// with its TeX math style (`$...$` is text style, `$$...$$`
-            /// display style wherever KaTeX renders it).
-            Math(String, ratex_types::MathStyle),
+            /// display style wherever KaTeX renders it) and the style it
+            /// inherits (a failed formula's bare error is italic in an em).
+            Math(String, ratex_types::MathStyle, Option<InlineStyle>),
             LinkEnd(usize, [u8; 4]),
             /// Copy text pushed verbatim (an image's alt attribute).
             Verbatim(String),
@@ -1278,10 +1292,18 @@ impl FlatInline {
                     // (without the delimiters), whitespace folded like
                     // Chromium's copy serializer.
                     Inline::InlineMath(t) => {
-                        stack.push(Job::Math(math_copy_text(t), ratex_types::MathStyle::Text))
+                        stack.push(Job::Math(
+                            math_copy_text(t),
+                            ratex_types::MathStyle::Text,
+                            inherited,
+                        ))
                     }
                     Inline::DisplayMath(t) => {
-                        stack.push(Job::Math(math_copy_text(t), ratex_types::MathStyle::Display))
+                        stack.push(Job::Math(
+                            math_copy_text(t),
+                            ratex_types::MathStyle::Display,
+                            inherited,
+                        ))
                     }
                     Inline::InlineHtml(html) | Inline::Html(html) => {
                         // An allowed <br> is a line break in copied text and
@@ -1340,11 +1362,12 @@ impl FlatInline {
                 },
                 Job::Text(t, style) => self.push(t, style),
                 Job::Owned(s, style) => self.push(&s, style),
-                Job::Math(tex, style) => {
+                Job::Math(tex, style, inherited) => {
                     // A display formula is a block boundary: whitespace
                     // hugging it collapses away, as in Chromium's copy and on
                     // screen, so the index keeps no space around the block.
                     let display = style == ratex_types::MathStyle::Display;
+                    let emphasis = inherited == Some(InlineStyle::Emphasis);
                     if display && self.text.ends_with(' ') {
                         self.text.pop();
                     }
@@ -1354,16 +1377,12 @@ impl FlatInline {
                         self.math.push(MathSpan {
                             range: start..self.text.len(),
                             style,
-                            emphasis: inherited == Some(InlineStyle::Emphasis),
+                            emphasis,
                         });
                     } else if display {
                         // An empty display formula still breaks the line: keep
                         // a zero-length span so the block splitter sees it.
-                        self.math.push(MathSpan {
-                            range: start..start,
-                            style,
-                            emphasis: inherited == Some(InlineStyle::Emphasis),
-                        });
+                        self.math.push(MathSpan { range: start..start, style, emphasis });
                     }
                     if display {
                         // The next collapsible space belongs to the block
@@ -3542,13 +3561,23 @@ impl<'a> Cursor<'a> {
                             });
                         }
                         None => {
+                            // The bare error inherits the cell's font: the
+                            // header's uppercase, weight and letter spacing
+                            // included (th{ text-transform:uppercase;
+                            // font-weight:600 }).
+                            let display = if header { tex.to_uppercase() } else { tex.to_string() };
+                            let styles = if header {
+                                vec![StyleRun::new(0..display.len(), InlineStyle::Strong)]
+                            } else {
+                                Vec::new()
+                            };
                             let layout = self.engine.text_layout(
-                                tex,
+                                &display,
                                 avail,
                                 size,
                                 SANS,
                                 color([204, 0, 0]),
-                                &[],
+                                &styles,
                                 line,
                             );
                             let h = strut_height(&layout, size * line * s);
@@ -3556,8 +3585,8 @@ impl<'a> Cursor<'a> {
                             height += h;
                             pieces.push(CellPiece::Text {
                                 layout,
-                                text: tex.to_string(),
-                                display: tex.to_string(),
+                                text: display.clone(),
+                                display,
                                 verbatim: Vec::new(),
                                 math: Vec::new(),
                                 dy: 0.0,
@@ -10781,7 +10810,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn a_final_hard_break_drops_one_newline() {
         // Blink's Advance stops at the end of the range before handling the
         // document's last <br>: n breaks copy n-1 newlines.
@@ -10816,6 +10844,16 @@ mod tests {
         assert_eq!(laid("- one\n- \n").text, "one\n");
         assert_eq!(laid("hello\n\n- \n").text, "hello\n\n");
         assert_eq!(laid("para\n\n> \n").text, "para\n\n");
+        // A final leaf that emits no exit (hr, empty display math, empty
+        // styled paragraph) leaves the separator pending instead.
+        assert_eq!(laid("hello\n\n---\n").text, "hello");
+        assert_eq!(laid("hello\n\n$$\n$$\n").text, "hello");
+        assert_eq!(laid("hello\n\n** **\n").text, "hello");
+        // A replaced element reaches its exit node.
+        assert_eq!(laid("hello\n\n![](missing.png)\n").text, "hello\n\n");
+        // A final empty pre keeps the paragraph separator, dropping only its
+        // own pending exit.
+        assert_eq!(laid("para\n\n```\n```\n").text, "para\n\n");
     }
 
     #[test]
