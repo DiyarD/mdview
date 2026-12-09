@@ -64,6 +64,19 @@ fn store_svg(key: SvgKey, svg: String, baseline: Option<f32>) -> Option<MediaSvg
 /// rasterizing at a DPI scale happens later, in [`cached_raster`]/
 /// [`rasterize_at`]. `style` is TeX's math style: inline math is `Text`
 /// (KaTeX sets `$...$` in text style), a display block is `Display`.
+/// Whether a formula that [`math_media`] could not render is KaTeX's
+/// "undefined control sequence" case. KaTeX does not throw for an unknown
+/// command: it renders the source in red inside a normal `.katex` box (a
+/// ColorError) - 1.21em text on a 1.2 line box, inside `.katex-display`'s
+/// 1em margins for display math. Every other parse error throws, and the
+/// page inserts a bare `.katex-error` span at the inherited font instead.
+pub fn math_error_is_undefined(latex: &str) -> bool {
+    matches!(
+        ratex_parser::parse(latex),
+        Err(e) if e.message.starts_with("Undefined control sequence")
+    )
+}
+
 pub fn math_media(
     latex: &str,
     font_size: f32,

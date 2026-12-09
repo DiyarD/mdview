@@ -615,7 +615,7 @@ cache boundedness, image placement/scaling/alt fallback/painting, and the 2x-DPI
 compares per-block extents: on `docs/demo/field-notes.md` the median height error is **0 %**, total
 height is within **0.0 %** (5584 vs 5582 px), max start drift is **7 px** (0.1 % of the document),
 and the worst block is **2 %**. Every block is compared, media included; an analysed divergence is
-pinned by index with a signed bound and a cause (the five fixtures pin Mermaid vs Merman and KaTeX
+pinned by index with a signed bound and a cause (the six fixtures pin Mermaid vs Merman and KaTeX
 vs RaTeX metrics and two line-breaking policy differences), so a regression or a new divergence
 fails. The tool fails on a block displaced by more than max(16 px, 0.4 % of the document), a median
 height error over 2 %, any unpinned block off by 5 %, or a total height error over 5 %. Budget,
@@ -690,8 +690,10 @@ emitted as the element, not as a text node. When the document's last block ends 
 carries its own newlines, Chromium stops at `past_end_node_` before handling the last one and
 copies one newline fewer: n final hard breaks copy n-1 newlines, and a code block whose final line
 is blank copies its text node minus that last newline (the pre's newlines are run content, not
-separators). `tools/parity/corpus.md` ends in two breaks and the copy tool covers a fence ending
-in a blank line, so the rule stays measured rather than assumed. The tool compares every fixture
+separators). A final empty block leaves the previous separator pending, so the trim keeps it
+(measured: `- one\n- \n` copies `one\n`). `tools/parity/corpus.md` ends in two breaks and the copy
+gate also runs `tools/parity/code-blank.md`, a fence ending in a blank line, so the rule stays
+measured rather than assumed. The tool compares every fixture
 the same way - field-notes (which has display math and a Mermaid fence) and the media corpus
 included - so any real difference still fails.
 
@@ -877,7 +879,7 @@ block-height deltas (pin 18 pt on field-notes, measured 17.4; 8 pt where measure
 single word over 30 pt or any word pair over 500 pt apart on the same page fails. Emoji words are
 the one documented exception to the top-edge check: poppler computes their box top from the Type 3
 bitmap font's 63 pt bbox while both PDFs paint them on the line (PyMuPDF extracts both within 1 pt
-of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **249 native**,
+of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **251 native**,
 **111 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)

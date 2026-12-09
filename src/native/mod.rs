@@ -747,6 +747,7 @@ impl Engine {
             line_break_pending: false,
             protected_end: 0,
             text_seen: false,
+            last_leaf_start: 0,
         };
         for (index, block) in document.blocks.iter().enumerate() {
             let first_item = cursor.out.items.len();
@@ -772,18 +773,27 @@ impl Engine {
         // the row and cell blocks before its end-of-range guard, so the
         // clipboard keeps it (measured after a table, and after an empty
         // display formula in a cell - see `protected_end`).
-        let mut keep = cursor.out.text.trim_end_matches('\n').len();
-        for item in &cursor.out.items {
-            match item {
-                Placed::Text(t) if !t.range.is_empty() => keep = keep.max(t.range.end),
-                Placed::IndexOnly(i) => keep = keep.max(i.range.end),
-                _ => {}
+        let keep = if cursor.out.text.len() == cursor.last_leaf_start {
+            // The last block contributed no text: its exit was never emitted,
+            // so nothing is pending and every earlier separator stays
+            // (measured: a document ending in an empty list item or quote
+            // keeps the previous block's newline).
+            cursor.out.text.len()
+        } else {
+            let mut keep = cursor.out.text.trim_end_matches('\n').len();
+            for item in &cursor.out.items {
+                match item {
+                    Placed::Text(t) if !t.range.is_empty() => keep = keep.max(t.range.end),
+                    Placed::IndexOnly(i) => keep = keep.max(i.range.end),
+                    _ => {}
+                }
             }
+            if cursor.out.text[..keep].ends_with('\n') {
+                keep -= 1;
+            }
+            keep.max(cursor.protected_end)
         }
-        if cursor.out.text[..keep].ends_with('\n') {
-            keep -= 1;
-        }
-        keep = keep.max(cursor.protected_end).min(cursor.out.text.len());
+        .min(cursor.out.text.len());
         cursor.out.text.truncate(keep);
         // A run whose trailing separator was trimmed must not point past the
         // index: selection, hit testing and the PDF text map all slice it.
@@ -1638,6 +1648,9 @@ struct Cursor<'a> {
     /// gets one newline between blocks instead of a paragraph blank line
     /// until some actual text appears.
     text_seen: bool,
+    /// Index length when the last block (in reading order) started: the trim
+    /// only suppresses a pending exit the last block actually emitted.
+    last_leaf_start: usize,
 }
 
 /// What a paragraph segment is: a text run, an image (own row) or a painted
@@ -2224,6 +2237,25 @@ impl<'a> Cursor<'a> {
         self.text_item_with(x, y, layout, source, "\n");
     }
 
+    /// A text run whose block margins belong to its box (a failed formula's
+    /// `.katex-display` margins live inside the overflow span, so the block
+    /// extent includes them even though they paint nothing).
+    fn text_item_margined(
+        &mut self,
+        x: f32,
+        y: f32,
+        layout: Layout<Brush>,
+        source: &str,
+        suffix: &str,
+        pad: f32,
+    ) {
+        self.text_item_with(x, y, layout, source, suffix);
+        if let Some(Placed::Text(t)) = self.out.items.last_mut() {
+            t.pad_top = pad;
+            t.pad_bottom = pad;
+        }
+    }
+
     /// A paragraph run: Chromium copies a paragraph break as a blank line.
     fn text_item_para(&mut self, x: f32, y: f32, layout: Layout<Brush>, source: &str) {
         self.text_item_with(x, y, layout, source, "\n\n");
@@ -2311,6 +2343,10 @@ impl<'a> Cursor<'a> {
     /// started (after margin resolution). The margin below the block stays in
     /// `pending` until the next block collapses it.
     fn block(&mut self, block: &Block, depth: usize) -> f32 {
+        // The last block to start is the last leaf in reading order: if it
+        // contributes no text at all, Blink has no pending exit to suppress
+        // and the final trim must keep every earlier separator.
+        self.last_leaf_start = self.out.text.len();
         let theme = *self.theme;
         let s = self.scale;
         // Absolute CSS lengths (px padding, borders, radii): physical on
@@ -2354,6 +2390,13 @@ impl<'a> Cursor<'a> {
                 let pad = 18.0 * abs;
                 let pad_x = 20.0 * abs;
                 let text = code.chunks.concat();
+                // An empty pre has an empty text node, but its block exit
+                // newline is still emitted when content follows (the
+                // clipboard starts with it); at the document end the trim
+                // removes it again.
+                if text.is_empty() {
+                    self.index_push("\n");
+                }
                 let mut layouts = Vec::new();
                 let mut total = 0.0f32;
                 // `split_inclusive` keeps each line's own newline in the copy
@@ -2451,6 +2494,10 @@ impl<'a> Cursor<'a> {
                     // A browser bullet is not selectable and never copied.
                     self.text_marker(text_x - marker_w, self.y, marker_layout, &marker);
                     self.indent = text_x;
+                    // The item's own content starts here: an empty final item
+                    // leaves the pending index exactly at this point, and the
+                    // final trim must then keep every earlier separator.
+                    self.last_leaf_start = self.out.text.len();
                     let before = self.out.items.len();
                     for child in children {
                         self.block(child, depth + 1);
@@ -2996,33 +3043,64 @@ impl<'a> Cursor<'a> {
                     self.math_block(&m, &math_copy_text(tex), suffix, true, margin, font_size)
                 });
         if !rendered {
-            // KaTeX renders a failed formula as its bare source in red at
-            // the INHERITED font and line box: there is no `.katex-display`
-            // wrapper for an error, so no margins, no 1.21em, no nowrap
-            // (measured at 1x: 16.5 px serif, line-height 27.72, wrapping,
-            // `.math-display` margins 0). `font_size` is 1.21em of the
-            // inherited size.
-            let flat = FlatInline { text: math_copy_text(tex), ..Default::default() };
-            let mut styles = Vec::new();
-            if strong {
-                styles.push(StyleRun::new(0..flat.text.len(), InlineStyle::Strong));
+            let source = math_copy_text(tex);
+            if media::math_error_is_undefined(tex) {
+                // KaTeX does not throw for an unknown command: it renders
+                // the source in red inside the normal `.katex` box - 1.21em
+                // KaTeX_Main on a 1.2 line box, centred, between
+                // `.katex-display`'s 1em margins (measured at h1: 39.93 px
+                // text, 47.92 px line, 33 px margins). `.katex` is nowrap:
+                // a long source stays on one line and overflows the column
+                // (the app scrolls it). `font_size` is 1.21em of the
+                // inherited size.
+                let column = (self.width - self.indent).max(1.0);
+                let layout = self.engine.text_layout_boxes(
+                    &source,
+                    1.0e6,
+                    font_size,
+                    SERIF,
+                    color([204, 0, 0]),
+                    &[],
+                    1.2,
+                    Alignment::Start,
+                    parley::BaseDirection::Ltr,
+                    &[],
+                );
+                let w = layout.width();
+                let x = self.indent + ((column - w) / 2.0).max(0.0);
+                let h = layout.height();
+                let y = self.y + margin;
+                self.text_item_margined(x, y, layout, &source, suffix, margin);
+                self.y = y + h + margin;
+            } else {
+                // A thrown parse error is the page's bare `.katex-error`
+                // span at the INHERITED font and line box: no wrapper, no
+                // 1.21em, no margins, wrapping normally (measured at 1x:
+                // 16.5 px serif, line-height 27.72; at h1 33 px/40.26 with
+                // the heading's 600 weight). `font_size` is 1.21em of the
+                // inherited size.
+                let flat = FlatInline { text: source, ..Default::default() };
+                let mut styles = Vec::new();
+                if strong {
+                    styles.push(StyleRun::new(0..flat.text.len(), InlineStyle::Strong));
+                }
+                if italic {
+                    styles.push(StyleRun::new(0..flat.text.len(), InlineStyle::Emphasis));
+                }
+                let h = self.text_flat(
+                    &flat,
+                    self.indent,
+                    self.width - self.indent,
+                    font_size / 1.21,
+                    SERIF,
+                    color([204, 0, 0]),
+                    &styles,
+                    line,
+                    suffix,
+                    (false, false),
+                );
+                self.y += h;
             }
-            if italic {
-                styles.push(StyleRun::new(0..flat.text.len(), InlineStyle::Emphasis));
-            }
-            let h = self.text_flat(
-                &flat,
-                self.indent,
-                self.width - self.indent,
-                font_size / 1.21,
-                SERIF,
-                color([204, 0, 0]),
-                &styles,
-                line,
-                suffix,
-                (false, false),
-            );
-            self.y += h;
         }
         // What follows a formula starts on a new line.
         self.at_line_start = true;
@@ -3418,10 +3496,42 @@ impl<'a> Cursor<'a> {
                                 height: h,
                             });
                         }
-                        // Unrenderable: KaTeX shows the bare source in red
-                        // at the cell's own font and line box, wrapping
-                        // normally - an error has no `.katex-display`
-                        // wrapper, so no 1.21em and no margins.
+                        // Unrenderable. An unknown control sequence is not
+                        // thrown by KaTeX: it is red 1.21em KaTeX_Main text
+                        // on a 1.2 line box between the display's 1em
+                        // margins. Every other error is the page's bare
+                        // `.katex-error` at the cell's own font and line
+                        // box, wrapping normally.
+                        None if media::math_error_is_undefined(tex) => {
+                            // `.katex` is nowrap: the source stays on one
+                            // line even when it overflows the cell.
+                            let layout = self.engine.text_layout_boxes(
+                                tex,
+                                1.0e6,
+                                1.21 * size,
+                                SERIF,
+                                color([204, 0, 0]),
+                                &[],
+                                1.2,
+                                Alignment::Start,
+                                parley::BaseDirection::Ltr,
+                                &[],
+                            );
+                            let line_h = strut_height(&layout, 1.2 * 1.21 * size * s);
+                            let h = margin + line_h + margin;
+                            width = width.max(layout.width());
+                            height += h;
+                            pieces.push(CellPiece::Text {
+                                layout,
+                                text: tex.to_string(),
+                                display: tex.to_string(),
+                                verbatim: Vec::new(),
+                                math: Vec::new(),
+                                dy: margin,
+                                block: true,
+                                height: h,
+                            });
+                        }
                         None => {
                             let layout = self.engine.text_layout(
                                 tex,
@@ -10662,6 +10772,7 @@ mod tests {
     }
 
     #[test]
+    #[test]
     fn a_final_hard_break_drops_one_newline() {
         // Blink's Advance stops at the end of the range before handling the
         // document's last <br>: n breaks copy n-1 newlines.
@@ -10690,6 +10801,26 @@ mod tests {
             laid("paragraph\n\n```\ncode line\n```\n").text,
             "paragraph\n\ncode line"
         );
+        // An empty pre contributes its exit newline when content follows.
+        assert_eq!(laid("```\n```\n\npara\n").text, "\npara");
+        // A final empty block leaves the previous separator pending.
+        assert_eq!(laid("- one\n- \n").text, "one\n");
+        assert_eq!(laid("hello\n\n- \n").text, "hello\n\n");
+        assert_eq!(laid("para\n\n> \n").text, "para\n\n");
+    }
+
+    #[test]
+    fn an_undefined_command_is_red_text_in_a_math_box() {
+        // KaTeX does not throw for an unknown command: the source is red
+        // KaTeX_Main inside `.katex` - 1.21em on a 1.2 line box between
+        // `.katex-display`'s 1em margins (measured: 57 px standalone).
+        let laid = Engine::new().layout(
+            &Document::parse("$$\\undefinedcmd$$\n"),
+            788.0, 1.0, None, &Theme::light(),
+        );
+        let h = laid.blocks[0].y1 - laid.blocks[0].y0;
+        assert!((h - 57.0).abs() < 0.5, "undefined-command block {h} != 57");
+        assert_eq!(laid.text, "\\undefinedcmd");
     }
 
     #[test]
