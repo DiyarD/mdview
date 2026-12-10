@@ -157,7 +157,9 @@ async function main() {
     web = read.result.value;
   }
   if (web === sentinel) throw new Error("clipboard never received the copy");
-  if (web !== sentinel && web === "") throw new Error("empty clipboard after copy");
+  // An empty clipboard is a real answer for a document whose only content is
+  // a replaced element with no alt text (a broken image): the copy happened,
+  // it serialized to nothing. The sentinel check above proves it is fresh.
   ws.close();
   chrome.kill();
   server.close();

@@ -700,7 +700,17 @@ last emitting block is ordinary text trims it (`hello\n\n---\n` copies `hello`).
 inline content in a `display:contents` wrapper: its text collapses, `<br>` ends a line, `<img>` is a
 replaced box (its alt text is copied even when empty), `<hr>` is an empty block and `<details>` is a
 block whose generated summary reads "Details" and whose content is hidden unless `open` - the same
-on screen and in print (measured: Chromium prints a closed details collapsed too). The copy gate runs
+on screen and in print (measured: Chromium prints a closed details collapsed too).
+
+A replaced element is content, not whitespace: it interrupts space collapsing (whitespace on
+both sides survives, `<div>\n<img src=x>\n</div>` copies `<div>  </div>`), and it leaves the
+iterator's last character on the element rather than on a newline. A following block boundary
+therefore still emits its own newline (`- <img src=x><hr>` copies one), and a run continuing after
+it is not at a line start (`- <img src=x>\n  more` copies ` more`). The exits of the page chrome
+after the content are copied only when the kept tail is such a protected element - a replaced box
+or a details summary: with the contents pill laid out (two or more headings) those add two
+newlines, while a document ending in ordinary text, a code block or a table row terminator copies
+none of them (measured per final block kind). The copy gate runs
 `tools/parity/corpus.md`, `tools/parity/code-blank.md` (a fence ending in a blank line) and
 `tools/parity/endings.md`, so the rules stay measured rather than assumed. The tool compares every
 fixture
@@ -887,8 +897,22 @@ block-height deltas (pin 18 pt on field-notes, measured 17.4; 8 pt where measure
 single word over 30 pt or any word pair over 500 pt apart on the same page fails. Emoji words are
 the one documented exception to the top-edge check: poppler computes their box top from the Type 3
 bitmap font's 63 pt bbox while both PDFs paint them on the line (PyMuPDF extracts both within 1 pt
-of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **256 native**,
+of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **260 native**,
 **112 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
+
+**Inline replaced boxes (2026-12-11).** A raw `<img>` inside a paragraph stays on the text line:
+its bottom sits on the line's baseline, and the line box is the tallest ascent (strut or image)
+plus the strut descent, so a mid-paragraph image grows its line like the page does (an 80 px
+image in a wrapped three-line paragraph: web 102.33 px, native 102.33 px). Two things were
+measured wrong before: the growth was discarded when the run continued after the image (the next
+run overlapped it), and the strut split came from parley's typographic metrics, not the browser's.
+A run continuing after the box shares its first line - it is laid out at the line top and shifted
+onto the box's line, so only its later lines add height. The strut for that line is computed from
+the font tables the way Blink resolves it: OS/2 typographic metrics when the font requests them,
+the Windows metrics on Windows, hhea elsewhere, plus half-leading truncated to whole pixels. The
+model reproduces Chrome's `fontBoundingBoxAscent`/baseline at four sizes, three line-heights and
+three font stacks (serif, sans, mono); on Windows the 16.5 px serif strut is 19/8.72 px where
+parley reports 17/11.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)
 - Swap the default; keep the old path behind `--webview` for one release; delete `wry`/`tao`, CM6, and

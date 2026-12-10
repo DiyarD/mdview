@@ -70,6 +70,29 @@ pub fn raw_text(input: &str) -> String {
     tokenizer.sink.out.into_inner()
 }
 
+/// What the last laid-out thing in an HTML block fragment was, which decides
+/// whether its trailing separator survives the document-final trim.
+#[cfg(feature = "native")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TailExit {
+    /// Ordinary text or a final `<br>`: the block's separator is pending and
+    /// the trim drops it.
+    #[default]
+    None,
+    /// A replaced element (an image): its line box reaches the block's exit
+    /// node even when it emitted no text (an empty alt).
+    Replaced,
+    /// A details summary: its list-item line reaches the exit node.
+    Summary,
+}
+
+#[cfg(feature = "native")]
+impl TailExit {
+    pub fn keeps_exit(self) -> bool {
+        !matches!(self, TailExit::None)
+    }
+}
+
 /// What a browser copies from one sanitized HTML block.
 ///
 /// The input is the fragment the page renders (the block wrapper is
@@ -80,6 +103,7 @@ pub fn raw_text(input: &str) -> String {
 /// one), `<hr>` is an empty block boundary and `<details>` is a block whose
 /// user-agent summary reads "Details" and whose content is hidden unless
 /// `open`. `<a>` is transparent.
+#[cfg(feature = "native")]
 #[derive(Debug, Default, Clone)]
 pub struct HtmlBlockCopy {
     /// The text, with one `\n` per line break or block boundary.
@@ -87,13 +111,11 @@ pub struct HtmlBlockCopy {
     /// At least one line box was laid out: an image with no alt text still
     /// ends a line, so the block exit newline exists even with no text.
     pub laid_out: bool,
-    /// Bytes from the end of `text` that survive the document-final trim.
-    /// A replaced element (an image) or a details summary keeps its whole
-    /// trailing newline; a final `<br>` collapses its empty last line, and
-    /// ordinary text ends with the block's own separator, which is pending.
-    pub tail_keep: usize,
+    /// The last laid-out thing in the fragment (see [`TailExit`]).
+    pub tail: TailExit,
 }
 
+#[cfg(feature = "native")]
 pub fn html_block_copy(input: &str) -> HtmlBlockCopy {
     struct CopySink {
         out: RefCell<HtmlBlockCopy>,
@@ -116,8 +138,12 @@ pub fn html_block_copy(input: &str) -> HtmlBlockCopy {
         fn push_text(&self, ch: char) {
             let mut out = self.out.borrow_mut();
             if ch.is_ascii_whitespace() {
-                // A collapsible space disappears at a line start.
-                if !out.text.is_empty() && !out.text.ends_with('\n') {
+                // A collapsible space disappears at a line start. A replaced
+                // box is content on the line even when it copied nothing, so
+                // whitespace after it is not at a line start.
+                if (!out.text.is_empty() || *self.last.borrow() == 'i')
+                    && !out.text.ends_with('\n')
+                {
                     *self.pending_space.borrow_mut() = true;
                 }
                 return;
@@ -129,6 +155,16 @@ pub fn html_block_copy(input: &str) -> HtmlBlockCopy {
             out.text.push(ch);
             out.laid_out = true;
             *self.last.borrow_mut() = 't';
+        }
+        /// Append an attribute value verbatim: an attribute is not a text
+        /// node, so its spaces neither collapse nor disappear at a line edge.
+        fn push_verbatim(&self, text: &str) {
+            let mut out = self.out.borrow_mut();
+            out.text.push_str(text);
+            *self.pending_space.borrow_mut() = false;
+            if !text.is_empty() {
+                out.laid_out = true;
+            }
         }
     }
     impl TokenSink for CopySink {
@@ -189,10 +225,18 @@ pub fn html_block_copy(input: &str) -> HtmlBlockCopy {
                         *self.last.borrow_mut() = 'b';
                     }
                     "img" if tag.kind == TagKind::StartTag => {
-                        let alt = attr(&tag, "alt").unwrap_or("").to_string();
-                        for ch in alt.chars() {
-                            self.push_text(ch);
+                        // A replaced box interrupts whitespace collapsing:
+                        // the space before it is real text, and whitespace
+                        // after it starts a new run (measured: `<div>a
+                        // <img>b</div>` keeps both spaces around an empty-alt
+                        // image).
+                        if *self.pending_space.borrow() {
+                            self.out.borrow_mut().text.push(' ');
+                            *self.pending_space.borrow_mut() = false;
                         }
+                        // The alt attribute copies verbatim (spaces included)
+                        // and the replaced box exists even without one.
+                        self.push_verbatim(attr(&tag, "alt").unwrap_or(""));
                         self.out.borrow_mut().laid_out = true;
                         *self.last.borrow_mut() = 'i';
                     }
@@ -218,18 +262,20 @@ pub fn html_block_copy(input: &str) -> HtmlBlockCopy {
     tokenizer.end();
     let sink = tokenizer.sink;
     let mut out = sink.out.into_inner();
-    // A final <br> ends an empty line box that collapses: its last newline
-    // never reaches the clipboard (measured: `hello\n\n<br>` copies `hello`,
-    // `hello\n\n<br><br>` copies `hello\n\n\n` - one break survives per extra
-    // br). A replaced box or a details summary keeps its whole tail instead.
-    out.tail_keep = match *sink.last.borrow() {
-        'i' | 'd' => out.text.len(),
-        _ => 0,
+    // A final <br> ends an empty line box that collapses, and ordinary text
+    // ends with the block's pending separator; a replaced box or details
+    // summary reaches the exit node and keeps it (measured: an image keeps
+    // its trailing newline even with empty alt).
+    out.tail = match *sink.last.borrow() {
+        'i' => TailExit::Replaced,
+        'd' => TailExit::Summary,
+        _ => TailExit::None,
     };
     out
 }
 
 /// An inline `<img>` tag from the sanitized stream.
+#[cfg(feature = "native")]
 pub struct InlineImage {
     pub src: String,
     pub alt: String,
@@ -240,6 +286,7 @@ pub struct InlineImage {
 
 /// The attributes of an inline `<img>` tag, if `input` is one. The input is
 /// already sanitized, so the URL and attributes are filtered.
+#[cfg(feature = "native")]
 pub fn inline_image(input: &str) -> Option<InlineImage> {
     struct ImgSink {
         out: RefCell<Option<InlineImage>>,
@@ -274,18 +321,26 @@ pub fn inline_image(input: &str) -> Option<InlineImage> {
 }
 
 /// The copy contribution of one raw inline tag from the sanitized stream.
+#[cfg(feature = "native")]
 pub enum InlineTagCopy {
     /// `<br>`: a line break in copied text and on screen.
     LineBreak,
     /// `<img>`: its alt attribute, copied verbatim (an attribute is not a
     /// text node, so its spaces neither collapse nor trim).
     AltText(String),
+    /// `<hr>`: a block boundary with a painted rule.
+    Rule,
+    /// `<details>`: a block with a generated summary and hidden content
+    /// unless it carries `open`.
+    DetailsStart { open: bool },
+    DetailsEnd,
     /// Any other tag: it contributes through its content, which the caller
-    /// sees as sibling inlines (`<a>`, `<details>`).
+    /// sees as sibling inlines (`<a>`).
     Nothing,
 }
 
 /// Classify one raw inline tag for the copy index.
+#[cfg(feature = "native")]
 pub fn inline_tag_copy(input: &str) -> InlineTagCopy {
     struct TagSink {
         out: RefCell<InlineTagCopy>,
@@ -294,15 +349,25 @@ pub fn inline_tag_copy(input: &str) -> InlineTagCopy {
         type Handle = ();
         fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
             if let Token::TagToken(tag) = token {
-                if tag.kind == TagKind::StartTag {
-                    match tag.name.as_ref() {
+                match tag.kind {
+                    TagKind::StartTag => match tag.name.as_ref() {
                         "br" => *self.out.borrow_mut() = InlineTagCopy::LineBreak,
                         "img" => {
                             *self.out.borrow_mut() =
                                 InlineTagCopy::AltText(attr(&tag, "alt").unwrap_or("").to_string())
                         }
+                        "hr" => *self.out.borrow_mut() = InlineTagCopy::Rule,
+                        "details" => {
+                            *self.out.borrow_mut() = InlineTagCopy::DetailsStart {
+                                open: tag.attrs.iter().any(|a| a.name.local.as_ref() == "open"),
+                            }
+                        }
                         _ => {}
+                    },
+                    TagKind::EndTag if tag.name.as_ref() == "details" => {
+                        *self.out.borrow_mut() = InlineTagCopy::DetailsEnd;
                     }
+                    _ => {}
                 }
             }
             TokenSinkResult::Continue

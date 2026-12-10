@@ -26,7 +26,9 @@ use tao::{
 };
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
-use crate::doc::{alt_text, Block, CodeBlock, Document, Heading, ImageInline, Inline, TableBlock};
+use crate::doc::{
+    alt_text, Block, CodeBlock, Document, Heading, ImageInline, Inline, LinkInline, TableBlock,
+};
 
 /// Phase 6: pagination for printing, and the PDF backend that follows.
 pub mod print;
@@ -323,6 +325,12 @@ pub struct LaidOut {
     /// The text of every placed run, in reading order, separated by newlines.
     /// One index for selection, copy, find and annotations.
     pub text: String,
+    /// The kept text ends at a protected tail (a replaced element's line or a
+    /// details summary): Blink's range end reaches the page-chrome ancestors
+    /// after it, so their block exits are copied too. Ordinary text, code and
+    /// table row terminators end before them (measured against the copy
+    /// oracle).
+    pub ends_at_exit: bool,
 }
 
 /// A text selection in `LaidOut.text` byte offsets. `anchor` is where the
@@ -566,6 +574,35 @@ fn baseline_descent(layout: &Layout<Brush>) -> f32 {
         .unwrap_or(0.0)
 }
 
+/// The browser's strut for a font at `size` with `line_height`: font ascent
+/// and descent plus half-leading, the half-leading truncated like Blink lays
+/// out line boxes. The font metrics are the ones the platform's browser uses:
+/// OS/2 typographic metrics when the font asks for them, the Windows metrics
+/// on Windows (measured: canvas `fontBoundingBoxAscent` of Palatino Linotype
+/// at 16.5px is 17/5), hhea elsewhere.
+fn browser_strut(font: &parley::FontData, size: f32, line_height: f32) -> Option<(f32, f32)> {
+    use skrifa::raw::TableProvider as _;
+    let f = FontRef::from_index(font.data.as_ref(), font.index).ok()?;
+    let upem = f.head().ok()?.units_per_em() as f32;
+    let scale = size / upem;
+    let os2 = f.os2().ok();
+    let hhea = f.hhea().ok();
+    let typo = os2
+        .as_ref()
+        .is_some_and(|o| o.fs_selection().contains(skrifa::raw::tables::os2::SelectionFlags::USE_TYPO_METRICS));
+    let (a, d) = match (os2, hhea) {
+        (Some(o), _) if typo => {
+            (o.s_typo_ascender() as f32, -(o.s_typo_descender() as f32))
+        }
+        (Some(o), _) if cfg!(windows) => (o.us_win_ascent() as f32, o.us_win_descent() as f32),
+        (_, Some(h)) => (h.ascender().to_i16() as f32, -(h.descender().to_i16() as f32)),
+        _ => return None,
+    };
+    let (a, d) = ((a * scale).round(), (d * scale).round());
+    let half = ((line_height - a - d) / 2.0).floor().max(0.0);
+    Some((a + half, line_height - a - half))
+}
+
 /* ============================== font engine ============================== */
 
 pub struct Engine {
@@ -752,6 +789,12 @@ impl Engine {
             line_used: 0.0,
             run_x: None,
             line_top: 0.0,
+            box_seen: false,
+            replaced_tail: false,
+            line_ascent: 0.0,
+            line_descent: 0.0,
+            run_first_line: 0.0,
+            run_lines: 0,
         };
         // The last leaf start reached inside each top-level block, recorded
         // when that block finishes: the final trim anchors on the last
@@ -787,6 +830,7 @@ impl Engine {
         // clipboard keeps it (measured after a table, and after an empty
         // display formula in a cell - see `protected_end`).
         let mut keep = cursor.out.text.trim_end_matches('\n').len();
+        let base = keep;
         for item in &cursor.out.items {
             match item {
                 Placed::Text(t) if !t.range.is_empty() => keep = keep.max(t.range.end),
@@ -809,13 +853,16 @@ impl Engine {
             .enumerate()
             .rev()
             .find_map(|(i, block)| exit_decision(block).map(|decides| (i, decides)));
+        let mut tail_keep = 0;
         if let Some((i, decides)) = significant {
             if decides {
                 keep = keep.max(leaf_at_block_end[i]);
             }
             keep = keep.max(tail_at_block_end[i]);
+            tail_keep = tail_at_block_end[i];
         }
         let keep = keep.min(cursor.out.text.len());
+        cursor.out.ends_at_exit = keep > base && keep == tail_keep;
         cursor.out.text.truncate(keep);
         // A run whose trailing separator was trimmed must not point past the
         // index: selection, hit testing and the PDF text map all slice it.
@@ -903,7 +950,7 @@ impl Engine {
         base: parley::BaseDirection,
     ) -> Layout<Brush> {
         self.text_layout_boxes(
-            text, width, base_size, family, brush, styles, line_height, align, base, &[],
+            text, width, 0.0, base_size, family, brush, styles, line_height, align, base, &[],
         )
     }
 
@@ -914,6 +961,7 @@ impl Engine {
         &mut self,
         text: &str,
         width: f32,
+        first_indent: f32,
         base_size: f32,
         family: &str,
         brush: Brush,
@@ -1008,6 +1056,12 @@ impl Engine {
         }
         let mut layout = builder.build(text);
         layout.set_alignment(align, Default::default());
+        if first_indent != 0.0 {
+            // A run continuing a line after an inline box starts at the box's
+            // right edge, but only its first line is narrowed: wrapped lines
+            // use the full column again.
+            layout.set_text_indent(first_indent, parley::IndentOptions::default());
+        }
         layout.break_all_lines(Some(width));
         layout
     }
@@ -1155,6 +1209,24 @@ impl FlatInline {
             self.verbatim = vec![0..self.text.len()];
         }
         self.pending_space = false;
+    }
+
+    /// Append another flattened run after this one, shifting its ranges.
+    fn append(&mut self, mut other: FlatInline) {
+        let shift = self.text.len();
+        let moved = |r: &mut std::ops::Range<usize>| {
+            *r = r.start + shift..r.end + shift;
+        };
+        other.styles.iter_mut().for_each(|r| moved(&mut r.range));
+        other.math.iter_mut().for_each(|m| moved(&mut m.range));
+        other.verbatim.iter_mut().for_each(moved);
+        self.box_first = (shift == 0 && other.box_first) || self.box_first;
+        self.box_last = other.box_last;
+        self.pending_space = other.pending_space;
+        self.styles.extend(other.styles);
+        self.math.extend(other.math);
+        self.verbatim.extend(other.verbatim);
+        self.text.push_str(&other.text);
     }
 
     /// Whether byte `at` is part of a verbatim range.
@@ -1374,6 +1446,9 @@ impl FlatInline {
                                 collapse_ws(&crate::sanitize::raw_text(html)),
                                 None,
                             )),
+                            crate::sanitize::InlineTagCopy::Rule
+                            | crate::sanitize::InlineTagCopy::DetailsStart { .. }
+                            | crate::sanitize::InlineTagCopy::DetailsEnd => {}
                         }
                     }
                     // A soft break is the source newline inside a paragraph:
@@ -1779,6 +1854,24 @@ struct Cursor<'a> {
     /// Top y of the last line laid out: a run continuing a line after an
     /// inline box starts here, not below the whole previous run.
     line_top: f32,
+    /// A replaced box (image, checkbox) has been emitted. Blink's text state
+    /// counts it as emitted even when it contributes no character (an image
+    /// with empty alt), which decides later block separators and whether a
+    /// leading <br> copies.
+    box_seen: bool,
+    /// The last thing emitted was a replaced box: a collapsible space before
+    /// it is not at a line edge, so a following boundary keeps it.
+    replaced_tail: bool,
+    /// Ascent and descent of the last laid-out text line: a replaced box sits
+    /// on its baseline, so a taller image grows the line box.
+    line_ascent: f32,
+    line_descent: f32,
+    /// Height of the first line of the last text run: a run continuing after
+    /// an inline box shares that line, so only its later lines add height.
+    run_first_line: f32,
+    /// Line count of the last text run: a one-line run shares the whole line
+    /// with an inline box, so the line's ascent is the max of both.
+    run_lines: usize,
 }
 
 /// What a paragraph segment is: a text run, an image (own row) or a painted
@@ -2094,9 +2187,293 @@ fn table_alignment(a: Option<&pulldown_cmark::Alignment>) -> Alignment {
     }
 }
 
+/// A block-level raw element in a paragraph's inline flow.
+#[derive(Clone, Copy, PartialEq)]
+enum Mark {
+    Rule,
+    DetailsStart { open: bool },
+    DetailsEnd,
+}
+
+/// Classify one inline as a block-level raw element: `<hr>`, `<details>` and
+/// markdown's own inline rule. Everything else is ordinary inline content.
+fn inline_mark(inline: &Inline) -> Option<Mark> {
+    match inline {
+        Inline::Rule => Some(Mark::Rule),
+        Inline::InlineHtml(html) | Inline::Html(html) => {
+            match crate::sanitize::inline_tag_copy(html) {
+                crate::sanitize::InlineTagCopy::Rule => Some(Mark::Rule),
+                crate::sanitize::InlineTagCopy::DetailsStart { open } => {
+                    Some(Mark::DetailsStart { open })
+                }
+                crate::sanitize::InlineTagCopy::DetailsEnd => Some(Mark::DetailsEnd),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The children of an inline container that the hoisting walks through.
+fn container_children(inline: &Inline) -> Option<&[Inline]> {
+    match inline {
+        Inline::Emphasis(c)
+        | Inline::Strong(c)
+        | Inline::Strikethrough(c)
+        | Inline::Subscript(c)
+        | Inline::Superscript(c) => Some(c),
+        Inline::Link(link) => Some(&link.content),
+        _ => None,
+    }
+}
+
+/// Rebuild a container around a run of its hoisted children.
+fn rebuild_container(source: &Inline, content: Vec<Inline>) -> Inline {
+    match source {
+        Inline::Emphasis(_) => Inline::Emphasis(content),
+        Inline::Strong(_) => Inline::Strong(content),
+        Inline::Strikethrough(_) => Inline::Strikethrough(content),
+        Inline::Subscript(_) => Inline::Subscript(content),
+        Inline::Superscript(_) => Inline::Superscript(content),
+        Inline::Link(link) => Inline::Link(Box::new(LinkInline {
+            dest: link.dest.clone(),
+            title: link.title.clone(),
+            email: link.email,
+            content,
+        })),
+        _ => unreachable!("not a container"),
+    }
+}
+
+/// Clone an inline tree iteratively: inline nesting has no depth limit and
+/// the derived `Clone` would recurse on a hostile document. Containers and an
+/// image's alt text are rebuilt level by level on an explicit stack.
+fn clone_inline(inline: &Inline) -> Inline {
+    enum Work<'a> {
+        Visit(&'a Inline),
+        List(&'a [Inline]),
+        Finish(&'a Inline),
+        FinishImage(&'a ImageInline),
+    }
+    let mut frames: Vec<Vec<Inline>> = vec![Vec::new()];
+    let mut work = vec![Work::Visit(inline)];
+    while let Some(job) = work.pop() {
+        match job {
+            Work::Visit(i) => {
+                if let Some(children) = container_children(i) {
+                    work.push(Work::Finish(i));
+                    work.push(Work::List(children));
+                } else if let Inline::Image(image) = i {
+                    work.push(Work::FinishImage(image));
+                    work.push(Work::List(&image.alt));
+                } else {
+                    // Leaves: strings and scalars, no nested inline lists.
+                    // Cloned variant by variant so `Inline` never needs a
+                    // derived (recursive) Clone.
+                    let leaf = match i {
+                        Inline::Text(t) => Inline::Text(t.clone()),
+                        Inline::Code(t) => Inline::Code(t.clone()),
+                        Inline::InlineMath(t) => Inline::InlineMath(t.clone()),
+                        Inline::DisplayMath(t) => Inline::DisplayMath(t.clone()),
+                        Inline::Html(t) => Inline::Html(t.clone()),
+                        Inline::InlineHtml(t) => Inline::InlineHtml(t.clone()),
+                        Inline::SoftBreak => Inline::SoftBreak,
+                        Inline::HardBreak => Inline::HardBreak,
+                        Inline::Rule => Inline::Rule,
+                        Inline::FootnoteReference(t) => Inline::FootnoteReference(t.clone()),
+                        Inline::TaskListMarker(done) => Inline::TaskListMarker(*done),
+                        Inline::Emphasis(_)
+                        | Inline::Strong(_)
+                        | Inline::Strikethrough(_)
+                        | Inline::Subscript(_)
+                        | Inline::Superscript(_)
+                        | Inline::Link(_)
+                        | Inline::Image(_) => unreachable!("containers are handled above"),
+                    };
+                    frames.last_mut().unwrap().push(leaf);
+                }
+            }
+            Work::List(list) => {
+                frames.push(Vec::new());
+                for item in list.iter().rev() {
+                    work.push(Work::Visit(item));
+                }
+            }
+            Work::Finish(container) => {
+                let run = frames.pop().expect("container frame");
+                frames.last_mut().unwrap().push(rebuild_container(container, run));
+            }
+            Work::FinishImage(image) => {
+                let alt = frames.pop().expect("alt frame");
+                frames.last_mut().unwrap().push(Inline::Image(Box::new(ImageInline {
+                    dest: image.dest.clone(),
+                    title: image.title.clone(),
+                    alt,
+                })));
+            }
+        }
+    }
+    frames.pop().and_then(|mut f| f.pop()).expect("one root inline")
+}
+
+/// Inline flow content owned by the hoisting walk, dropped iteratively: a
+/// hostile document can nest inlines without limit, and the derived drop glue
+/// would recurse on the rebuilt containers.
+struct Hoisted(Vec<Inline>);
+
+impl std::ops::Deref for Hoisted {
+    type Target = [Inline];
+    fn deref(&self) -> &[Inline] {
+        &self.0
+    }
+}
+
+impl Drop for Hoisted {
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.0);
+        while let Some(inline) = stack.pop() {
+            match inline {
+                Inline::Emphasis(c)
+                | Inline::Strong(c)
+                | Inline::Strikethrough(c)
+                | Inline::Subscript(c)
+                | Inline::Superscript(c) => stack.extend(c),
+                Inline::Link(link) => stack.extend(link.content),
+                Inline::Image(image) => stack.extend(image.alt),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Lift block-level raw elements out of a paragraph's inline tree and drop
+/// the content of a closed `<details>`, producing the flat item sequence the
+/// browser's parser leaves behind: the paragraph closes at the block, so the
+/// block is a sibling of the paragraph's text, and a container (`em`,
+/// `strong`, a link) is reopened on the far side by the parser's formatting
+/// element reconstruction. Iterative: inline nesting has no depth limit and
+/// this runs on untrusted documents.
+fn hoist_inline_blocks(inlines: &[Inline]) -> Hoisted {
+    /// Work in document order on an explicit stack.
+    enum Work<'a> {
+        /// Walk a list; `fresh` opens a frame for a container's children.
+        List(&'a [Inline], bool),
+        /// A container's children are done: split the frame at block markers
+        /// and reopen the container around each run.
+        Finish(&'a Inline),
+    }
+    let mut frames: Vec<Vec<Inline>> = vec![Vec::new()];
+    let mut work = vec![Work::List(inlines, false)];
+    // `<details>` nesting: shown frames and the count of closed ones that
+    // currently hide content.
+    let mut stack: Vec<(bool, bool)> = Vec::new(); // (shown, hidden_here)
+    let mut hidden = 0usize;
+    while let Some(job) = work.pop() {
+        match job {
+            Work::List(list, fresh) => {
+                if fresh {
+                    frames.push(Vec::new());
+                }
+                let mut i = 0usize;
+                while i < list.len() {
+                    let inline = &list[i];
+                    if let Some(mark) = inline_mark(inline) {
+                        match mark {
+                            Mark::DetailsStart { open } => {
+                                let shown = hidden == 0;
+                                let hidden_here = shown && !open;
+                                if hidden_here {
+                                    hidden += 1;
+                                }
+                                stack.push((shown, hidden_here));
+                                if shown {
+                                    frames.last_mut().unwrap().push(clone_inline(inline));
+                                }
+                            }
+                            Mark::DetailsEnd => {
+                                if let Some((shown, hidden_here)) = stack.pop() {
+                                    if hidden_here {
+                                        hidden -= 1;
+                                    }
+                                    if shown {
+                                        frames.last_mut().unwrap().push(clone_inline(inline));
+                                    }
+                                }
+                            }
+                            Mark::Rule => {
+                                if hidden == 0 {
+                                    frames.last_mut().unwrap().push(clone_inline(inline));
+                                }
+                            }
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(children) = container_children(inline) {
+                        // children, then finish, then the rest of this list.
+                        work.push(Work::List(&list[i + 1..], false));
+                        work.push(Work::Finish(inline));
+                        work.push(Work::List(children, true));
+                        break;
+                    }
+                    if hidden == 0 {
+                        frames.last_mut().unwrap().push(clone_inline(inline));
+                    }
+                    i += 1;
+                }
+            }
+            Work::Finish(container) => {
+                let inner = frames.pop().expect("container frame");
+                // Consume the frame: runs are moved into the reopened
+                // container, never cloned (a clone of a deep subtree
+                // recurses).
+                let mut run = Vec::new();
+                for item in inner {
+                    if inline_mark(&item).is_some() {
+                        if !run.is_empty() {
+                            frames
+                                .last_mut()
+                                .unwrap()
+                                .push(rebuild_container(container, std::mem::take(&mut run)));
+                        }
+                        frames.last_mut().unwrap().push(item);
+                    } else {
+                        run.push(item);
+                    }
+                }
+                if !run.is_empty() {
+                    frames.last_mut().unwrap().push(rebuild_container(container, run));
+                }
+            }
+        }
+    }
+    frames.pop().map(Hoisted).expect("root frame")
+}
+
 impl<'a> Cursor<'a> {
     fn push(&mut self, item: Placed) {
         self.out.items.push(item);
+    }
+
+    /// Move every display-list item placed since `from` down by `dy`: a text
+    /// run that shares a line with an inline box is laid out from the line top
+    /// and then shifted onto the box's taller line.
+    fn shift_items(&mut self, from: usize, dy: f32) {
+        if dy == 0.0 {
+            return;
+        }
+        for item in &mut self.out.items[from..] {
+            match item {
+                Placed::Text(t) => t.y += dy,
+                Placed::Rect(r) => r.y += dy,
+                Placed::Line(l) => {
+                    l.y1 += dy;
+                    l.y2 += dy;
+                }
+                Placed::Image(i) => i.y += dy,
+                Placed::IndexOnly(i) => i.y += dy,
+            }
+        }
     }
 
     fn text(
@@ -2142,6 +2519,7 @@ impl<'a> Cursor<'a> {
                 .text_layout_boxes(
                     &text,
                     w,
+                    0.0,
                     size,
                     family,
                     brush,
@@ -2252,10 +2630,13 @@ impl<'a> Cursor<'a> {
         // not a line edge: the space beside an image (even one with no alt
         // text) is copied.
         // A run continuing a line after an inline box starts where the box
-        // ended, with the remaining width.
-        let x = self.run_x.take().unwrap_or(x);
-        let width = width - (x - self.indent).max(0.0);
-        let start_trim = trim.0 || (self.at_line_start && !flat.box_first);
+        // ended. Only its first line is narrowed; wrapped lines use the full
+        // column, so this is a first-line indent rather than a width cut.
+        let offset = self.run_x.take().map_or(0.0, |rx| (rx - self.indent).max(0.0));
+        let x = if offset > 0.0 { self.indent } else { x };
+        // A replaced element leaves Blink's text state on the element itself,
+        // not on a newline: the run after it is not at a line start.
+        let start_trim = trim.0 || (self.at_line_start && !flat.box_first && !self.replaced_tail);
         // A paragraph whose own text already ends with a line break (a
         // trailing <br>) gets the paragraph's extra newline only: Blink emits
         // the paragraph break once after an existing newline.
@@ -2284,13 +2665,26 @@ impl<'a> Cursor<'a> {
             // the line breaks a <br>-only run leaves in the index.
             if flat.text.contains('\n') {
                 self.index_push(&flat.text);
-                // The line breaks are run content: the document-final trim
-                // drops the paragraph's own exit, not them.
-                self.tail_end = self.out.text.len();
-                self.index_push(suffix);
+                if flat.text.ends_with('\n') {
+                    // Blink's end guard stops before the last break of a run:
+                    // k trailing brs copy k-1 newlines, and the paragraph's
+                    // own exit is pending after them.
+                    self.tail_end = self.out.text.len() - 1;
+                } else {
+                    self.tail_end = self.out.text.len();
+                    self.index_push(suffix);
+                }
             } else if flat.text == " " {
                 self.index_push(" ");
             }
+            if flat.box_last {
+                // An empty run that ends on a replaced box still leaves
+                // Blink's text state on the element.
+                self.box_seen = true;
+                self.replaced_tail = true;
+            }
+            self.run_first_line = 0.0;
+            self.run_lines = 0;
             return 0.0;
         }
         let styles = map_styles(styles, &math);
@@ -2301,6 +2695,7 @@ impl<'a> Cursor<'a> {
         let layout = self.engine.text_layout_boxes(
             layout_text,
             width,
+            offset,
             size,
             family,
             brush,
@@ -2312,10 +2707,46 @@ impl<'a> Cursor<'a> {
         );
         // The line box is never shorter than the block's strut.
         let height = strut_height(&layout, size * line_height);
+        let strut = size * line_height;
+        self.run_first_line = layout
+            .lines()
+            .next()
+            .map_or(0.0, |l| l.metrics().line_height.max(strut));
+        self.run_lines = layout.lines().count();
         let last = layout.lines().last();
-        self.line_used = (x - self.indent) + last.map_or(0.0, |l| l.metrics().advance);
+        if let Some(l) = last {
+            let m = l.metrics();
+            self.line_ascent = (m.baseline - m.block_min_coord).max(0.0);
+            self.line_descent = (m.block_max_coord - m.baseline).max(0.0);
+        }
+        let advance = last.map_or(0.0, |l| l.metrics().advance);
+        let lead = if offset > 0.0 { offset } else { (x - self.indent).max(0.0) };
+        // A wrapped run's last line starts at the column edge, without the
+        // first-line indent.
+        self.line_used = if layout.lines().count() > 1 { advance } else { lead + advance };
         self.line_top = self.y + height - last.map_or(0.0, |l| l.metrics().line_height);
-        self.text_item_math(x, self.y, layout, &flat.text, suffix, &flat.verbatim, math);
+        // A leading <br> paints its empty line but copies nothing: Blink's
+        // text state has not emitted a character yet, so the break is not in
+        // the index (measured: `<br>text` copies `text`). Only the copy
+        // source shifts; the layout keeps the line.
+        let mut math = math;
+        let mut verbatim = flat.verbatim.clone();
+        let source = if !self.has_emitted() && flat.text.starts_with('\n') {
+            for m in &mut math {
+                m.index = m.index.start.saturating_sub(1)..m.index.end.saturating_sub(1);
+            }
+            verbatim = remap_ranges(&verbatim, 1, flat.text.len() - 1);
+            &flat.text[1..]
+        } else {
+            &flat.text[..]
+        };
+        self.text_item_math(x, self.y, layout, source, suffix, &verbatim, math);
+        if flat.box_last {
+            // The run ends on a replaced box: Blink's text state sits on the
+            // element, not on the separator, so a following block boundary
+            // still emits its newline.
+            self.replaced_tail = true;
+        }
         height
     }
 
@@ -2332,7 +2763,14 @@ impl<'a> Cursor<'a> {
         self.out.text.push_str(text);
         if !text.is_empty() {
             self.at_line_start = text.ends_with('\n');
+            self.replaced_tail = false;
         }
+    }
+
+    /// Whether the copy index has emitted anything: text or a replaced box.
+    /// Blink's text state counts an image even when its alt text is empty.
+    fn has_emitted(&self) -> bool {
+        !self.out.text.is_empty() || self.box_seen
     }
 
     /// [`Self::text_item_with`] for a run whose layout text is not its index
@@ -2694,25 +3132,42 @@ impl<'a> Cursor<'a> {
                 let exit = if copy.laid_out && !copy.text.ends_with('\n') { "\n" } else { "" };
                 let size = quote_font(self.quote);
                 let lines: Vec<&str> = copy.text.split('\n').collect();
+                // Blink's text state emits nothing before its first character:
+                // a fragment that starts with a line break copies from the
+                // first visible content (measured: `<br>\ntext` copies
+                // `text`). The line still paints.
+                let mut leading_break = !self.has_emitted() && copy.text.starts_with('\n');
                 for (i, line) in lines.iter().enumerate() {
                     let last = i + 1 == lines.len();
                     let suffix = if last { exit } else { "\n" };
                     if line.is_empty() {
-                        self.index_push(suffix);
+                        if leading_break {
+                            leading_break = false;
+                        } else {
+                            self.index_push(suffix);
+                        }
                         if !last {
                             // An empty line between two breaks is a line box.
                             self.y += size * LINE;
                         }
                         continue;
                     }
+                    leading_break = false;
                     let layout =
                         self.text_layout(line, width, size, SERIF, color(theme.fg), &[], LINE);
                     let h = strut_height(&layout, size * LINE);
                     self.text_item_with(left, self.y, layout, line, suffix);
                     self.y += h;
                 }
-                if copy.tail_keep > 0 {
-                    self.tail_end = self.out.text.len() - (copy.text.len() - copy.tail_keep);
+                // Only a top-level fragment reaches the page-chrome exits
+                // after it: a replaced tail nested in a list, quote, cell or
+                // footnote definition ends before its container's exit
+                // (measured). A details summary is a list-item line of its
+                // own and keeps its exit at any depth.
+                if copy.tail.keeps_exit()
+                    && (depth == 0 || copy.tail == crate::sanitize::TailExit::Summary)
+                {
+                    self.tail_end = self.out.text.len();
                 }
             }
             Block::MetadataBlock { .. } => {}
@@ -2773,6 +3228,54 @@ impl<'a> Cursor<'a> {
             );
             return;
         }
+        // The browser closes the paragraph at a block-level raw element and
+        // drops the content of a closed <details>: what reaches the layout is
+        // a flat sequence of text spans and block markers.
+        let hoisted = hoist_inline_blocks(inlines);
+        let inlines = &hoisted[..];
+        let mut block_seen = false;
+        let mut details: Vec<bool> = Vec::new();
+        let mut start = 0usize;
+        for i in 0..=inlines.len() {
+            let mark = inlines.get(i).and_then(inline_mark);
+            if i < inlines.len() && mark.is_none() {
+                continue;
+            }
+            if start < i {
+                let last = i == inlines.len();
+                self.paragraph_span(&inlines[start..i], para && last && !block_seen, !last);
+            }
+            let Some(mark) = mark else { break };
+            match mark {
+                Mark::Rule => {
+                    self.inline_block_boundary(&mut block_seen, para);
+                    self.inline_rule(quote_font(self.quote) * self.scale);
+                }
+                Mark::DetailsStart { open } => {
+                    self.inline_block_boundary(&mut block_seen, para);
+                    self.details_summary(
+                        quote_font(self.quote),
+                        if self.quote > 0 { 1.6 } else { LINE },
+                        color(self.theme.fg),
+                    );
+                    details.push(open);
+                }
+                Mark::DetailsEnd => {
+                    if details.pop().unwrap_or(false) {
+                        self.details_exit();
+                    }
+                }
+            }
+            start = i + 1;
+        }
+    }
+
+    /// One text span of a paragraph, between block boundaries. `para` is
+    /// whether its final separator is the paragraph's own (a blank line);
+    /// `before_block` is whether a block boundary follows and emits the
+    /// separator itself.
+    fn paragraph_span(&mut self, inlines: &[Inline], para: bool, before_block: bool) {
+        let s = self.scale;
         // Segment starts: an image owns its row, a checkbox is a painted
         // decoration and the following run starts at the marker itself (its
         // text contribution is the space).
@@ -2819,7 +3322,13 @@ impl<'a> Cursor<'a> {
             match kind {
                 Kind::Image => {
                     let suffix = if last {
-                        if para && self.text_seen { "\n\n" } else { "\n" }
+                        if before_block {
+                            ""
+                        } else if para && self.text_seen {
+                            "\n\n"
+                        } else {
+                            "\n"
+                        }
                     } else {
                         ""
                     };
@@ -2848,12 +3357,20 @@ impl<'a> Cursor<'a> {
                                 // The box sits on the current text line: its
                                 // top is the last line's, not the next one's.
                                 let x = self.indent + if on_line { self.line_used } else { 0.0 };
-                                let saved_y = self.y;
                                 if on_line {
                                     self.y = self.line_top;
+                                } else {
+                                    // The box starts a line at the cursor.
+                                    self.line_top = self.y;
+                                    self.line_ascent = 0.0;
+                                    self.line_descent = 0.0;
                                 }
                                 self.image(&image, img.width, Some(x), suffix);
-                                self.y = saved_y.max(self.y);
+                                // The line is as tall as the tallest ascent
+                                // (strut or image) plus the strut descent,
+                                // whether the box continued a line or began
+                                // one.
+                                self.y = self.line_top + self.line_ascent + self.line_descent;
                                 on_line = true;
                             }
                         }
@@ -2869,7 +3386,7 @@ impl<'a> Cursor<'a> {
                     self.checkbox(done);
                     // The marker stays in the run: its text contribution is
                     // the space after the checkbox.
-                    self.text_run(&inlines[*start..end], para && last, continues, trim);
+                    self.text_run(&inlines[*start..end], para && last, continues, trim, before_block && last);
                     self.indent = saved;
                 }
                 Kind::Math => {
@@ -2892,14 +3409,39 @@ impl<'a> Cursor<'a> {
                     if start < &end {
                         if on_line {
                             // Continue after an inline box on the same line:
-                            // same line top, x at the box's right edge.
+                            // the run's first line shares the box's line, so
+                            // only its later lines add height below it, and
+                            // the whole run moves down by the box overhang.
                             let saved_y = self.y;
-                            self.y = self.line_top;
+                            let top = self.line_top;
+                            let ascent_so_far = self.line_ascent;
+                            let descent_so_far = self.line_descent;
+                            self.y = top;
                             self.run_x = Some(self.indent + self.line_used);
-                            self.text_run(&inlines[*start..end], para && last, continues, trim);
-                            self.y = saved_y.max(self.y);
+                            let first_item = self.out.items.len();
+                            let first = self.text_run(
+                                &inlines[*start..end],
+                                para && last,
+                                continues,
+                                trim,
+                                before_block && last,
+                            );
+                            if first > 0.0 {
+                                if self.run_lines <= 1 {
+                                    // One line: it is the line the box sits
+                                    // on, so the line keeps the taller of the
+                                    // two ascents.
+                                    self.line_ascent = self.line_ascent.max(ascent_so_far);
+                                    self.line_descent = self.line_descent.max(descent_so_far);
+                                }
+                                let delta = (saved_y - top - first).max(0.0);
+                                self.shift_items(first_item, delta);
+                                self.y += delta;
+                            } else {
+                                self.y = saved_y.max(self.y);
+                            }
                         } else {
-                            self.text_run(&inlines[*start..end], para && last, continues, trim);
+                            self.text_run(&inlines[*start..end], para && last, continues, trim, before_block && last);
                         }
                         on_line = true;
                     }
@@ -2934,6 +3476,8 @@ impl<'a> Cursor<'a> {
         // The checkbox is content on the line: the space after it is not at
         // a line start.
         self.at_line_start = false;
+        self.box_seen = true;
+        self.replaced_tail = true;
     }
 
     /// The quote's own font size at the CURRENT depth: `blockquote{
@@ -2946,7 +3490,14 @@ impl<'a> Cursor<'a> {
     /// `para` is whether this run ends its paragraph; `continues` is whether
     /// inline content (an image or checkbox) follows on the same line, so the
     /// run's trailing space is not a line edge.
-    fn text_run(&mut self, inlines: &[Inline], para: bool, continues: bool, trim: (bool, bool)) {
+    fn text_run(
+        &mut self,
+        inlines: &[Inline],
+        para: bool,
+        continues: bool,
+        trim: (bool, bool),
+        before_block: bool,
+    ) -> f32 {
         let flat = FlatInline::from_inlines(inlines, accent(*self.theme), &self.footnotes);
         let (size, line) = if self.quote > 0 {
             // `.markdown-body blockquote{ font-style:italic; font-size:1.05em;
@@ -2959,6 +3510,9 @@ impl<'a> Cursor<'a> {
         // emphasis or a link: split it out of the flattened run.
         let pieces = flat.split_display_math();
         let count = pieces.len();
+        // Height of the run's first text line: callers that continue a line
+        // after an inline box need it to know how much of the line is shared.
+        let mut first_line = 0.0f32;
         for (k, piece) in pieces.iter().enumerate() {
             let last = k + 1 == count;
             // The run's last separator: a line break unless inline content
@@ -2966,6 +3520,9 @@ impl<'a> Cursor<'a> {
             // display formula is always a block.
             let suffix = if !last {
                 "\n"
+            } else if before_block {
+                // A block boundary follows: it emits the separator itself.
+                ""
             } else if continues {
                 ""
             } else if para {
@@ -3016,12 +3573,108 @@ impl<'a> Cursor<'a> {
                         suffix,
                         trim,
                     );
+                    if first_line == 0.0 {
+                        first_line = self.run_first_line;
+                    }
                     self.y += h;
                 }
             }
         }
         // The paragraph margin belongs to the block (see `css_margins`), not
         // to each run: a paragraph split around an image still gets one.
+        first_line
+    }
+
+    /// The newline a block-level raw element emits at a paragraph boundary.
+    /// The first one closes the paragraph: Blink emits the paragraph's exit
+    /// newline (only after a real text node has been copied) plus the extra
+    /// newline it appends after a `P` element. Later blocks just get their
+    /// leading newline, which Blink suppresses right after another newline.
+    fn inline_block_boundary(&mut self, seen: &mut bool, para: bool) {
+        // A replaced element's run ends on the element, not on a newline:
+        // Blink's last character is not '\n', so the boundary emits its
+        // newline even right after an image's separator.
+        let at_break = self.out.text.ends_with('\n') && !self.replaced_tail;
+        if !*seen && para && self.text_seen {
+            if !at_break {
+                self.inline_pop_space();
+                self.index_push("\n");
+            }
+            self.index_push("\n");
+        } else if self.has_emitted() && !at_break {
+            self.inline_pop_space();
+            self.index_push("\n");
+        }
+        // The boundary's newlines are the last leaf in reading order: a
+        // container that ends here keeps them (measured: `- x<hr>` copies
+        // "x\n" while `x<hr>` in a top-level paragraph copies "x").
+        self.last_leaf_start = self.out.text.len();
+        *seen = true;
+    }
+
+    /// Drop one trailing collapsible space: a boundary newline collapses it.
+    /// Verbatim copy text (an image's alt attribute) is not a text node and
+    /// keeps its spaces, and neither does a space that precedes a replaced
+    /// box: the box is content after it, not a line edge.
+    fn inline_pop_space(&mut self) {
+        if self.out.text.ends_with(' ')
+            && self.verbatim_end < self.out.text.len()
+            && !self.replaced_tail
+        {
+            self.out.text.pop();
+        }
+    }
+
+    /// An `<hr>` in a paragraph: the app's `hr{ height:1px; margin:2.6em auto }`
+    /// as a block between the split paragraphs. `em` is the font size the
+    /// margins resolve against (the block's own, scaled). Its bottom margin is
+    /// pending for the next block, exactly like a block-level rule.
+    fn inline_rule(&mut self, em: f32) {
+        self.y += self.pending.max(2.6 * em);
+        self.pending = 0.0;
+        let abs = self.abs;
+        let theme = *self.theme;
+        let left = self.indent;
+        let width = (self.width - left).max(80.0 * self.scale);
+        self.line(
+            left,
+            self.y,
+            left + width,
+            self.y,
+            abs.max(1.0),
+            [theme.border[0], theme.border[1], theme.border[2], 255],
+        );
+        self.y += abs;
+        self.pending = 2.6 * em;
+    }
+
+    /// The user-agent summary of a `<details>` block: a list-item line with
+    /// the generated "Details" label. Its exit newline reaches the details'
+    /// exit node, so a document-final summary keeps it.
+    fn details_summary(&mut self, size: f32, line: f32, brush: Brush) {
+        let h = self.text_block(
+            "Details",
+            self.indent,
+            (self.width - self.indent).max(80.0 * self.scale),
+            size,
+            SERIF,
+            brush,
+            &[],
+            line,
+            false,
+        );
+        self.y += h;
+        self.tail_end = self.out.text.len();
+    }
+
+    /// Close a shown `<details>`: the block's exit newline. At the document
+    /// end Blink's range stops before it, so it is not protected like the
+    /// summary's.
+    fn details_exit(&mut self) {
+        if !self.out.text.is_empty() && !self.out.text.ends_with('\n') {
+            self.inline_pop_space();
+            self.index_push("\n");
+        }
     }
 
     /// Place one image, scaled to the column. Undecodable or remote images
@@ -3056,6 +3709,8 @@ impl<'a> Cursor<'a> {
                     self.verbatim_end = self.out.text.len();
                 }
                 self.index_push(alt_suffix);
+                self.box_seen = true;
+                self.replaced_tail = true;
                 return x;
             }
             let mut flat = FlatInline { text: alt.clone(), ..Default::default() };
@@ -3082,6 +3737,8 @@ impl<'a> Cursor<'a> {
                 (false, false),
             );
             self.y += h;
+            self.box_seen = true;
+            self.replaced_tail = true;
             return x;
         };
         let max_w = (self.width - self.indent).max(40.0);
@@ -3094,22 +3751,37 @@ impl<'a> Cursor<'a> {
         // A width attribute is a CSS length: physical, like the natural size.
         let w = explicit_w.map_or(natural_w, |w| w * abs).min(max_w);
         let h = natural_h * w / natural_w.max(1.0);
-        if inline && x + w > self.indent + max_w {
+        let theme = *self.theme;
+        let probe =
+            self.engine
+                .text_layout("x", 1000.0, quote_font(self.quote), SERIF, color(theme.fg), &[], LINE);
+        // The strut of the line this box sits on: the browser's font metrics
+        // plus half-leading, not parley's typo-based split (they differ by a
+        // couple of pixels on Windows and the line box must match the page).
+        let strut = probe
+            .lines()
+            .next()
+            .and_then(|l| l.runs().next())
+            .and_then(|run| browser_strut(run.font(), run.font_size(), quote_font(self.quote) * LINE))
+            .unwrap_or((self.line_ascent, self.line_descent));
+        // The space below the box in its line box is the strut's descent: a
+        // line holding only an image is exactly image + descent (measured:
+        // 46.89 px for an 80 px-wide test pattern, not the text descent).
+        let descent = strut.1;
+        let wrapped = inline && x + w > self.indent + max_w;
+        if wrapped {
             // No room left on the line: the replaced box wraps to the next.
             self.y += quote_font(self.quote) * LINE;
             x = self.indent;
             self.line_top = self.y;
             self.line_used = 0.0;
         }
+        if inline {
+            // The box sits on the baseline; when it is taller than the
+            // strut's ascent, the line grows downward from the same top.
+            self.y = self.line_top + (strut.0 - h).max(0.0);
+        }
         let pixmap = fit_image(pixmap, w, h);
-        // The image is inline on a baseline: the line box keeps the descent
-        // below it, exactly like an <img> in a <p>. The block margin is added
-        // by the block flow, not here.
-        let theme = *self.theme;
-        let probe =
-            self.engine
-                .text_layout("x", 1000.0, quote_font(self.quote), SERIF, color(theme.fg), &[], LINE);
-        let descent = baseline_descent(&probe);
         self.push(Placed::Image(PlacedImage {
             x,
             y: self.y,
@@ -3141,7 +3813,17 @@ impl<'a> Cursor<'a> {
             self.y += h + descent;
         } else {
             self.line_used = (x - self.indent) + w;
+            // The line box is the tallest ascent (strut or any image on the
+            // line) plus the strut's descent.
+            self.line_ascent = if wrapped {
+                strut.0.max(h)
+            } else {
+                self.line_ascent.max(strut.0).max(h)
+            };
+            self.line_descent = strut.1;
         }
+        self.box_seen = true;
+        self.replaced_tail = true;
         x + w
     }
 
@@ -3154,6 +3836,71 @@ impl<'a> Cursor<'a> {
         } else {
             color(self.theme.fg)
         };
+        // A block-level raw element inside a heading splits it like it splits
+        // a paragraph, with no P element to add its extra newline.
+        let hoisted = hoist_inline_blocks(&heading.inlines);
+        let inlines = &hoisted[..];
+        let mut block_seen = false;
+        let mut details: Vec<bool> = Vec::new();
+        let mut start = 0usize;
+        for i in 0..=inlines.len() {
+            let mark = inlines.get(i).and_then(inline_mark);
+            if i < inlines.len() && mark.is_none() {
+                continue;
+            }
+            if start < i {
+                let last = i == inlines.len();
+                self.heading_span(&inlines[start..i], left, width, size, brush, !last);
+            }
+            let Some(mark) = mark else { break };
+            match mark {
+                Mark::Rule => {
+                    self.inline_block_boundary(&mut block_seen, false);
+                    self.inline_rule(size * self.scale);
+                }
+                Mark::DetailsStart { open } => {
+                    self.inline_block_boundary(&mut block_seen, false);
+                    self.details_summary(size, 1.22, brush);
+                    details.push(open);
+                }
+                Mark::DetailsEnd => {
+                    if details.pop().unwrap_or(false) {
+                        self.details_exit();
+                    }
+                }
+            }
+            start = i + 1;
+        }
+        // h1/h2 carry a hairline rule in the app's stylesheet.
+        let pad = match heading.level {
+            pulldown_cmark::HeadingLevel::H1 => 0.35,
+            pulldown_cmark::HeadingLevel::H2 => 0.3,
+            _ => return,
+        };
+        self.y += pad * size * self.scale;
+        let theme = *self.theme;
+        self.line(
+            left,
+            self.y,
+            left + width,
+            self.y,
+            self.abs.max(1.0),
+            [theme.border[0], theme.border[1], theme.border[2], 255],
+        );
+        // The hairline is the heading's border-bottom: part of its box.
+        self.y += self.abs;
+    }
+
+    /// One text span of a heading, between block boundaries.
+    fn heading_span(
+        &mut self,
+        inlines: &[Inline],
+        left: f32,
+        width: f32,
+        size: f32,
+        brush: Brush,
+        before_block: bool,
+    ) {
         // `.math-display{display:block}` is a block inside a heading too, so
         // a display formula splits the heading into text runs around it,
         // exactly as in a paragraph - even when it is nested inside emphasis
@@ -3161,7 +3908,7 @@ impl<'a> Cursor<'a> {
         // own font size; the formula itself is 1.21em of it.
         let s = self.scale;
         let flat =
-            FlatInline::from_inlines(&heading.inlines, accent(*self.theme), &self.footnotes);
+            FlatInline::from_inlines(inlines, accent(*self.theme), &self.footnotes);
         let pieces = flat.split_display_math();
         let count = pieces.len();
         for (j, piece) in pieces.iter().enumerate() {
@@ -3193,32 +3940,21 @@ impl<'a> Cursor<'a> {
                         1.22,
                         // Every piece ends a line: the text before a display
                         // formula is a line of its own, exactly as in
-                        // Chromium's copy.
-                        "\n",
+                        // Chromium's copy; a block boundary emits its own.
+                        if before_block && j + 1 == count { "" } else { "\n" },
                         trim,
                     );
                     self.y += h;
                 }
             }
         }
-        // h1/h2 carry a hairline rule in the app's stylesheet.
-        let pad = match heading.level {
-            pulldown_cmark::HeadingLevel::H1 => 0.35,
-            pulldown_cmark::HeadingLevel::H2 => 0.3,
-            _ => return,
-        };
-        self.y += pad * size * s;
-        let theme = *self.theme;
-        self.line(
-            left,
-            self.y,
-            left + width,
-            self.y,
-            self.abs.max(1.0),
-            [theme.border[0], theme.border[1], theme.border[2], 255],
-        );
-        // The hairline is the heading's border-bottom: part of its box.
-        self.y += self.abs;
+        if flat.box_last {
+            // An empty image run lays out no piece, but the replaced box still
+            // leaves Blink's text state on the element: a following block
+            // boundary emits its newline.
+            self.box_seen = true;
+            self.replaced_tail = true;
+        }
     }
 
     /// A rendered media block (math or diagram): an image with its source in
@@ -3313,6 +4049,7 @@ impl<'a> Cursor<'a> {
                 let layout = self.engine.text_layout_boxes(
                     &source,
                     1.0e6,
+                    0.0,
                     font_size,
                     SERIF,
                     color([204, 0, 0]),
@@ -3635,6 +4372,7 @@ impl<'a> Cursor<'a> {
         let layout = self.engine.text_layout_boxes(
             &text,
             width,
+            0.0,
             size,
             SANS,
             brush,
@@ -3649,11 +4387,64 @@ impl<'a> Cursor<'a> {
         (layout, text, math)
     }
 
+    /// Flatten one table cell for layout and copy, resolving block-level raw
+    /// HTML the way the browser's cell content resolves it: a cell has no `P`
+    /// element, so `<hr>` and a `<details>` boundary are single line breaks, a
+    /// details summary is its generated label, and closed content is dropped.
+    fn cell_flat(&self, cell: &[Inline]) -> FlatInline {
+        let hoisted = hoist_inline_blocks(cell);
+        let mut out = FlatInline::default();
+        let mut emitted = false;
+        let mut details: Vec<bool> = Vec::new();
+        for item in hoisted.iter() {
+            match inline_mark(item) {
+                None => {
+                    let part = FlatInline::from_inlines(
+                        std::slice::from_ref(item),
+                        accent(*self.theme),
+                        &self.footnotes,
+                    );
+                    // A line start after a block boundary drops the leading
+                    // collapsible space, exactly like the cell's first line.
+                    let part = if out.text.ends_with('\n') {
+                        part.trimmed(true, false)
+                    } else {
+                        part
+                    };
+                    if !part.text.is_empty() || part.box_last {
+                        emitted = true;
+                    }
+                    out.append(part);
+                }
+                Some(Mark::Rule) => {
+                    if emitted {
+                        out.push("\n", None);
+                    }
+                    emitted = true;
+                }
+                Some(Mark::DetailsStart { open }) => {
+                    if emitted {
+                        out.push("\n", None);
+                    }
+                    out.push("Details\n", None);
+                    emitted = true;
+                    details.push(open);
+                }
+                Some(Mark::DetailsEnd) => {
+                    if details.pop().unwrap_or(false) && !out.text.ends_with('\n') {
+                        out.push("\n", None);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// One cell's max-content text width, capped like
     /// `td,th{ max-width:36ch }`.
     fn table_cell_width(&mut self, cell: &[Inline], size: f32, cap: f32, header: bool) -> f32 {
         let theme = *self.theme;
-        let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
+        let flat = self.cell_flat(cell);
         let content = self.cell_content(
             &flat,
             header,
@@ -3764,6 +4555,7 @@ impl<'a> Cursor<'a> {
                             let layout = self.engine.text_layout_boxes(
                                 tex,
                                 1.0e6,
+                                0.0,
                                 1.21 * size,
                                 SERIF,
                                 color([204, 0, 0]),
@@ -3845,7 +4637,7 @@ impl<'a> Cursor<'a> {
         let mut h: f32 = 26.0 * s;
         for (i, cell) in cells.iter().enumerate() {
             let avail = wrap.get(i).copied().unwrap_or(wrap[0]);
-            let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
+            let flat = self.cell_flat(cell);
             let content = self.cell_content(
                 &flat,
                 header,
@@ -3879,7 +4671,7 @@ impl<'a> Cursor<'a> {
         for (i, cell) in cells.iter().enumerate() {
             let col_w = widths.get(i).copied().unwrap_or(widths[0]);
             let avail = wrap.get(i).copied().unwrap_or(wrap[0]);
-            let flat = FlatInline::from_inlines(cell, accent(theme), &self.footnotes);
+            let flat = self.cell_flat(cell);
             let size = quote_font(self.quote) * 0.86 * if header { 0.8 } else { 1.0 };
             // `thead th{ color:var(--quote) }`
             let brush = if header { color(theme.quote) } else { color(theme.fg) };
@@ -3988,13 +4780,22 @@ impl<'a> Cursor<'a> {
                     }
                 }
             }
+            if flat.box_last {
+                // The cell ends on a replaced box: the row's exit is emitted
+                // even when the copied text already ends with a newline.
+                self.replaced_tail = true;
+            }
             x += col_w;
         }
         // The row terminator belongs to the row, not the cell: a triple click
         // on a cell copies the cell text only. It also materializes the last
-        // cell's pending block break.
+        // cell's pending block break. A cell ending on a replaced box leaves
+        // Blink's text state on the element (not on a newline), so the row
+        // exit is emitted even after a text ending in '\n'.
         self.line_break_pending = false;
-        if !self.out.text.is_empty() && !self.out.text.ends_with('\n') {
+        if self.replaced_tail
+            || (!self.out.text.is_empty() && !self.out.text.ends_with('\n'))
+        {
             self.index_push("\n");
         }
         self.protected_end = self.out.text.len();
@@ -4914,6 +5715,12 @@ impl OutlinePen for TinyPen {
 
 pub struct NativeView {
     pub document: Document,
+    /// Trailing newlines Blink's iterator emits when it exits the page-chrome
+    /// ancestors after the document. The app lays the contents pill out for
+    /// two or more headings, and the range ends outside `.markdown-body`, so
+    /// two ancestor blocks exit after the last document node. Print has no
+    /// pill and passes none.
+    pub toc_exits: usize,
     pub name: String,
     pub theme: Theme,
     pub width: u32,
@@ -5444,10 +6251,30 @@ pub fn find_all(haystack: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
     }
     out
 }
+/// Number of headings in document order, at any nesting depth. The page's
+/// contents pill is built from every `h1..h6` in the rendered body.
+fn heading_count(blocks: &[Block]) -> usize {
+    let mut stack: Vec<&Block> = blocks.iter().collect();
+    let mut count = 0;
+    while let Some(block) = stack.pop() {
+        match block {
+            Block::Heading(_) => count += 1,
+            Block::BlockQuote { children, .. } => stack.extend(children.iter()),
+            Block::List { items, .. } => stack.extend(items.iter()),
+            Block::ListItem(children) => stack.extend(children.iter()),
+            Block::FootnoteDefinition { children, .. } => stack.extend(children.iter()),
+            _ => {}
+        }
+    }
+    count
+}
+
 impl NativeView {
     pub fn new(text: &str, name: String, background: (u8, u8, u8, u8)) -> Self {
+        let document = Document::parse(text);
         Self {
-            document: Document::parse(text),
+            toc_exits: if heading_count(&document.blocks) >= 2 { 2 } else { 0 },
+            document,
             name,
             theme: Theme::from_background(background),
             width: 1100,
@@ -5535,6 +6362,7 @@ impl NativeView {
 
     pub fn set_document(&mut self, text: &str, name: String) {
         self.document = Document::parse(text);
+        self.toc_exits = if heading_count(&self.document.blocks) >= 2 { 2 } else { 0 };
         self.name = name;
         self.scroll = 0.0;
         self.selection = None;
@@ -5984,7 +6812,19 @@ impl NativeView {
     pub fn selection_text(&self) -> Option<String> {
         let laid = self.laid.as_ref()?;
         let range = clamp_range(&laid.text, self.selection?.range());
-        (!range.is_empty()).then(|| laid.text[range].to_string())
+        if range.is_empty() {
+            return None;
+        }
+        let mut text = laid.text[range.clone()].to_string();
+        if laid.ends_at_exit && range.end == laid.text.len() {
+            // The range end reaches a protected tail (a replaced element or
+            // details summary exit), so Blink exits the page-chrome ancestors
+            // after it (only with the contents pill laid out, which this view
+            // models in `toc_exits`). Ordinary text ends before the range end
+            // and gains nothing.
+            text.push_str(&"\n".repeat(self.toc_exits));
+        }
+        Some(text)
     }
 
     /* ------------------------------- find ------------------------------- */
@@ -7309,7 +8149,15 @@ mod tests {
         view.resize(788, 750);
         view.select_all();
         let copied = view.selection_text().unwrap_or_default();
-        assert_eq!(copied, laid.text, "Ctrl+A copy must be the whole index");
+        let mut expected = laid.text.clone();
+        if laid.ends_at_exit {
+            expected.push_str(&"\n".repeat(view.toc_exits));
+        }
+        assert_eq!(
+            copied,
+            expected,
+            "Ctrl+A copy must be the whole index plus page-chrome exits"
+        );
         std::fs::write(out, &copied).unwrap();
     }
 
@@ -11156,7 +12004,7 @@ mod tests {
         // At the document end: a br's last newline collapses, an image's
         // replaced line keeps its exit.
         assert_eq!(laid("hello\n\n<br>\n").text, "hello");
-        assert_eq!(laid("hello\n\n<br><br>\n").text, "hello\n\n\n\n");
+        assert_eq!(laid("hello\n\n<br><br>\n").text, "hello\n\n\n");
         assert_eq!(laid("hello\n\n<img alt=\"pic\" src=\"x\">\n").text, "hello\n\npic\n");
         assert_eq!(laid("hello\n\n<details></details>\n").text, "hello\n\nDetails\n");
     }
@@ -11169,6 +12017,15 @@ mod tests {
         };
         // A void rule and metadata emit nothing at all.
         assert_eq!(exit_decision(&one("---\n")), None);
+        assert_eq!(
+            exit_decision(&Block::MetadataBlock {
+                kind: pulldown_cmark::MetadataBlockKind::YamlStyle,
+                text: "a: b".into(),
+            }),
+            None
+        );
+        // Bare inline content (a tight list item) behaves like a paragraph.
+        assert_eq!(exit_decision(&Block::Inline(vec![Inline::Text("x".into())])), Some(false));
         // An HTML fragment decides by its content: a comment leaves no line
         // box, a <br> does.
         assert_eq!(exit_decision(&one("<!-- x -->\n")), None);
@@ -11205,11 +12062,97 @@ mod tests {
         let br = copy("<br>");
         assert!(br.laid_out);
         assert_eq!(br.text, "\n");
-        assert!(copy("<img alt=\"pic\" src=\"x\">").laid_out);
+        assert!(!br.tail.keeps_exit(), "a final br collapses its empty line");
+        // A replaced box reaches the exit with or without alt text; the alt
+        // itself copies verbatim.
+        let img = copy("<img alt=\"pic\" src=\"x\">");
+        assert!(img.laid_out && img.tail.keeps_exit());
+        let empty = copy("<img src=\"x\">");
+        assert!(empty.laid_out && empty.tail.keeps_exit());
+        assert_eq!(copy("<img alt=\" one  two \" src=\"x\">").text, " one  two ");
         let details = copy("<details></details>");
-        assert!(details.laid_out);
+        assert!(details.laid_out && details.tail.keeps_exit());
         assert_eq!(details.text, "Details\n");
-        assert_eq!(details.tail_keep, details.text.len());
+    }
+
+    #[test]
+    fn inline_block_html_splits_copy_like_chromium() {
+        // Measured against the copy oracle: the parser closes the paragraph at
+        // a block-level raw element, so the P exit copies a blank line and
+        // later blocks get one line break. Tight-list content has no P.
+        let laid = |md: &str| {
+            Engine::new().layout(&Document::parse(md), 788.0, 1.0, None, &Theme::light())
+        };
+        assert_eq!(laid("a<hr>b\n").text, "a\n\nb");
+        assert_eq!(laid("a<hr>b<hr>c\n").text, "a\n\nb\nc");
+        assert_eq!(laid("- a<hr>b\n").text, "a\nb");
+        assert_eq!(laid("> a<hr>b\n").text, "a\n\nb");
+        // A details block copies its generated summary; closed content is
+        // hidden, open content is copied.
+        assert_eq!(laid("a <details>x</details> b\n").text, "a\n\nDetails\nb");
+        assert_eq!(laid("a <details open>x</details> b\n").text, "a\n\nDetails\nx\nb");
+        assert_eq!(
+            laid("a <details><details>x</details></details> b\n").text,
+            "a\n\nDetails\nb"
+        );
+        // Containers reopen on the far side of the block.
+        assert_eq!(laid("*a <details>x</details> b*\n").text, "a\n\nDetails\nb");
+        assert_eq!(
+            laid("[a <details>x</details> b](https://e.com)\n").text,
+            "a\n\nDetails\nb"
+        );
+    }
+
+    #[test]
+    fn a_space_before_an_empty_alt_image_survives_a_block_boundary() {
+        // The replaced box follows the space, so the space is not at a line
+        // edge and Blink's block newline does not collapse it (measured).
+        let laid = |md: &str| {
+            Engine::new().layout(&Document::parse(md), 788.0, 1.0, None, &Theme::light())
+        };
+        assert_eq!(laid("a <img src=\"x\"><hr>b\n").text, "a \n\nb");
+        assert_eq!(
+            laid("a <img src=\"x\"><details>x</details>b\n").text,
+            "a \n\nDetails\nb"
+        );
+    }
+
+    #[test]
+    fn inline_block_html_in_headings_and_cells() {
+        let laid = |md: &str| {
+            Engine::new().layout(&Document::parse(md), 788.0, 1.0, None, &Theme::light())
+        };
+        // A heading has no P element: one line break before the block.
+        assert_eq!(laid("# a<hr>b\n").text, "a\nb");
+        assert_eq!(laid("# a <details open>x</details> b\n").text, "a\nDetails\nx\nb");
+        // A cell is a block too, and cells still join with tabs.
+        assert_eq!(
+            laid("| a<hr>b | c |\n|---|---|\n| d | e |\n").text,
+            "a\nb\tc\nd\te\n"
+        );
+        assert_eq!(
+            laid("| a <details>x</details> b | c |\n|---|---|\n| d | e |\n").text,
+            "a\nDetails\nb\tc\nd\te\n"
+        );
+    }
+
+    #[test]
+    fn page_chrome_exits_follow_only_a_protected_tail() {
+        // A selection that ends on a replaced box or a details summary reaches
+        // the page-chrome ancestors after the content, so their block exits
+        // are copied too. Ordinary text, code and a table row terminator end
+        // before them (measured against the copy oracle with the contents pill
+        // laid out).
+        let laid = |md: &str| {
+            Engine::new().layout(&Document::parse(md), 788.0, 1.0, None, &Theme::light())
+        };
+        assert!(laid("# H\n\n# H2\n\n<img src=\"x\">\n").ends_at_exit);
+        assert!(laid("# H\n\n# H2\n\n<details></details>\n").ends_at_exit);
+        assert!(!laid("# H\n\n# H2\n\ntext\n").ends_at_exit);
+        assert!(!laid("# H\n\n# H2\n\n```\ncode\n```\n").ends_at_exit);
+        assert!(!laid("# H\n\n# H2\n\n| a |\n|---|\n| b |\n").ends_at_exit);
+        // A nested replaced tail does not reach the exits.
+        assert!(!laid("# H\n\n# H2\n\n- <img src=\"x\">\n").ends_at_exit);
     }
 
     #[test]
