@@ -83,12 +83,6 @@ const squash = (text) => text.replace(/\s+/g, "");
 // on both sides: if either PDF changes, the comparison fails rather than
 // silently skipping a delta that no longer exists.
 const DELTAS = {
-  // The <details> block. `summary` is not in the raw-HTML allow-list, so the
-  // page renders it as literal text inside a details element Chrome gives its
-  // generated "Details" label. Chrome's print keeps the element collapsed and
-  // shows only the label; the native renderer has no interactivity and always
-  // expands it (recorded in refactor.md as the details gap).
-  "prose.md": [["Details", "<summary>Asummary</summary>"]],
   // A mermaid fence Mermaid itself rejects: the page keeps Mermaid's error
   // graphic (no text layer for the source), while the native renderer falls
   // back to the code block and prints the source (recorded in refactor.md).

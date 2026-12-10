@@ -691,11 +691,16 @@ carries its own newlines, Chromium stops at `past_end_node_` before handling the
 copies one newline fewer: n final hard breaks copy n-1 newlines, and a code block whose final line
 is blank copies its text node minus that last newline (the pre's newlines are run content, not
 separators). A separator stays only when a later block still reaches its exit node: scanning back
-from the end, blocks that emit nothing at all (a void hr, a text-less HTML block, an empty display
-formula, whitespace-only styled text) are skipped, and the first block that does emit decides.
+from the end, blocks that emit nothing at all (a void hr, an HTML block whose fragment leaves no
+line box, an empty display formula, whitespace-only styled text) are skipped, and the first block
+that does emit decides.
 Containers, pre, headings and replaced elements keep the previous separator (measured:
 `- one\n- \n` copies `one\n`, and `para\n\n```\n```\n` keeps `para\n\n`), while a document whose
-last emitting block is ordinary text trims it (`hello\n\n---\n` copies `hello`). The copy gate runs
+last emitting block is ordinary text trims it (`hello\n\n---\n` copies `hello`). An HTML block is
+inline content in a `display:contents` wrapper: its text collapses, `<br>` ends a line, `<img>` is a
+replaced box (its alt text is copied even when empty), `<hr>` is an empty block and `<details>` is a
+block whose generated summary reads "Details" and whose content is hidden unless `open` - the same
+on screen and in print (measured: Chromium prints a closed details collapsed too). The copy gate runs
 `tools/parity/corpus.md`, `tools/parity/code-blank.md` (a fence ending in a blank line) and
 `tools/parity/endings.md`, so the rules stay measured rather than assumed. The tool compares every
 fixture
@@ -857,13 +862,11 @@ size always, and the extracted text - exactly for prose documents (whole documen
 boundary shift is reported rather than failed) or as a containment for documents with
 math/diagrams. Extraction runs in content-stream order (`pdftotext -raw`): poppler's default mode
 re-sorts by glyph boxes, and the emoji face's tall metrics make it reorder lines that are drawn in
-the right place. Four extraction deltas are normalized with a stated cause instead of a tolerance:
+the right place. Three extraction deltas are normalized with a stated cause instead of a tolerance:
 poppler's bidi controls (the sources contain none), native's unordered-list marker (both sides
-paint the dot - verified in rasterized pixels - but Chromium's has no text layer), the
-`<details>` label (`summary` is outside the raw-HTML allow-list, so the page shows literal text
-inside an element Chromium keeps collapsed and labels "Details", while the native renderer always
-expands it), and a broken mermaid fence (Mermaid paints its error graphic in Chromium while native
-falls back to the source code block). The corpus found and fixed real bugs: one shaped run feeds several glyph-run items, so
+paint the dot - verified in rasterized pixels - but Chromium's has no text layer), and a broken
+mermaid fence (Mermaid paints its error graphic in Chromium while native falls back to the source
+code block). The corpus found and fixed real bugs: one shaped run feeds several glyph-run items, so
 each style span drew the whole run (text extracted three times); krilla subtracts a glyph's
 y-offset (PDF rise is up-positive) while the layout's y grows down, which drew every run a baseline
 too high; a ligature glyph maps to the text of every cluster it covers ("fi", lam-alef); Han
@@ -884,7 +887,7 @@ block-height deltas (pin 18 pt on field-notes, measured 17.4; 8 pt where measure
 single word over 30 pt or any word pair over 500 pt apart on the same page fails. Emoji words are
 the one documented exception to the top-edge check: poppler computes their box top from the Type 3
 bitmap font's 63 pt bbox while both PDFs paint them on the line (PyMuPDF extracts both within 1 pt
-of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **253 native**,
+of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **256 native**,
 **112 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
 
 ### Phase 8 — Decommission WebView2 (when 4–7 are green)

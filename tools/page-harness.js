@@ -30,10 +30,15 @@ function codeHighlightCss() { return fs.readFileSync(path.join(ROOT, "frontend",
 // A fixed token keeps the harness deterministic; real builds inject random hex.
 const HARNESS_IPC_TOKEN = "0123456789abcdef0123456789abcdef";
 
+// A document can contain "</script>": the JSON is embedded in an inline
+// script, so '<' is escaped as \u003c (the same string after JSON.parse),
+// exactly as the shipped build_html does.
+const inlineJson = (value) => JSON.stringify(value).replace(/</g, "\\u003c");
+
 function buildPage(html, { initial, prefs, bootScript = "" }) {
   html = html
-    .split("__MDVIEW_INITIAL_JSON__").join(JSON.stringify(initial))
-    .split("__MDVIEW_PREFS_JSON__").join(JSON.stringify(prefs))
+    .split("__MDVIEW_INITIAL_JSON__").join(inlineJson(initial))
+    .split("__MDVIEW_PREFS_JSON__").join(inlineJson(prefs))
     .split("__MDVIEW_CODE_CSS__").join(codeHighlightCss())
     .split("__MDVIEW_BOOT_SCRIPT__").join(bootScript)
     .split("__MDVIEW_IPC_TOKEN__").join(HARNESS_IPC_TOKEN);

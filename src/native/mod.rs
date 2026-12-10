@@ -748,14 +748,20 @@ impl Engine {
             protected_end: 0,
             text_seen: false,
             last_leaf_start: 0,
+            tail_end: 0,
+            line_used: 0.0,
+            run_x: None,
+            line_top: 0.0,
         };
         // The last leaf start reached inside each top-level block, recorded
         // when that block finishes: the final trim anchors on the last
         // significant block's own leaves, not on blocks after it that emit
         // nothing.
         let mut leaf_at_block_end = Vec::with_capacity(document.blocks.len());
+        let mut tail_at_block_end = Vec::with_capacity(document.blocks.len());
         for (index, block) in document.blocks.iter().enumerate() {
             let first_item = cursor.out.items.len();
+            cursor.tail_end = 0;
             let start = cursor.block(block, 0);
             // Painted extent, not the cursor advance: trailing margins are not
             // part of the block's box, which is what a browser reports too.
@@ -768,6 +774,7 @@ impl Engine {
             let (y0, y1) = if bottom > top { (top, bottom) } else { (start, cursor.y) };
             cursor.out.blocks.push(BlockBox { index, y0, y1 });
             leaf_at_block_end.push(cursor.last_leaf_start);
+            tail_at_block_end.push(cursor.tail_end);
         }
         // The trailing margin is dropped: last-child has margin-bottom 0.
         cursor.out.height = cursor.y;
@@ -802,8 +809,11 @@ impl Engine {
             .enumerate()
             .rev()
             .find_map(|(i, block)| exit_decision(block).map(|decides| (i, decides)));
-        if let Some((i, true)) = significant {
-            keep = keep.max(leaf_at_block_end[i]);
+        if let Some((i, decides)) = significant {
+            if decides {
+                keep = keep.max(leaf_at_block_end[i]);
+            }
+            keep = keep.max(tail_at_block_end[i]);
         }
         let keep = keep.min(cursor.out.text.len());
         cursor.out.text.truncate(keep);
@@ -1072,6 +1082,11 @@ pub struct FlatInline {
     /// alt attribute as-is, so its spaces neither collapse nor trim at a
     /// block boundary.
     verbatim: Vec<std::ops::Range<usize>>,
+    /// A replaced box (an inline image) is the first / last thing in the
+    /// text: a collapsible space next to it is not a line edge, even when
+    /// the image has no alt text and emits no character.
+    box_first: bool,
+    box_last: bool,
 }
 
 impl FlatInline {
@@ -1106,6 +1121,10 @@ impl FlatInline {
                 }
             }
         }
+        if !text.is_empty() {
+            // Text follows the box: the box no longer ends the line.
+            self.box_last = false;
+        }
         if let Some(style) = style {
             if start < self.text.len() {
                 self.styles.push(StyleRun::new(start..self.text.len(), style));
@@ -1118,10 +1137,14 @@ impl FlatInline {
     /// with it (the attribute is not a text node).
     fn push_verbatim(&mut self, text: &str) {
         let start = self.text.len();
+        if start == 0 {
+            self.box_first = true;
+        }
         self.text.push_str(text);
         if start < self.text.len() {
             self.verbatim.push(start..self.text.len());
         }
+        self.box_last = true;
         self.pending_space = false;
     }
 
@@ -1194,7 +1217,15 @@ impl FlatInline {
             })
             .collect();
         let verbatim = remap_ranges(&self.verbatim, shift, len);
-        FlatInline { text, styles, math, verbatim, pending_space: false }
+        FlatInline {
+            text,
+            styles,
+            math,
+            verbatim,
+            pending_space: false,
+            box_first: self.box_first && shift == 0,
+            box_last: self.box_last && end,
+        }
     }
 
     /// A copy of `range` of this run: text, clipped/remapped styles and the
@@ -1231,7 +1262,15 @@ impl FlatInline {
             })
             .collect();
         let verbatim = remap_ranges(&self.verbatim, shift, len);
-        FlatInline { text, styles, math, verbatim, pending_space: false }
+        FlatInline {
+            text,
+            styles,
+            math,
+            verbatim,
+            pending_space: false,
+            box_first: self.box_first && shift == 0,
+            box_last: self.box_last,
+        }
     }
 
     /// Split at display-math boxes: `.math-display{display:block}` makes each
@@ -1320,14 +1359,21 @@ impl FlatInline {
                         ))
                     }
                     Inline::InlineHtml(html) | Inline::Html(html) => {
-                        // An allowed <br> is a line break in copied text and
-                        // on screen; every other tag contributes its text.
-                        let trimmed = html.trim();
-                        let lower = trimmed.to_ascii_lowercase();
-                        if lower.starts_with("<br") && lower.ends_with('>') {
-                            stack.push(Job::Text("\n", None));
-                        } else {
-                            stack.push(Job::Owned(collapse_ws(&crate::sanitize::raw_text(html)), None));
+                        // One raw tag: an allowed <br> is a line break in
+                        // copied text and on screen, an <img> copies its alt
+                        // attribute, and every other tag contributes through
+                        // its content (sibling inlines).
+                        match crate::sanitize::inline_tag_copy(html) {
+                            crate::sanitize::InlineTagCopy::LineBreak => {
+                                stack.push(Job::Text("\n", None))
+                            }
+                            crate::sanitize::InlineTagCopy::AltText(alt) => {
+                                stack.push(Job::Verbatim(alt))
+                            }
+                            crate::sanitize::InlineTagCopy::Nothing => stack.push(Job::Owned(
+                                collapse_ws(&crate::sanitize::raw_text(html)),
+                                None,
+                            )),
                         }
                     }
                     // A soft break is the source newline inside a paragraph:
@@ -1720,6 +1766,19 @@ struct Cursor<'a> {
     /// Index length when the last block (in reading order) started: the trim
     /// only suppresses a pending exit the last block actually emitted.
     last_leaf_start: usize,
+    /// Index length after a block whose trailing newline a copy keeps even at
+    /// the document end (an HTML block ending in a replaced element or a
+    /// details summary). Zero when the block has no such tail.
+    tail_end: usize,
+    /// Inline advance used on the current text line by the last laid-out run,
+    /// relative to `indent`: a raw `<img>` after text is placed at its end.
+    line_used: f32,
+    /// Start x for the next text run when it continues a line after an
+    /// inline replaced box; `None` starts at `indent`.
+    run_x: Option<f32>,
+    /// Top y of the last line laid out: a run continuing a line after an
+    /// inline box starts here, not below the whole previous run.
+    line_top: f32,
 }
 
 /// What a paragraph segment is: a text run, an image (own row) or a painted
@@ -2189,9 +2248,19 @@ impl<'a> Cursor<'a> {
         // A run that starts a line (block start, or right after a display
         // formula, which is a block of its own) drops its leading collapsible
         // space; one that ends a line drops its trailing one: Chromium's copy
-        // never keeps a collapsible space at either edge.
-        let start_trim = trim.0 || self.at_line_start;
-        let end_trim = trim.1 || suffix.starts_with('\n');
+        // never keeps a collapsible space at either edge. A replaced box is
+        // not a line edge: the space beside an image (even one with no alt
+        // text) is copied.
+        // A run continuing a line after an inline box starts where the box
+        // ended, with the remaining width.
+        let x = self.run_x.take().unwrap_or(x);
+        let width = width - (x - self.indent).max(0.0);
+        let start_trim = trim.0 || (self.at_line_start && !flat.box_first);
+        // A paragraph whose own text already ends with a line break (a
+        // trailing <br>) gets the paragraph's extra newline only: Blink emits
+        // the paragraph break once after an existing newline.
+        let suffix = if suffix == "\n\n" && flat.text.ends_with('\n') { "\n" } else { suffix };
+        let end_trim = trim.1 || (suffix.starts_with('\n') && !flat.box_last);
         let owned_flat;
         let owned_styles;
         let (flat, styles): (&FlatInline, &[StyleRun]) = if start_trim || end_trim {
@@ -2209,10 +2278,17 @@ impl<'a> Cursor<'a> {
             first_id,
         );
         if text.trim().is_empty() {
-            // Nothing paints, but a collapsible space between inline content
-            // is still copied (Chromium copies "a b" between two images); at
-            // a line start it was already trimmed above.
-            if flat.text == " " {
+            // Nothing paints, but whitespace still copies: a collapsible
+            // space between inline content (Chromium copies "a b" between
+            // two images; at a line start it was already trimmed above), and
+            // the line breaks a <br>-only run leaves in the index.
+            if flat.text.contains('\n') {
+                self.index_push(&flat.text);
+                // The line breaks are run content: the document-final trim
+                // drops the paragraph's own exit, not them.
+                self.tail_end = self.out.text.len();
+                self.index_push(suffix);
+            } else if flat.text == " " {
                 self.index_push(" ");
             }
             return 0.0;
@@ -2236,6 +2312,9 @@ impl<'a> Cursor<'a> {
         );
         // The line box is never shorter than the block's strut.
         let height = strut_height(&layout, size * line_height);
+        let last = layout.lines().last();
+        self.line_used = (x - self.indent) + last.map_or(0.0, |l| l.metrics().advance);
+        self.line_top = self.y + height - last.map_or(0.0, |l| l.metrics().line_height);
         self.text_item_math(x, self.y, layout, &flat.text, suffix, &flat.verbatim, math);
         height
     }
@@ -2607,12 +2686,33 @@ impl<'a> Cursor<'a> {
                 self.indent -= 18.0 * s;
             }
             Block::HtmlBlock(html) => {
-                // Raw HTML text renders under `white-space: normal` in the
-                // page: its newlines are spaces, not hard breaks.
-                let text = collapse_ws(&crate::sanitize::raw_text(html));
-                if !text.trim().is_empty() {
-                    let h = self.text(&text, left, width, quote_font(self.quote), SERIF, color(theme.fg), &[], LINE);
+                // The block wrapper is `display:contents`: the fragment is
+                // inline content and the block never exits with a newline of
+                // its own, so the separator a following block emits on entry
+                // is attributed to this block instead.
+                let copy = crate::sanitize::html_block_copy(html);
+                let exit = if copy.laid_out && !copy.text.ends_with('\n') { "\n" } else { "" };
+                let size = quote_font(self.quote);
+                let lines: Vec<&str> = copy.text.split('\n').collect();
+                for (i, line) in lines.iter().enumerate() {
+                    let last = i + 1 == lines.len();
+                    let suffix = if last { exit } else { "\n" };
+                    if line.is_empty() {
+                        self.index_push(suffix);
+                        if !last {
+                            // An empty line between two breaks is a line box.
+                            self.y += size * LINE;
+                        }
+                        continue;
+                    }
+                    let layout =
+                        self.text_layout(line, width, size, SERIF, color(theme.fg), &[], LINE);
+                    let h = strut_height(&layout, size * LINE);
+                    self.text_item_with(left, self.y, layout, line, suffix);
                     self.y += h;
+                }
+                if copy.tail_keep > 0 {
+                    self.tail_end = self.out.text.len() - (copy.text.len() - copy.tail_keep);
                 }
             }
             Block::MetadataBlock { .. } => {}
@@ -2683,6 +2783,11 @@ impl<'a> Cursor<'a> {
                     segments.push((i, Kind::Image));
                     segments.push((i + 1, Kind::Text));
                 }
+                // A raw <img> is a replaced box exactly like a markdown image.
+                Inline::InlineHtml(html) if crate::sanitize::inline_image(html).is_some() => {
+                    segments.push((i, Kind::Image));
+                    segments.push((i + 1, Kind::Text));
+                }
                 Inline::TaskListMarker(_) => {
                     segments.push((i, Kind::Checkbox));
                 }
@@ -2694,6 +2799,10 @@ impl<'a> Cursor<'a> {
             }
         }
         segments.retain(|(i, _)| *i < inlines.len());
+        // The raw-image flow: a replaced box sits ON the text line (Chromium
+        // keeps the text after it on the same line when it fits), so the run
+        // after it starts at the box's right edge instead of a new line.
+        let mut on_line = false;
         for (k, (start, kind)) in segments.iter().enumerate() {
             let end = segments.get(k + 1).map_or(inlines.len(), |(i, _)| *i);
             let last = k + 1 == segments.len();
@@ -2709,13 +2818,47 @@ impl<'a> Cursor<'a> {
                 .is_some_and(|(_, kind)| matches!(kind, Kind::Image | Kind::Checkbox));
             match kind {
                 Kind::Image => {
-                    let Inline::Image(image) = &inlines[*start] else { continue };
                     let suffix = if last {
                         if para && self.text_seen { "\n\n" } else { "\n" }
                     } else {
                         ""
                     };
-                    self.image(image, suffix);
+                    match &inlines[*start] {
+                        Inline::Image(image) => {
+                            self.image(image, None, None, suffix);
+                            on_line = false;
+                            self.line_used = 0.0;
+                        }
+                        // The sanitized tag's attributes were already
+                        // filtered: the same alt-text copy and bitmap paint
+                        // as a markdown image, but the box stays on the text
+                        // line and the text after it continues from its right
+                        // edge.
+                        Inline::InlineHtml(html) => {
+                            if let Some(img) = crate::sanitize::inline_image(html) {
+                                let image = ImageInline {
+                                    dest: img.src,
+                                    title: img.title,
+                                    alt: if img.alt.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        vec![Inline::Text(img.alt)]
+                                    },
+                                };
+                                // The box sits on the current text line: its
+                                // top is the last line's, not the next one's.
+                                let x = self.indent + if on_line { self.line_used } else { 0.0 };
+                                let saved_y = self.y;
+                                if on_line {
+                                    self.y = self.line_top;
+                                }
+                                self.image(&image, img.width, Some(x), suffix);
+                                self.y = saved_y.max(self.y);
+                                on_line = true;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 Kind::Checkbox => {
                     let done = matches!(inlines[*start], Inline::TaskListMarker(true));
@@ -2742,10 +2885,23 @@ impl<'a> Cursor<'a> {
                         false,
                         self.quote > 0,
                     );
+                    on_line = false;
+                    self.line_used = 0.0;
                 }
                 Kind::Text => {
                     if start < &end {
-                        self.text_run(&inlines[*start..end], para && last, continues, trim);
+                        if on_line {
+                            // Continue after an inline box on the same line:
+                            // same line top, x at the box's right edge.
+                            let saved_y = self.y;
+                            self.y = self.line_top;
+                            self.run_x = Some(self.indent + self.line_used);
+                            self.text_run(&inlines[*start..end], para && last, continues, trim);
+                            self.y = saved_y.max(self.y);
+                        } else {
+                            self.text_run(&inlines[*start..end], para && last, continues, trim);
+                        }
+                        on_line = true;
                     }
                 }
             }
@@ -2871,14 +3027,27 @@ impl<'a> Cursor<'a> {
     /// Place one image, scaled to the column. Undecodable or remote images
     /// fall back to their alt text rather than vanishing; a placed image
     /// still indexes its alt text (as Chromium copies `<img alt>`), with
-    /// `alt_suffix` as the copy separator.
-    fn image(&mut self, image: &ImageInline, alt_suffix: &str) {
+    /// `alt_suffix` as the copy separator. `explicit_w` is a width attribute
+    /// (CSS px) from raw HTML, which sizes the box exactly like the page.
+    /// `x` is the inline position of a raw `<img>`: the box stays on that
+    /// text line (wrapping to the next one when it does not fit) and the
+    /// function returns its right edge; `None` is a markdown image, which
+    /// owns its row and advances the cursor past it.
+    fn image(
+        &mut self,
+        image: &ImageInline,
+        explicit_w: Option<f32>,
+        x: Option<f32>,
+        alt_suffix: &str,
+    ) -> f32 {
         // Chromium copies an <img> as its alt attribute, verbatim.
         let alt = alt_text(&image.alt, |name| footnote_number(&self.footnotes, name));
         // The image is content on the line whether or not it loads and
         // whatever its alt text is: a following collapsible space is not at
         // a line start.
         self.at_line_start = false;
+        let inline = x.is_some();
+        let mut x = x.unwrap_or(self.indent);
         let Some(pixmap) = load_image(&image.dest, self.base) else {
             if alt.trim().is_empty() {
                 // Nothing paints, but the alt and the separator still copy.
@@ -2887,7 +3056,7 @@ impl<'a> Cursor<'a> {
                     self.verbatim_end = self.out.text.len();
                 }
                 self.index_push(alt_suffix);
-                return;
+                return x;
             }
             let mut flat = FlatInline { text: alt.clone(), ..Default::default() };
             // A broken image still copies its alt attribute as-is.
@@ -2902,8 +3071,8 @@ impl<'a> Cursor<'a> {
             };
             let h = self.text_flat(
                 &flat,
-                self.indent,
-                self.width - self.indent,
+                x,
+                self.width - x,
                 size,
                 SERIF,
                 color(self.theme.fg),
@@ -2913,7 +3082,7 @@ impl<'a> Cursor<'a> {
                 (false, false),
             );
             self.y += h;
-            return;
+            return x;
         };
         let max_w = (self.width - self.indent).max(40.0);
         // Image pixels are CSS pixels - a physical unit - so they follow the
@@ -2922,8 +3091,16 @@ impl<'a> Cursor<'a> {
         let abs = self.abs;
         let natural_w = pixmap.width() as f32 * abs;
         let natural_h = pixmap.height() as f32 * abs;
-        let w = natural_w.min(max_w);
+        // A width attribute is a CSS length: physical, like the natural size.
+        let w = explicit_w.map_or(natural_w, |w| w * abs).min(max_w);
         let h = natural_h * w / natural_w.max(1.0);
+        if inline && x + w > self.indent + max_w {
+            // No room left on the line: the replaced box wraps to the next.
+            self.y += quote_font(self.quote) * LINE;
+            x = self.indent;
+            self.line_top = self.y;
+            self.line_used = 0.0;
+        }
         let pixmap = fit_image(pixmap, w, h);
         // The image is inline on a baseline: the line box keeps the descent
         // below it, exactly like an <img> in a <p>. The block margin is added
@@ -2934,7 +3111,7 @@ impl<'a> Cursor<'a> {
                 .text_layout("x", 1000.0, quote_font(self.quote), SERIF, color(theme.fg), &[], LINE);
         let descent = baseline_descent(&probe);
         self.push(Placed::Image(PlacedImage {
-            x: self.indent,
+            x,
             y: self.y,
             w,
             h,
@@ -2951,7 +3128,7 @@ impl<'a> Cursor<'a> {
             self.verbatim_end = self.out.text.len();
             self.push(Placed::IndexOnly(PlacedIndex {
                 range: start..start + alt.len(),
-                x: self.indent,
+                x,
                 y: self.y,
                 w,
                 h,
@@ -2960,7 +3137,12 @@ impl<'a> Cursor<'a> {
         // The separator belongs to the flow: an empty alt copies nothing for
         // the image but still ends its line.
         self.index_push(alt_suffix);
-        self.y += h + descent;
+        if !inline {
+            self.y += h + descent;
+        } else {
+            self.line_used = (x - self.indent) + w;
+        }
+        x + w
     }
 
     fn heading(&mut self, heading: &Heading, left: f32, width: f32, _depth: usize) {
@@ -2987,7 +3169,7 @@ impl<'a> Cursor<'a> {
                 FlatPiece::Math(m) => {
                     let tex = &flat.text[m.range.clone()];
                     let margin = size * s;
-                    self.display_math(tex, "\n", margin, 1.21 * size, 1.22, true, false);
+                    self.display_math(tex, "\n", margin, 1.21 * size, 1.22, true, m.emphasis);
                 }
                 FlatPiece::Text(piece) => {
                     let mut styles = piece.styles.clone();
@@ -3090,16 +3272,26 @@ impl<'a> Cursor<'a> {
         // image's alt text), and a collapsible space hugging it collapses
         // away. Verbatim alt text is not collapsible: Chromium copies its
         // spaces, so only an ordinary trailing space is popped.
+        if tex.trim().is_empty() {
+            // An empty formula has no line box, but it is still a block: the
+            // line break before it is emitted when the text does not already
+            // end a line, and inside a paragraph its exit contributes the
+            // paragraph's extra newline (a <p> whose last character is a
+            // newline emits one more; measured: `hello\n\n$$\n$$\n\nworld`
+            // copies "hello\n\n\nworld"). A heading has no such extra break.
+            let para_break = suffix == "\n\n";
+            if !self.out.text.is_empty() && (!self.out.text.ends_with('\n') || para_break) {
+                self.index_push("\n");
+            }
+            self.y += margin;
+            self.at_line_start = true;
+            return;
+        }
         if self.out.text.ends_with(' ') && self.out.text.len() != self.verbatim_end {
             self.out.text.pop();
         }
         if !self.out.text.is_empty() && !self.out.text.ends_with('\n') {
             self.index_push("\n");
-        }
-        if tex.trim().is_empty() {
-            self.y += margin;
-            self.at_line_start = true;
-            return;
         }
         let rendered =
             media::math_media(tex, font_size, self.theme.fg, ratex_types::MathStyle::Display)
@@ -3954,10 +4146,15 @@ fn inlines_produce_content(inlines: &[Inline]) -> bool {
             Inline::Code(_) | Inline::Image(_) | Inline::FootnoteReference(_)
             | Inline::TaskListMarker(_) | Inline::HardBreak => return true,
             Inline::InlineMath(t) | Inline::DisplayMath(t) if !t.trim().is_empty() => return true,
-            Inline::Html(h) | Inline::InlineHtml(h)
-                if !crate::sanitize::raw_text(h).trim().is_empty() =>
-            {
-                return true
+            Inline::Html(h) | Inline::InlineHtml(h) => {
+                // A <br> lays out a line box even though it leaves no text.
+                if matches!(
+                    crate::sanitize::inline_tag_copy(h),
+                    crate::sanitize::InlineTagCopy::LineBreak
+                ) || !crate::sanitize::raw_text(h).trim().is_empty()
+                {
+                    return true;
+                }
             }
             Inline::Link(link) => stack.extend(link.content.iter()),
             Inline::Emphasis(c)
@@ -3999,9 +4196,11 @@ fn exit_decision(block: &Block) -> Option<bool> {
         Block::Rule => None,
         Block::MetadataBlock { .. } => None,
         Block::HtmlBlock(html) => {
-            // A comment or doctype leaves no node and no text: it emits
-            // nothing, like a void element.
-            (!crate::sanitize::raw_text(html).trim().is_empty()).then_some(false)
+            // The fragment decides: a comment or whitespace-only text leaves
+            // no line box and emits nothing, while text, an image or a
+            // details summary reaches an exit (the final-trim rule of the
+            // layout keeps a protected tail separately).
+            crate::sanitize::html_block_copy(html).laid_out.then_some(false)
         }
         Block::DisplayMath(tex) => (!tex.trim().is_empty()).then_some(false),
         Block::Paragraph(inlines) | Block::Inline(inlines) => {
@@ -6977,7 +7176,7 @@ mod tests {
         // `direction`), so Arabic-only <details> content is left-aligned,
         // exactly as Chromium renders it; `Auto` would right-align it.
         let laid = Engine::new().layout(
-            &Document::parse("<details>\nمرحبا بالعالم\n</details>\n"),
+            &Document::parse("<details open>\nمرحبا بالعالم\n</details>\n"),
             800.0,
             1.0,
             None,
@@ -10179,6 +10378,8 @@ mod tests {
             math: Vec::new(),
             pending_space: false,
             verbatim: Vec::new(),
+            box_first: false,
+            box_last: false,
         };
         let (display, styles) = cell_display(&flat, true);
         assert_eq!(display, "MMM");
@@ -10926,6 +11127,92 @@ mod tests {
     }
 
     #[test]
+    fn html_blocks_copy_like_the_page() {
+        // Measured against Chromium with compare-copy-parity.js probes: the
+        // block wrapper is display:contents, so its fragment is inline
+        // content of the article, and the separator belongs to the flow.
+        let laid =
+            |md: &str| Engine::new().layout(&Document::parse(md), 788.0, 1.0, None, &Theme::light());
+        // <br> ends a line; the next block adds no separator after it.
+        assert_eq!(laid("hello\n\n<br>\n\nworld\n").text, "hello\n\n\nworld");
+        // An image is a replaced box: its alt text copies, empty or not.
+        assert_eq!(
+            laid("hello\n\n<img alt=\"pic\" src=\"x\">\n\nworld\n").text,
+            "hello\n\npic\nworld"
+        );
+        // <hr> is an empty block: it emits nothing.
+        assert_eq!(laid("hello\n\n<hr>\n\nworld\n").text, "hello\n\nworld");
+        // A comment leaves no line box at all.
+        assert_eq!(laid("hello\n\n<!-- x -->\n\nworld\n").text, "hello\n\nworld");
+        // <details> copies its generated label; closed content is hidden.
+        assert_eq!(
+            laid("hello\n\n<details>body</details>\n\nworld\n").text,
+            "hello\n\nDetails\nworld"
+        );
+        assert_eq!(
+            laid("hello\n\n<details open>body</details>\n\nworld\n").text,
+            "hello\n\nDetails\nbody\nworld"
+        );
+        // At the document end: a br's last newline collapses, an image's
+        // replaced line keeps its exit.
+        assert_eq!(laid("hello\n\n<br>\n").text, "hello");
+        assert_eq!(laid("hello\n\n<br><br>\n").text, "hello\n\n\n\n");
+        assert_eq!(laid("hello\n\n<img alt=\"pic\" src=\"x\">\n").text, "hello\n\npic\n");
+        assert_eq!(laid("hello\n\n<details></details>\n").text, "hello\n\nDetails\n");
+    }
+
+    #[test]
+    fn exit_decision_covers_every_block_kind() {
+        let one = |md: &str| {
+            let mut doc = Document::parse(md);
+            doc.blocks.swap_remove(0)
+        };
+        // A void rule and metadata emit nothing at all.
+        assert_eq!(exit_decision(&one("---\n")), None);
+        // An HTML fragment decides by its content: a comment leaves no line
+        // box, a <br> does.
+        assert_eq!(exit_decision(&one("<!-- x -->\n")), None);
+        assert_eq!(exit_decision(&one("<br>\n")), Some(false));
+        // Empty display math paints nothing; a formula reaches its exit.
+        assert_eq!(exit_decision(&one("$$\n$$\n")), None);
+        assert_eq!(exit_decision(&one("$$\nx\n$$\n")), Some(false));
+        // Text decides false, a replaced element true, a <br>-only line is
+        // content too.
+        assert_eq!(exit_decision(&one("text\n")), Some(false));
+        assert_eq!(exit_decision(&one("![alt](x)\n")), Some(true));
+        assert_eq!(exit_decision(&one("<br><br>\n")), Some(false));
+        // Containers, pre, headings and tables reach their exit node.
+        assert_eq!(exit_decision(&one("- x\n")), Some(true));
+        assert_eq!(exit_decision(&one("> x\n")), Some(true));
+        assert_eq!(exit_decision(&one("# h\n")), Some(true));
+        assert_eq!(exit_decision(&one("    code\n")), Some(true));
+        assert_eq!(exit_decision(&one("| a |\n|---|\n| b |\n")), Some(true));
+        // Footnote definitions take the default arm.
+        assert_eq!(exit_decision(&one("[^a]: x\n")), Some(false));
+    }
+
+    #[test]
+    fn html_block_copy_models_the_text_iterator() {
+        let copy = crate::sanitize::html_block_copy;
+        // No line box: comments, doctypes and CDATA (a bogus comment in HTML).
+        for s in ["<!-- x -->", "<!DOCTYPE html>", "<![CDATA[x]]>"] {
+            let c = copy(s);
+            assert!(!c.laid_out, "{s:?} lays out nothing");
+            assert_eq!(c.text, "", "{s:?} copies nothing");
+        }
+        // A br is a line box, an image one even with empty alt, details its
+        // generated summary.
+        let br = copy("<br>");
+        assert!(br.laid_out);
+        assert_eq!(br.text, "\n");
+        assert!(copy("<img alt=\"pic\" src=\"x\">").laid_out);
+        let details = copy("<details></details>");
+        assert!(details.laid_out);
+        assert_eq!(details.text, "Details\n");
+        assert_eq!(details.tail_keep, details.text.len());
+    }
+
+    #[test]
     fn a_final_hard_break_drops_one_newline() {
         // Blink's Advance stops at the end of the range before handling the
         // document's last <br>: n breaks copy n-1 newlines.
@@ -11029,13 +11316,16 @@ mod tests {
         };
         let em = attrs(concat!("*$$", r"\begin{matrix} a & b", "$$*\n"));
         assert!(italic(&em) && !bold(&em), "{em:?}");
-        let nested = attrs(concat!("*em **$$", r"\begin{matrix} a & b", "$$***\n"));
+        // Nested styles with no text of their own: the only run is the error
+        // source, so this pins display_math's context arguments.
+        let nested = attrs(concat!("***$$", r"\begin{matrix} a & b", "$$***\n"));
         assert!(italic(&nested) && bold(&nested), "{nested:?}");
-        // Inline (single-$) failures keep their source too.
-        let inline = attrs("*em $\\frac$*\n");
-        assert!(italic(&inline), "{inline:?}");
-        let inline_strong = attrs("**strong $\\frac$**\n");
-        assert!(bold(&inline_strong), "{inline_strong:?}");
+        // Inline (single-$) failures keep their source too, with no styled
+        // prefix run that could satisfy the assertion by accident.
+        let inline = attrs("*$\\frac$*\n");
+        assert!(italic(&inline) && !bold(&inline), "{inline:?}");
+        let inline_strong = attrs("**$\\frac$**\n");
+        assert!(bold(&inline_strong) && !italic(&inline_strong), "{inline_strong:?}");
     }
 
     #[test]

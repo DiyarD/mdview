@@ -70,9 +70,257 @@ pub fn raw_text(input: &str) -> String {
     tokenizer.sink.out.into_inner()
 }
 
+/// What a browser copies from one sanitized HTML block.
+///
+/// The input is the fragment the page renders (the block wrapper is
+/// `display:contents`, so its children are inline content of the article).
+/// The copy is Blink's TextIterator text for it, measured against Chromium:
+/// character data collapses like `white-space: normal`, `<br>` ends a line,
+/// `<img>` contributes its alt text (a replaced box exists even without
+/// one), `<hr>` is an empty block boundary and `<details>` is a block whose
+/// user-agent summary reads "Details" and whose content is hidden unless
+/// `open`. `<a>` is transparent.
+#[derive(Debug, Default, Clone)]
+pub struct HtmlBlockCopy {
+    /// The text, with one `\n` per line break or block boundary.
+    pub text: String,
+    /// At least one line box was laid out: an image with no alt text still
+    /// ends a line, so the block exit newline exists even with no text.
+    pub laid_out: bool,
+    /// Bytes from the end of `text` that survive the document-final trim.
+    /// A replaced element (an image) or a details summary keeps its whole
+    /// trailing newline; a final `<br>` collapses its empty last line, and
+    /// ordinary text ends with the block's own separator, which is pending.
+    pub tail_keep: usize,
+}
+
+pub fn html_block_copy(input: &str) -> HtmlBlockCopy {
+    struct CopySink {
+        out: RefCell<HtmlBlockCopy>,
+        /// Open/closed `<details>` nesting while content is shown.
+        shown: RefCell<usize>,
+        /// Nesting inside a closed `<details>`: its content is not rendered.
+        hidden: RefCell<usize>,
+        pending_space: RefCell<bool>,
+        /// The last laid-out thing: 'b' br, 'i' img, 'd' details, 't' text.
+        last: RefCell<char>,
+    }
+    impl CopySink {
+        fn boundary(&self) {
+            let mut out = self.out.borrow_mut();
+            *self.pending_space.borrow_mut() = false;
+            if !out.text.is_empty() && !out.text.ends_with('\n') {
+                out.text.push('\n');
+            }
+        }
+        fn push_text(&self, ch: char) {
+            let mut out = self.out.borrow_mut();
+            if ch.is_ascii_whitespace() {
+                // A collapsible space disappears at a line start.
+                if !out.text.is_empty() && !out.text.ends_with('\n') {
+                    *self.pending_space.borrow_mut() = true;
+                }
+                return;
+            }
+            if *self.pending_space.borrow() {
+                out.text.push(' ');
+                *self.pending_space.borrow_mut() = false;
+            }
+            out.text.push(ch);
+            out.laid_out = true;
+            *self.last.borrow_mut() = 't';
+        }
+    }
+    impl TokenSink for CopySink {
+        type Handle = ();
+        fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
+            if let Token::TagToken(tag) = &token {
+                let name = tag.name.as_ref();
+                if matches!(name, "details") {
+                    let mut hidden = self.hidden.borrow_mut();
+                    if tag.kind == TagKind::StartTag {
+                        if *hidden > 0 {
+                            *hidden += 1;
+                            return TokenSinkResult::Continue;
+                        }
+                        self.boundary();
+                        {
+                            let mut out = self.out.borrow_mut();
+                            out.text.push_str("Details\n");
+                            out.laid_out = true;
+                        }
+                        *self.last.borrow_mut() = 'd';
+                        if tag.attrs.iter().any(|a| a.name.local.as_ref() == "open") {
+                            *self.shown.borrow_mut() += 1;
+                        } else {
+                            *hidden = 1;
+                        }
+                    } else if *hidden > 0 {
+                        *hidden -= 1;
+                        let closed = *hidden == 0;
+                        drop(hidden);
+                        if closed {
+                            self.boundary();
+                        }
+                    } else {
+                        let shown = self.shown.borrow().saturating_sub(1);
+                        *self.shown.borrow_mut() = shown;
+                        self.boundary();
+                    }
+                    return TokenSinkResult::Continue;
+                }
+            }
+            if *self.hidden.borrow() > 0 {
+                return TokenSinkResult::Continue;
+            }
+            match token {
+                Token::CharacterTokens(text) => {
+                    for ch in text.chars() {
+                        self.push_text(ch);
+                    }
+                }
+                Token::NullCharacterToken => self.push_text('\u{fffd}'),
+                Token::TagToken(tag) => match tag.name.as_ref() {
+                    "br" if tag.kind == TagKind::StartTag => {
+                        let mut out = self.out.borrow_mut();
+                        *self.pending_space.borrow_mut() = false;
+                        out.text.push('\n');
+                        out.laid_out = true;
+                        *self.last.borrow_mut() = 'b';
+                    }
+                    "img" if tag.kind == TagKind::StartTag => {
+                        let alt = attr(&tag, "alt").unwrap_or("").to_string();
+                        for ch in alt.chars() {
+                            self.push_text(ch);
+                        }
+                        self.out.borrow_mut().laid_out = true;
+                        *self.last.borrow_mut() = 'i';
+                    }
+                    "hr" if tag.kind == TagKind::StartTag => self.boundary(),
+                    _ => {}
+                },
+                Token::ParseError(_) | Token::EOFToken | Token::CommentToken(_) | Token::DoctypeToken(_) => {}
+            }
+            TokenSinkResult::Continue
+        }
+    }
+    let sink = CopySink {
+        out: RefCell::new(HtmlBlockCopy::default()),
+        shown: RefCell::new(0),
+        hidden: RefCell::new(0),
+        pending_space: RefCell::new(false),
+        last: RefCell::new(' '),
+    };
+    let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
+    let queue = BufferQueue::default();
+    queue.push_back(input.into());
+    let _ = tokenizer.feed(&queue);
+    tokenizer.end();
+    let sink = tokenizer.sink;
+    let mut out = sink.out.into_inner();
+    // A final <br> ends an empty line box that collapses: its last newline
+    // never reaches the clipboard (measured: `hello\n\n<br>` copies `hello`,
+    // `hello\n\n<br><br>` copies `hello\n\n\n` - one break survives per extra
+    // br). A replaced box or a details summary keeps its whole tail instead.
+    out.tail_keep = match *sink.last.borrow() {
+        'i' | 'd' => out.text.len(),
+        _ => 0,
+    };
+    out
+}
+
+/// An inline `<img>` tag from the sanitized stream.
+pub struct InlineImage {
+    pub src: String,
+    pub alt: String,
+    pub title: String,
+    /// The width attribute in CSS px, when it is a plain number.
+    pub width: Option<f32>,
+}
+
+/// The attributes of an inline `<img>` tag, if `input` is one. The input is
+/// already sanitized, so the URL and attributes are filtered.
+pub fn inline_image(input: &str) -> Option<InlineImage> {
+    struct ImgSink {
+        out: RefCell<Option<InlineImage>>,
+    }
+    impl TokenSink for ImgSink {
+        type Handle = ();
+        fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
+            if let Token::TagToken(tag) = token {
+                if tag.kind == TagKind::StartTag && tag.name.as_ref() == "img" {
+                    *self.out.borrow_mut() = Some(InlineImage {
+                        src: attr(&tag, "src").unwrap_or("").to_string(),
+                        alt: attr(&tag, "alt").unwrap_or("").to_string(),
+                        title: attr(&tag, "title").unwrap_or("").to_string(),
+                        // A percentage needs the containing width; it keeps
+                        // the natural size here (only plain px are exact).
+                        width: attr(&tag, "width")
+                            .filter(|v| v.chars().all(|c| c.is_ascii_digit()))
+                            .and_then(|v| v.parse().ok()),
+                    });
+                }
+            }
+            TokenSinkResult::Continue
+        }
+    }
+    let sink = ImgSink { out: RefCell::new(None) };
+    let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
+    let queue = BufferQueue::default();
+    queue.push_back(input.into());
+    let _ = tokenizer.feed(&queue);
+    tokenizer.end();
+    tokenizer.sink.out.into_inner()
+}
+
+/// The copy contribution of one raw inline tag from the sanitized stream.
+pub enum InlineTagCopy {
+    /// `<br>`: a line break in copied text and on screen.
+    LineBreak,
+    /// `<img>`: its alt attribute, copied verbatim (an attribute is not a
+    /// text node, so its spaces neither collapse nor trim).
+    AltText(String),
+    /// Any other tag: it contributes through its content, which the caller
+    /// sees as sibling inlines (`<a>`, `<details>`).
+    Nothing,
+}
+
+/// Classify one raw inline tag for the copy index.
+pub fn inline_tag_copy(input: &str) -> InlineTagCopy {
+    struct TagSink {
+        out: RefCell<InlineTagCopy>,
+    }
+    impl TokenSink for TagSink {
+        type Handle = ();
+        fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
+            if let Token::TagToken(tag) = token {
+                if tag.kind == TagKind::StartTag {
+                    match tag.name.as_ref() {
+                        "br" => *self.out.borrow_mut() = InlineTagCopy::LineBreak,
+                        "img" => {
+                            *self.out.borrow_mut() =
+                                InlineTagCopy::AltText(attr(&tag, "alt").unwrap_or("").to_string())
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TokenSinkResult::Continue
+        }
+    }
+    let sink = TagSink { out: RefCell::new(InlineTagCopy::Nothing) };
+    let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
+    let queue = BufferQueue::default();
+    queue.push_back(input.into());
+    let _ = tokenizer.feed(&queue);
+    tokenizer.end();
+    tokenizer.sink.out.into_inner()
+}
+
 struct Sink {
     out: RefCell<String>,
-}impl TokenSink for Sink {
+}
+impl TokenSink for Sink {
     type Handle = ();
 
     fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {

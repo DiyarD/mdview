@@ -2558,17 +2558,22 @@ fn short_name(p: &str) -> String {
     s.rsplit('/').next().unwrap_or("pasted").chars().take(40).collect()
 }
 
+/// JSON for embedding in an inline `<script>`: '<' is escaped as `\u003c`
+/// so no document text can close the element, and `JSON.parse` returns the
+/// identical value (a hand-edited prefs file can contain the same text).
+fn inline_json(value: &serde_json::Value) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "null".into())
+        .replace('<', "\\u003c")
+}
+
 fn build_html(initial: &InitialDoc) -> String {
     let template = include_str!("../frontend/index.html");
-    let init_json = serde_json::to_string(&json!({ "name": initial.name, "text": initial.text, "base": initial.base, "source": initial.source }))
-        .unwrap_or_else(|_| "{\"name\":\"\",\"text\":\"\",\"base\":\"\"}".into());
-    // The JSON is embedded in an inline <script>: a document containing
-    // "</script>" must not close it. '<' is escaped as \u003c, which parses
-    // back to the same string.
-    let init_json = init_json.replace('<', "\\u003c");
+    let init_json = inline_json(&json!({ "name": initial.name, "text": initial.text, "base": initial.base, "source": initial.source }));
+    let prefs = serde_json::from_str(&load_prefs_json()).unwrap_or_else(|_| json!({}));
     template
         .replacen("__MDVIEW_INITIAL_JSON__", &init_json, 1)
-        .replacen("__MDVIEW_PREFS_JSON__", &load_prefs_json(), 1)
+        .replacen("__MDVIEW_PREFS_JSON__", &inline_json(&prefs), 1)
         .replacen("__MDVIEW_CODE_CSS__", include_str!("../frontend/code-highlight.css"), 1)
         // Harness-only seam: a test driver injects fixture shims here; the
         // shipped page has nothing to add before boot().
@@ -2768,6 +2773,11 @@ mod tests {
         });
         assert!(!html.contains("</script><b>after"), "raw document text reached the page");
         assert!(html.contains("\\u003c/script"), "the '<' is not escaped");
+        // The escape changes no value: JSON.parse sees the original strings.
+        let value = json!({ "text": "before</script><b>after</b>", "base": "C:/a<b" });
+        let embedded = inline_json(&value);
+        assert!(!embedded.contains("</script"), "an inline script can still be closed");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&embedded).unwrap(), value);
     }
 
     #[test]
