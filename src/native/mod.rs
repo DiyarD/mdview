@@ -598,9 +598,20 @@ fn browser_strut(font: &parley::FontData, size: f32, line_height: f32) -> Option
         (_, Some(h)) => (h.ascender().to_i16() as f32, -(h.descender().to_i16() as f32)),
         _ => return None,
     };
-    let (a, d) = ((a * scale).round(), (d * scale).round());
-    let half = ((line_height - a - d) / 2.0).floor().max(0.0);
-    Some((a + half, line_height - a - half))
+    Some(strut_split(
+        (a * scale).round(),
+        (d * scale).round(),
+        line_height,
+    ))
+}
+
+/// Split a line box of `line_height` into ascent and descent around the
+/// baseline, given the font's ascent and descent. Blink truncates the
+/// half-leading toward negative infinity: a line shorter than the font's
+/// content box pulls the baseline up.
+fn strut_split(ascent: f32, descent: f32, line_height: f32) -> (f32, f32) {
+    let half = ((line_height - ascent - descent) / 2.0).floor();
+    (ascent + half, line_height - ascent - half)
 }
 
 /* ============================== font engine ============================== */
@@ -795,6 +806,7 @@ impl Engine {
             line_descent: 0.0,
             run_first_line: 0.0,
             run_lines: 0,
+            next_html_inline: false,
         };
         // The last leaf start reached inside each top-level block, recorded
         // when that block finishes: the final trim anchors on the last
@@ -805,6 +817,13 @@ impl Engine {
         for (index, block) in document.blocks.iter().enumerate() {
             let first_item = cursor.out.items.len();
             cursor.tail_end = 0;
+            cursor.next_html_inline = match (block, document.blocks.get(index + 1)) {
+                (Block::HtmlBlock(_), Some(Block::HtmlBlock(next))) => {
+                    let next = crate::sanitize::html_block_copy(next);
+                    next.laid_out && !next.leading_block
+                }
+                _ => false,
+            };
             let start = cursor.block(block, 0);
             // Painted extent, not the cursor advance: trailing margins are not
             // part of the block's box, which is what a browser reports too.
@@ -1872,6 +1891,10 @@ struct Cursor<'a> {
     /// Line count of the last text run: a one-line run shares the whole line
     /// with an inline box, so the line's ascent is the max of both.
     run_lines: usize,
+    /// The next block is an HTML fragment that opens with inline content:
+    /// the whitespace between two `display:contents` wrappers copies as one
+    /// space, not a block newline.
+    next_html_inline: bool,
 }
 
 /// What a paragraph segment is: a text run, an image (own row) or a painted
@@ -3129,7 +3152,17 @@ impl<'a> Cursor<'a> {
                 // its own, so the separator a following block emits on entry
                 // is attributed to this block instead.
                 let copy = crate::sanitize::html_block_copy(html);
-                let exit = if copy.laid_out && !copy.text.ends_with('\n') { "\n" } else { "" };
+                let exit = if copy.laid_out && !copy.text.ends_with('\n') {
+                    if self.next_html_inline {
+                        // The next wrapper is display:contents too: the source
+                        // whitespace between them is one collapsed space.
+                        " "
+                    } else {
+                        "\n"
+                    }
+                } else {
+                    ""
+                };
                 let size = quote_font(self.quote);
                 let lines: Vec<&str> = copy.text.split('\n').collect();
                 // Blink's text state emits nothing before its first character:
@@ -3437,6 +3470,11 @@ impl<'a> Cursor<'a> {
                                 let delta = (saved_y - top - first).max(0.0);
                                 self.shift_items(first_item, delta);
                                 self.y += delta;
+                                if self.run_lines > 1 {
+                                    // The last line is no longer the shared
+                                    // one: its top moved with the run.
+                                    self.line_top += delta;
+                                }
                             } else {
                                 self.y = saved_y.max(self.y);
                             }
@@ -3762,7 +3800,11 @@ impl<'a> Cursor<'a> {
             .lines()
             .next()
             .and_then(|l| l.runs().next())
-            .and_then(|run| browser_strut(run.font(), run.font_size(), quote_font(self.quote) * LINE))
+            .and_then(|run| {
+                // `blockquote{ line-height:1.6 }`; body text uses LINE.
+                let line = if self.quote > 0 { 1.6 } else { LINE };
+                browser_strut(run.font(), run.font_size(), quote_font(self.quote) * line)
+            })
             .unwrap_or((self.line_ascent, self.line_descent));
         // The space below the box in its line box is the strut's descent: a
         // line holding only an image is exactly image + descent (measured:
@@ -3770,11 +3812,14 @@ impl<'a> Cursor<'a> {
         let descent = strut.1;
         let wrapped = inline && x + w > self.indent + max_w;
         if wrapped {
-            // No room left on the line: the replaced box wraps to the next.
-            self.y += quote_font(self.quote) * LINE;
+            // No room left on the line: the box wraps below everything
+            // already on it, not one strut under the line's top.
+            self.y = self.line_top + self.line_ascent + self.line_descent;
             x = self.indent;
             self.line_top = self.y;
             self.line_used = 0.0;
+            self.line_ascent = 0.0;
+            self.line_descent = 0.0;
         }
         if inline {
             // The box sits on the baseline; when it is taller than the
@@ -4391,10 +4436,14 @@ impl<'a> Cursor<'a> {
     /// HTML the way the browser's cell content resolves it: a cell has no `P`
     /// element, so `<hr>` and a `<details>` boundary are single line breaks, a
     /// details summary is its generated label, and closed content is dropped.
-    fn cell_flat(&self, cell: &[Inline]) -> FlatInline {
+    /// The flag is whether the cell opens with a details boundary: the row's
+    /// tab separator is a text node before the cell, so Blink emits that
+    /// boundary's newline even though the cell itself has copied nothing.
+    fn cell_flat(&self, cell: &[Inline]) -> (FlatInline, bool) {
         let hoisted = hoist_inline_blocks(cell);
         let mut out = FlatInline::default();
         let mut emitted = false;
+        let mut leading_details = false;
         let mut details: Vec<bool> = Vec::new();
         for item in hoisted.iter() {
             match inline_mark(item) {
@@ -4425,6 +4474,8 @@ impl<'a> Cursor<'a> {
                 Some(Mark::DetailsStart { open }) => {
                     if emitted {
                         out.push("\n", None);
+                    } else {
+                        leading_details = true;
                     }
                     out.push("Details\n", None);
                     emitted = true;
@@ -4437,14 +4488,14 @@ impl<'a> Cursor<'a> {
                 }
             }
         }
-        out
+        (out, leading_details)
     }
 
     /// One cell's max-content text width, capped like
     /// `td,th{ max-width:36ch }`.
     fn table_cell_width(&mut self, cell: &[Inline], size: f32, cap: f32, header: bool) -> f32 {
         let theme = *self.theme;
-        let flat = self.cell_flat(cell);
+        let (flat, _) = self.cell_flat(cell);
         let content = self.cell_content(
             &flat,
             header,
@@ -4637,7 +4688,7 @@ impl<'a> Cursor<'a> {
         let mut h: f32 = 26.0 * s;
         for (i, cell) in cells.iter().enumerate() {
             let avail = wrap.get(i).copied().unwrap_or(wrap[0]);
-            let flat = self.cell_flat(cell);
+            let (flat, _) = self.cell_flat(cell);
             let content = self.cell_content(
                 &flat,
                 header,
@@ -4671,7 +4722,7 @@ impl<'a> Cursor<'a> {
         for (i, cell) in cells.iter().enumerate() {
             let col_w = widths.get(i).copied().unwrap_or(widths[0]);
             let avail = wrap.get(i).copied().unwrap_or(wrap[0]);
-            let flat = self.cell_flat(cell);
+            let (flat, leading_details) = self.cell_flat(cell);
             let size = quote_font(self.quote) * 0.86 * if header { 0.8 } else { 1.0 };
             // `thead th{ color:var(--quote) }`
             let brush = if header { color(theme.quote) } else { color(theme.fg) };
@@ -4682,8 +4733,14 @@ impl<'a> Cursor<'a> {
             let mut y = top + 9.0 * self.abs;
             // Cells are joined by a tab separator - unless a block formula
             // ended the previous cell, whose line break replaces the tab.
-            if i > 0 && !self.line_break_pending && !self.out.text.ends_with('\n') {
+            let tabbed = i > 0 && !self.line_break_pending && !self.out.text.ends_with('\n');
+            if tabbed {
                 self.index_push("\t");
+            }
+            if tabbed && leading_details {
+                // The tab is a text node before the cell, so the details
+                // boundary emits its newline after it (measured).
+                self.index_push("\n");
             }
             if content.pieces.is_empty() {
                 // An empty cell is still hit-testable, but copies nothing.
@@ -8141,9 +8198,9 @@ mod tests {
         }
         // The app's reading column; copy text must not depend on width.
         let laid = Engine::new().layout(&document, 788.0, 1.0, base.as_deref(), &Theme::light());
-        // Exactly what Ctrl+A / Ctrl+C yields: select_all selects the whole
-        // index and selection_text returns that exact slice, separators and
-        // all.
+        // What the app's Ctrl+A / Ctrl+C yields: select_all selects the whole
+        // document index (not the TOC page chrome), separators and all, and
+        // the copy adds the page-chrome exits when the tail protects them.
         let mut view = NativeView::new(&text, "fixture".into(), (255, 255, 255, 255));
         view.base = base.clone();
         view.resize(788, 750);
@@ -12399,5 +12456,30 @@ mod tests {
             &Theme::light(),
         );
         assert!(laid.text.contains("alt \nm"), "{:?}", laid.text);
+    }
+
+    #[test]
+    fn strut_split_matches_measured_blink_line_boxes() {
+        // Chrome, Palatino Linotype: font ascent/descent from canvas
+        // `fontBoundingBoxAscent`/`Descent`, baseline from a zero-height
+        // inline-block probe, for four sizes and line-heights...
+        let cases = [
+            (17.0, 5.0, 27.71875, 19.0),
+            (21.0, 6.0, 33.59375, 24.0),
+            (17.0, 5.0, 24.75, 18.0),
+            (14.0, 4.0, 28.59375, 19.0),
+            // ...and two where the line is shorter than the content box
+            // (line-height 1.2): the negative half-leading is floored.
+            (17.0, 5.0, 19.8, 15.0),
+            (18.0, 4.0, 19.8, 16.0),
+        ];
+        for (a, d, lh, expected) in cases {
+            let (ascent, descent) = strut_split(a, d, lh);
+            assert!(
+                (ascent - expected).abs() < 1e-3,
+                "ascent {ascent} != Chrome's {expected} for font {a}/{d} at line {lh}"
+            );
+            assert!((ascent + descent - lh).abs() < 1e-3);
+        }
     }
 }

@@ -335,6 +335,9 @@ async function main() {
   // that much earlier or later: the pin explains its start shift too. A pin
   // that drifts past its bound fails in the height check first.
   let explained = 0;
+  // A pin that no longer holds is a regression in either direction, even
+  // when the block would still pass the global worst-block bound.
+  const pinFailures = [];
   for (let i = 0; i < web.blocks.length; i++) {
     const w = web.blocks[i];
     const n = native.blocks[i];
@@ -342,13 +345,16 @@ async function main() {
     const nh = Math.max(1, n.y1 - n.y0);
     const rel = (nh - wh) / wh;
     const pin = pins.find((p) => p.index === i);
-    if (pin && rel >= pin.lo && rel <= pin.hi) {
-      pinned++;
-      console.log(
-        `pinned #${i}: ${(rel * 100).toFixed(0)}% (bound ${(pin.lo * 100).toFixed(0)}..${(pin.hi * 100).toFixed(0)}%) - ${pin.cause}`
-      );
-      explained += nh - wh;
-      continue;
+    if (pin) {
+      if (rel >= pin.lo && rel <= pin.hi) {
+        pinned++;
+        console.log(
+          `pinned #${i}: ${(rel * 100).toFixed(0)}% (bound ${(pin.lo * 100).toFixed(0)}..${(pin.hi * 100).toFixed(0)}%) - ${pin.cause}`
+        );
+        explained += nh - wh;
+        continue;
+      }
+      pinFailures.push({ index: i, rel, lo: pin.lo, hi: pin.hi, cause: pin.cause });
     }
     errors.push({
       index: i,
@@ -361,6 +367,11 @@ async function main() {
   }
   const byAbs = [...errors].sort((a, b) => Math.abs(b.rel) - Math.abs(a.rel));
   console.log(`pinned ${pinned}`);
+  for (const p of pinFailures) {
+    console.log(
+      `PIN FAILED #${p.index}: ${(p.rel * 100).toFixed(1)}% outside ${(p.lo * 100).toFixed(0)}..${(p.hi * 100).toFixed(0)}% - ${p.cause}`
+    );
+  }
   console.log("worst blocks (index, start delta px, height error %):");
   for (const e of byAbs.slice(0, 8)) {
     console.log(
@@ -386,6 +397,11 @@ async function main() {
   console.log(
     `median height error ${(median * 100).toFixed(1)}%, worst ${(worst * 100).toFixed(0)}%, max start drift ${maxStart.toFixed(0)}px, total height error ${(totalError * 100).toFixed(1)}%`
   );
+  if (pinFailures.length) {
+    throw new Error(
+      `pinned block(s) moved outside their analysed bound: ${pinFailures.map((p) => `#${p.index} ${(p.rel * 100).toFixed(1)}%`).join(", ")}`
+    );
+  }
   if (maxStart > Math.max(MAX_START_DRIFT_MIN, web.height * MAX_START_DRIFT_REL)) {
     throw new Error(
       `a block is ${maxStart.toFixed(0)}px from where Chromium puts it (max ${Math.max(MAX_START_DRIFT_MIN, web.height * MAX_START_DRIFT_REL).toFixed(0)})`

@@ -652,9 +652,14 @@ trip), **101 default**; UI **156/156**; geometry **PASS**.
 
 Copy parity is exact against Chromium, not approximated: `tools/compare-copy-parity.js` copies the
 whole rendered document in headless Chrome with a real Ctrl+C and compares the clipboard text to
-the native index character for character, blank lines included. On `docs/demo/field-notes.md` both
-are **6835 characters** with 24 blank lines; on `tools/parity/corpus.md` both are **1773
-characters** with 15 blank lines.
+the native index character for character, blank lines included. The copied range is the contents of
+`.markdown-body` - the document, which is what the native Ctrl+A selects - not the page as a whole:
+a real page-wide Ctrl+A also copies the TOC pill's own label and menu entries when it is visible,
+and that page chrome is deliberately not part of the document index. Chromium's block separators
+depend on whether that pill is laid out, so the tool pins it visible (the state the app shows for
+any scrollable document with two headings) rather than letting it decide the oracle text. On
+`docs/demo/field-notes.md` both are **6835 characters** with 24 blank lines; on
+`tools/parity/corpus.md` both are **1773 characters** with 15 blank lines.
 Getting there pinned the actual serialization rules rather than guessing: a block boundary copies
 as one newline and a paragraph boundary as a blank line; list markers and the checkbox glyph are
 never copied (a checkbox contributes the following space); table cells join with tabs, a trailing

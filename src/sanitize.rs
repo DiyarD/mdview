@@ -111,6 +111,10 @@ pub struct HtmlBlockCopy {
     /// At least one line box was laid out: an image with no alt text still
     /// ends a line, so the block exit newline exists even with no text.
     pub laid_out: bool,
+    /// The first laid-out thing is a block boundary or a line break (a
+    /// `<details>`, `<hr>` or `<br>`): whitespace before the fragment is at a
+    /// line start and collapses away.
+    pub leading_block: bool,
     /// The last laid-out thing in the fragment (see [`TailExit`]).
     pub tail: TailExit,
 }
@@ -126,10 +130,16 @@ pub fn html_block_copy(input: &str) -> HtmlBlockCopy {
         pending_space: RefCell<bool>,
         /// The last laid-out thing: 'b' br, 'i' img, 'd' details, 't' text.
         last: RefCell<char>,
+        /// Nothing has laid out yet: the next block boundary is the fragment's
+        /// first content (see `leading_block`).
+        first: RefCell<bool>,
     }
     impl CopySink {
         fn boundary(&self) {
             let mut out = self.out.borrow_mut();
+            if *self.first.borrow() {
+                out.leading_block = true;
+            }
             *self.pending_space.borrow_mut() = false;
             if !out.text.is_empty() && !out.text.ends_with('\n') {
                 out.text.push('\n');
@@ -154,6 +164,7 @@ pub fn html_block_copy(input: &str) -> HtmlBlockCopy {
             }
             out.text.push(ch);
             out.laid_out = true;
+            *self.first.borrow_mut() = false;
             *self.last.borrow_mut() = 't';
         }
         /// Append an attribute value verbatim: an attribute is not a text
@@ -164,6 +175,7 @@ pub fn html_block_copy(input: &str) -> HtmlBlockCopy {
             *self.pending_space.borrow_mut() = false;
             if !text.is_empty() {
                 out.laid_out = true;
+                *self.first.borrow_mut() = false;
             }
         }
     }
@@ -185,6 +197,7 @@ pub fn html_block_copy(input: &str) -> HtmlBlockCopy {
                             out.text.push_str("Details\n");
                             out.laid_out = true;
                         }
+                        *self.first.borrow_mut() = false;
                         *self.last.borrow_mut() = 'd';
                         if tag.attrs.iter().any(|a| a.name.local.as_ref() == "open") {
                             *self.shown.borrow_mut() += 1;
@@ -218,6 +231,10 @@ pub fn html_block_copy(input: &str) -> HtmlBlockCopy {
                 Token::NullCharacterToken => self.push_text('\u{fffd}'),
                 Token::TagToken(tag) => match tag.name.as_ref() {
                     "br" if tag.kind == TagKind::StartTag => {
+                        if *self.first.borrow() {
+                            self.out.borrow_mut().leading_block = true;
+                        }
+                        *self.first.borrow_mut() = false;
                         let mut out = self.out.borrow_mut();
                         *self.pending_space.borrow_mut() = false;
                         out.text.push('\n');
@@ -237,6 +254,7 @@ pub fn html_block_copy(input: &str) -> HtmlBlockCopy {
                         // The alt attribute copies verbatim (spaces included)
                         // and the replaced box exists even without one.
                         self.push_verbatim(attr(&tag, "alt").unwrap_or(""));
+                        *self.first.borrow_mut() = false;
                         self.out.borrow_mut().laid_out = true;
                         *self.last.borrow_mut() = 'i';
                     }
@@ -254,6 +272,7 @@ pub fn html_block_copy(input: &str) -> HtmlBlockCopy {
         hidden: RefCell::new(0),
         pending_space: RefCell::new(false),
         last: RefCell::new(' '),
+        first: RefCell::new(true),
     };
     let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
     let queue = BufferQueue::default();

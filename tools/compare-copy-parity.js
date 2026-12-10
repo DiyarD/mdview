@@ -188,6 +188,12 @@ async function main() {
   }
   const blanks = (s) => s.split("\n").filter((l) => l === "").length;
   if (a === b) {
+    if (a === "") {
+      console.log(
+        "PASS  copy text parity (empty on both sides: the document copies no text)"
+      );
+      return;
+    }
     console.log(`PASS  copy text parity (${a.length} chars, ${blanks(a)} blank lines)`);
     return;
   }
