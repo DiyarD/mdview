@@ -3367,7 +3367,7 @@ impl<'a> Cursor<'a> {
                     };
                     match &inlines[*start] {
                         Inline::Image(image) => {
-                            self.image(image, None, None, suffix);
+                            self.image(image, Default::default(), None, suffix);
                             on_line = false;
                             self.line_used = 0.0;
                         }
@@ -3398,7 +3398,7 @@ impl<'a> Cursor<'a> {
                                     self.line_ascent = 0.0;
                                     self.line_descent = 0.0;
                                 }
-                                self.image(&image, img.width, Some(x), suffix);
+                                self.image(&image, img.size, Some(x), suffix);
                                 // The line is as tall as the tallest ascent
                                 // (strut or image) plus the strut descent,
                                 // whether the box continued a line or began
@@ -3727,7 +3727,7 @@ impl<'a> Cursor<'a> {
     fn image(
         &mut self,
         image: &ImageInline,
-        explicit_w: Option<f32>,
+        size: crate::sanitize::InlineImageSize,
         x: Option<f32>,
         alt_suffix: &str,
     ) -> f32 {
@@ -3786,9 +3786,29 @@ impl<'a> Cursor<'a> {
         let abs = self.abs;
         let natural_w = pixmap.width() as f32 * abs;
         let natural_h = pixmap.height() as f32 * abs;
-        // A width attribute is a CSS length: physical, like the natural size.
-        let w = explicit_w.map_or(natural_w, |w| w * abs).min(max_w);
-        let h = natural_h * w / natural_w.max(1.0);
+        // Attributes are CSS lengths: px is physical, a percentage is of the
+        // containing block's width. A height fixes the box even when the
+        // width is auto (the aspect ratio gives the other dimension), and
+        // `max-width:100%` clamps only the width.
+        let attr_w = size
+            .width
+            .map(|w| w * abs)
+            .or_else(|| size.width_percent.map(|p| max_w * p / 100.0));
+        let attr_h = size.height.map(|h| h * abs);
+        let (w, h) = match (attr_w, attr_h) {
+            (Some(w), Some(h)) => (w.min(max_w), h),
+            (Some(w), None) => {
+                let w = w.min(max_w);
+                (w, natural_h * w / natural_w.max(1.0))
+            }
+            (None, Some(h)) => {
+                ((natural_w * h / natural_h.max(1.0)).min(max_w), h)
+            }
+            (None, None) => {
+                let w = natural_w.min(max_w);
+                (w, natural_h * w / natural_w.max(1.0))
+            }
+        };
         let theme = *self.theme;
         let probe =
             self.engine

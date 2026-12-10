@@ -295,12 +295,22 @@ pub fn html_block_copy(input: &str) -> HtmlBlockCopy {
 
 /// An inline `<img>` tag from the sanitized stream.
 #[cfg(feature = "native")]
+#[derive(Clone, Copy, Default)]
+pub struct InlineImageSize {
+    /// The width attribute in CSS px, when it is a plain number.
+    pub width: Option<f32>,
+    /// The width attribute as a percentage of the containing block.
+    pub width_percent: Option<f32>,
+    /// The height attribute in CSS px, when it is a plain number.
+    pub height: Option<f32>,
+}
+
+#[cfg(feature = "native")]
 pub struct InlineImage {
     pub src: String,
     pub alt: String,
     pub title: String,
-    /// The width attribute in CSS px, when it is a plain number.
-    pub width: Option<f32>,
+    pub size: InlineImageSize,
 }
 
 /// The attributes of an inline `<img>` tag, if `input` is one. The input is
@@ -315,15 +325,24 @@ pub fn inline_image(input: &str) -> Option<InlineImage> {
         fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
             if let Token::TagToken(tag) = token {
                 if tag.kind == TagKind::StartTag && tag.name.as_ref() == "img" {
+                    // Attribute dimensions: a plain number is CSS px, a
+                    // number with `%` a percentage of the containing block.
+                    let num = |v: &str| -> Option<f32> {
+                        (!v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+                            .then(|| v.parse::<f32>().ok())
+                            .flatten()
+                    };
+                    let width = attr(&tag, "width");
+                    let size = InlineImageSize {
+                        width: width.filter(|v| !v.ends_with('%')).and_then(num),
+                        width_percent: width.and_then(|v| v.strip_suffix('%')).and_then(num),
+                        height: attr(&tag, "height").and_then(num),
+                    };
                     *self.out.borrow_mut() = Some(InlineImage {
                         src: attr(&tag, "src").unwrap_or("").to_string(),
                         alt: attr(&tag, "alt").unwrap_or("").to_string(),
                         title: attr(&tag, "title").unwrap_or("").to_string(),
-                        // A percentage needs the containing width; it keeps
-                        // the natural size here (only plain px are exact).
-                        width: attr(&tag, "width")
-                            .filter(|v| v.chars().all(|c| c.is_ascii_digit()))
-                            .and_then(|v| v.parse().ok()),
+                        size,
                     });
                 }
             }
@@ -621,6 +640,18 @@ mod tests {
             raw_html(r#"<img src="./a.png" alt="pic" width="40" height="30%">"#),
             r#"<img src="./a.png" alt="pic" width="40" height="30%">"#
         );
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn inline_image_reads_width_and_height_attributes() {
+        let size = |html: &str| inline_image(html).unwrap().size;
+        let px = size(r#"<img src="a.png" width="200" height="60">"#);
+        assert_eq!((px.width, px.width_percent, px.height), (Some(200.0), None, Some(60.0)));
+        let pct = size(r#"<img src="a.png" width="50%">"#);
+        assert_eq!((pct.width, pct.width_percent, pct.height), (None, Some(50.0), None));
+        let h = size(r#"<img src="a.png" height="100">"#);
+        assert_eq!((h.width, h.width_percent, h.height), (None, None, Some(100.0)));
     }
 
     #[test]
