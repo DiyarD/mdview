@@ -9248,7 +9248,8 @@ impl NativeView {
         self.annotation_editor = Some(AnnotationEditor {
             id,
             color,
-            note_focused: false,
+            // The page shows the note area when the highlight has one.
+            note_focused: !draft.is_empty(),
             draft,
             caret,
             armed: false,
@@ -11699,27 +11700,35 @@ fn apply_palette_change(view: &Tabs, change: PaletteChange, store: Option<&crate
 
 /// Store the current selection as a yellow annotation and repaint it. Does
 /// nothing without a selection; an unsaved document has no row to attach to.
-fn add_selection_annotation(view: &mut Tabs, dark: bool) {
-    let Some(anchor) = view.anchor_selection() else { return };
-    let doc = view.saved_id;
-    if let Some(id) = doc {
-        with_store(|store| {
-            let _ = store.annotation_add(
-                id,
-                &anchor.exact,
-                &anchor.prefix,
-                &anchor.suffix,
-                anchor.start as i64,
-                anchor.end as i64,
-                "yellow",
-                "",
-            );
-        });
+/// Store the selection as a default highlight. The anchor's offsets describe
+/// the text on screen, so the document is saved first - the page's
+/// auto-save-before-annotation order. Returns whether a row was added.
+fn propose_selection(view: &mut Tabs, store: &crate::db::Store) -> bool {
+    let Some(anchor) = view.anchor_selection() else { return false };
+    let Some(id) = view.saved_id else { return false };
+    if view.save(store).is_err() {
+        return false;
     }
-    load_annotations(view, doc, dark);
+    let _ = store.annotation_add(
+        id,
+        &anchor.exact,
+        &anchor.prefix,
+        &anchor.suffix,
+        anchor.start as i64,
+        anchor.end as i64,
+        "yellow",
+        "",
+    );
     // The page deselects after proposing: the new highlight must be visible,
     // and the propose button hides with the selection.
     view.clear_selection();
+    true
+}
+
+fn add_selection_annotation(view: &mut Tabs, dark: bool) {
+    let doc = view.saved_id;
+    with_store(|store| propose_selection(view, store));
+    load_annotations(view, doc, dark);
 }
 
 /// Write the open palette's colour and note to the store, and keep the view's

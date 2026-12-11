@@ -378,20 +378,8 @@ impl Driver {
     fn chrome_click(&mut self, x: f32, y: f32) -> AnnChromeHit {
         let hit = self.tabs.annotation_chrome_click(x, y);
         if hit == AnnChromeHit::Propose {
-            let anchor = self.tabs.anchor_selection();
-            if let (Some(store), Some(id), Some(a)) =
-                (self.store.as_ref(), self.tabs.saved_id, anchor)
-            {
-                let _ = store.annotation_add(
-                    id,
-                    &a.exact,
-                    &a.prefix,
-                    &a.suffix,
-                    a.start as i64,
-                    a.end as i64,
-                    "yellow",
-                    "",
-                );
+            if let Some(store) = self.store.as_ref() {
+                propose_selection(&mut self.tabs, store);
             }
             self.load_annotations(false);
         }
@@ -651,6 +639,14 @@ mod checks {
         d.type_text("hello");
         let rows = d.store.as_ref().unwrap().annotation_list(doc_id).unwrap();
         assert_eq!(rows[0].note, "hello");
+        // Reopening a noted highlight shows its note; a note-free one is
+        // collapsed.
+        d.press(KeyCode::Escape, Key::Escape, ModifiersState::empty());
+        assert!(d.tabs.annotation_editor.is_none());
+        assert!(d.click_first_annotation());
+        let editor = d.tabs.annotation_editor.as_ref().unwrap();
+        assert!(editor.note_focused);
+        assert_eq!(editor.draft, "hello");
         // Delete arms first, then deletes.
         assert!(d.click_palette(AnnAction::Delete));
         assert!(d.tabs.annotation_editor.as_ref().unwrap().armed);
@@ -672,6 +668,9 @@ mod checks {
                 .id
         };
         d.tabs.saved_id = Some(doc_id);
+        // An unsaved edit: the anchor offsets describe the text on screen,
+        // so proposing must save the document first.
+        d.tabs.replace_source("alpha beta gamma!\n");
         // A selection reveals the propose button; clicking it stores a
         // highlight on the row.
         d.shortcut('a');
@@ -679,6 +678,12 @@ mod checks {
         let rows = d.store.as_ref().unwrap().annotation_list(doc_id).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].color, "yellow");
+        assert_eq!(rows[0].note, "");
+        assert!(rows[0].exact.contains("alpha beta gamma!"));
+        let row = d.store.as_ref().unwrap().open_document(doc_id).unwrap().unwrap();
+        assert_eq!(row.text, "alpha beta gamma!\n", "the document saved before the annotation");
+        // Proposing deselects: the highlight is visible and the button is gone.
+        assert!(d.tabs.selection.is_none());
         d.load_annotations(false);
         assert_eq!(d.tabs.annotations().len(), 1);
         // The badge opens the panel, and a row selects its annotation.
