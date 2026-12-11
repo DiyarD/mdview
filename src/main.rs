@@ -138,11 +138,13 @@ fn main() {
     // Possible file/URL argument (Explorer "Open with" or CLI).
     let open_arg: Option<String> = args.iter().find(|a| !a.starts_with("--")).cloned();
 
-    // Phase 4: the native reading renderer, behind a flag while the WebView
-    // path is still the shipping one. Runs before the single-instance lock so
-    // it can be tried side by side with the normal viewer.
+    // Phase 8: the native reading renderer is the default. `--webview` keeps
+    // the old WebView2 path for one release, and `--native` stays accepted as
+    // an explicit alias so existing shortcuts keep working.
+    let want_webview = args.iter().any(|a| a == "--webview");
+
     #[cfg(feature = "native")]
-    if args.iter().any(|a| a == "--native") {
+    if !want_webview {
         let initial = open_arg
             .as_deref()
             .map(resolve_open_arg)
@@ -152,6 +154,16 @@ fn main() {
                 base: String::new(),
                 source: String::new(),
             });
+        // ---- single instance: a second launch signals the first, then exits ----
+        // Shared with the WebView path: whichever instance bound the address
+        // first owns later opens, regardless of which renderer it runs.
+        let primary_listener = match TcpListener::bind(SINGLE_ADDR) {
+            Ok(l) => Some(l),
+            Err(_) => {
+                signal_primary(&open_arg);
+                return;
+            }
+        };
         let document_id = native_document_id(&initial.source, &initial.base);
         native::run(
             &initial.text,
@@ -159,14 +171,15 @@ fn main() {
             initial.base,
             startup_bg(),
             document_id,
+            primary_listener,
         );
         return;
     }
-    // Never silently fall back to the WebView path: the flag asked for the
-    // native renderer, and a build without it cannot deliver that.
+    // Never silently fall back to the WebView path: native is the default,
+    // and a build without it cannot deliver that.
     #[cfg(not(feature = "native"))]
-    if args.iter().any(|a| a == "--native") {
-        eprintln!("--native requires a build with --features native");
+    if !want_webview {
+        eprintln!("this build has no native renderer: run with --webview");
         std::process::exit(2);
     }
 
@@ -3840,6 +3853,46 @@ mod tests {
 
 /* ================= single instance (loopback TCP, std only) ================= */
 
+/// A second launch's request, read off the single-instance socket.
+pub(crate) enum RemoteOpen {
+    /// Nothing to open: focus the window and add an empty tab.
+    NewTab,
+    Document { name: String, text: String, base: String, source: String },
+}
+
+/// Read one single-instance message into a remote open. File and URL content
+/// is loaded here, on the accepting thread, so the event loop only receives
+/// ready documents.
+fn remote_open_message(msg: &str) -> RemoteOpen {
+    let Some(path) = msg.strip_prefix("open-file") else {
+        return RemoteOpen::NewTab;
+    };
+    let path = path.trim().to_string();
+    if path.is_empty() {
+        return RemoteOpen::NewTab;
+    }
+    if is_http_url(&path) {
+        return match fetch_url_text(&path) {
+            Ok(text) => RemoteOpen::Document {
+                name: short_name(&path),
+                text,
+                base: path.clone(),
+                source: path,
+            },
+            Err(_) => RemoteOpen::NewTab,
+        };
+    }
+    match read_file_limited(&path, MAX_MD_BYTES) {
+        Ok(text) => RemoteOpen::Document {
+            name: short_name(&path),
+            text,
+            base: parent_dir_of(&path),
+            source: path,
+        },
+        Err(_) => RemoteOpen::NewTab,
+    }
+}
+
 fn signal_primary(open_arg: &Option<String>) {
     let msg = match open_arg {
         Some(a) if !a.starts_with("--") => format!("open-file {}\n", a),
@@ -3859,44 +3912,45 @@ fn spawn_accept_loop(listener: TcpListener, proxy: tao::event_loop::EventLoopPro
             let mut buf = vec![0u8; 4096];
             let Ok(n) = std::io::Read::read(&mut s, &mut buf) else { continue };
             let msg = String::from_utf8_lossy(&buf[..n]).to_string();
-            if let Some(path) = msg.strip_prefix("open-file") {
-                let path = path.trim().to_string();
-                if path.is_empty() {
-                    let _ = proxy.send_event(UserEvent::NewTabRemote);
-                } else if path.starts_with("http://") || path.starts_with("https://") {
-                    match fetch_url_text(&path) {
-                        Ok(text) => {
-                            let _ = proxy.send_event(UserEvent::OpenTabRemote {
-                                name: short_name(&path),
-                                text,
-                                base: path.clone(),
-                                source: path.clone(),
-                            });
-                        }
-                        Err(_) => {
-                            let _ = proxy.send_event(UserEvent::NewTabRemote);
-                        }
-                    }
-                } else {
-                    match read_file_limited(&path, MAX_MD_BYTES) {
-                        Ok(text) => {
-                            let _ = proxy.send_event(UserEvent::OpenTabRemote {
-                                name: short_name(&path),
-                                text,
-                                base: parent_dir_of(&path),
-                                source: path.clone(),
-                            });
-                        }
-                        Err(_) => {
-                            let _ = proxy.send_event(UserEvent::NewTabRemote);
-                        }
-                    }
+            let event = match remote_open_message(&msg) {
+                RemoteOpen::NewTab => UserEvent::NewTabRemote,
+                RemoteOpen::Document { name, text, base, source } => {
+                    UserEvent::OpenTabRemote { name, text, base, source }
                 }
-            } else {
-                let _ = proxy.send_event(UserEvent::NewTabRemote);
-            }
+            };
+            let _ = proxy.send_event(event);
         }
     });
+}
+
+#[cfg(test)]
+mod remote_open_tests {
+    use super::*;
+
+    #[test]
+    fn socket_messages_map_to_remote_opens() {
+        assert!(matches!(remote_open_message("new-tab\n"), RemoteOpen::NewTab));
+        assert!(matches!(remote_open_message("open-file \n"), RemoteOpen::NewTab));
+        // An unreadable path still focuses the window instead of erroring.
+        assert!(matches!(
+            remote_open_message("open-file C:\\no\\such\\file.md\n"),
+            RemoteOpen::NewTab
+        ));
+        let dir = std::env::temp_dir().join(format!("mdview-remote-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("doc.md");
+        std::fs::write(&path, "# hi\n").unwrap();
+        match remote_open_message(&format!("open-file {}\n", path.display())) {
+            RemoteOpen::Document { name, text, base, source } => {
+                assert_eq!(name, "doc.md");
+                assert_eq!(text, "# hi\n");
+                assert_eq!(base, dir.to_string_lossy());
+                assert_eq!(source, path.to_string_lossy());
+            }
+            RemoteOpen::NewTab => panic!("a readable file must open a document"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /* ================= global hotkey via tiny tray helper ================= */

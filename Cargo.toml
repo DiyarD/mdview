@@ -65,9 +65,9 @@ merman = { version = "0.11.0", optional = true }
 resvg = { version = "0.50", optional = true }
 
 [features]
-default = []
-# Native reading renderer (Phase 4): `mdview --native` opens a window painted by
-# our own layout engine instead of WebView2.
+# Phase 8: the native reading renderer is the default; `--webview` keeps the
+# old WebView2 path for one release. `--native` remains an accepted alias.
+default = ["native"]
 native = ["dep:parley", "dep:tiny-skia", "dep:softbuffer", "dep:skrifa", "dep:image", "dep:krilla", "dep:ratex-parser", "dep:ratex-types", "dep:ratex-layout", "dep:ratex-svg", "dep:merman", "dep:resvg"]
 
 [profile.release]

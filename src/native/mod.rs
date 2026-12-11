@@ -21,7 +21,7 @@ use skrifa::{
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoop},
+    event_loop::{ControlFlow, EventLoopBuilder},
     window::WindowBuilder,
 };
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
@@ -7647,14 +7647,48 @@ fn export_pdf(view: &NativeView) {
     }
 }
 
+/// A second launch's request, delivered into the native event loop.
+#[derive(Debug)]
+enum NativeRemote {
+    NewTab,
+    Open { name: String, text: String, base: String, source: String },
+}
+
+/// Accept single-instance connections on a thread and hand ready documents to
+/// the event loop. Parsing (file/URL reads) happens off the UI thread.
+fn spawn_remote_opens(
+    listener: std::net::TcpListener,
+    proxy: tao::event_loop::EventLoopProxy<NativeRemote>,
+) {
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let mut buf = vec![0u8; 4096];
+            let Ok(n) = std::io::Read::read(&mut s, &mut buf) else { continue };
+            let msg = String::from_utf8_lossy(&buf[..n]).to_string();
+            let event = match crate::remote_open_message(&msg) {
+                crate::RemoteOpen::NewTab => NativeRemote::NewTab,
+                crate::RemoteOpen::Document { name, text, base, source } => {
+                    NativeRemote::Open { name, text, base, source }
+                }
+            };
+            let _ = proxy.send_event(event);
+        }
+    });
+}
+
 pub fn run(
     initial_text: &str,
     name: String,
     base: String,
     background: (u8, u8, u8, u8),
     document_id: Option<i64>,
+    primary_listener: Option<std::net::TcpListener>,
 ) {
-    let event_loop = EventLoop::new();
+    let event_loop = EventLoopBuilder::<NativeRemote>::with_user_event().build();
+    if let Some(listener) = primary_listener {
+        spawn_remote_opens(listener, event_loop.create_proxy());
+    }
     let title = if name.is_empty() {
         "mdview — native".to_string()
     } else {
@@ -7998,6 +8032,23 @@ pub fn run(
                 },
                 _ => {}
             },
+            Event::UserEvent(remote) => {
+                match remote {
+                    NativeRemote::NewTab => view.open("", String::new()),
+                    NativeRemote::Open { name, text, base, source } => {
+                        let _ = source;
+                        if !base.is_empty() {
+                            // Same confinement as the WebView path: local
+                            // media may only come from folders the user opened.
+                            crate::grant_open_root(&base);
+                        }
+                        view.open(&text, name);
+                        view.base = if base.is_empty() { None } else { Some(base) };
+                    }
+                }
+                window.set_title(&format!("mdview — {}", view.title(view.active())));
+                window.request_redraw();
+            }
             Event::RedrawRequested(_) => {
                 let size = window.inner_size();
                 let (w, h) = (size.width.max(1), size.height.max(1));
