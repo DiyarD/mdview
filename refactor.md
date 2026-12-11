@@ -941,14 +941,17 @@ mode, annotation editor, saved-document search/rename or settings; `wry` and the
 until those are ported and the suite runs natively.
 
 The native driver now exists (`src/native/driver.rs`, `bd06828`): the window's keyboard handling is
-one shared `Tabs::key` resolver, and twelve behaviour checks from `tools/test-ui.js` run against the
-driver headlessly - boot, Ctrl+T/Ctrl+W, closing the last tab (resets to a fresh empty tab, matching
-the page), Tab cycling, tab-strip hit-testing, find open/type/close, the paste rule, export/open
-requests, Escape, Ctrl+S, and double-click rename (`432d890`). Saved-document identity is wired
-through the same commit: each tab keeps its markdown source, origin and store row id; Ctrl+S saves
-the active document (source kind/ref mirror the page's `sourceInfo`); the inline tab-title editor
-commits with Enter/Tab and renames the store row. The remaining checks need the page features
-listed above before they can be ported - search over saved documents is the next one.
+one shared `Tabs::key` resolver, and thirteen behaviour checks from `tools/test-ui.js` run against
+the driver headlessly - boot, Ctrl+T/Ctrl+W, closing the last tab (resets to a fresh empty tab,
+matching the page), Tab cycling, tab-strip hit-testing, find open/type/close, the paste rule,
+export/open requests, Escape, Ctrl+S, double-click rename, and home search
+(`432d890`, `7ca463f`). Saved-document identity is wired through the same commits: each tab keeps
+its markdown source, origin and store row id; Ctrl+S saves the active document (source kind/ref
+mirror the page's `sourceInfo`); the inline tab-title editor commits with Enter/Tab and renames the
+store row. An empty tab paints the page's home panel - welcome copy, Browse, a search field and the
+saved-document list (recents for an empty query, FTS hits otherwise) - and clicking a row opens it
+in a new tab. The remaining checks need the page features listed above before they can be ported -
+the annotation editor is the next one.
 
 ### Envelope (estimates, after Phase 1 / Phase 8)
 
