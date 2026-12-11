@@ -24,6 +24,8 @@ use tao::{
     event_loop::{ControlFlow, EventLoopBuilder},
     window::WindowBuilder,
 };
+#[cfg(target_os = "windows")]
+use tao::platform::windows::WindowExtWindows;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 use crate::doc::{
@@ -7677,6 +7679,53 @@ fn spawn_remote_opens(
     });
 }
 
+/// The page's paste rule: an empty tab takes the text, a rendered document
+/// gets a new tab (a paste never replaces what is being read).
+fn apply_pasted_text(view: &mut Tabs, text: &str) {
+    if view.document.blocks.is_empty() {
+        view.set_document(text, "pasted".to_string());
+    } else {
+        view.open(text, "pasted".to_string());
+    }
+}
+
+/// Ctrl+V: files copied in an Explorer window open as documents (they carry
+/// their directory, so images resolve); otherwise the clipboard text fills an
+/// empty tab or opens a new one - the page's paste rule is that a paste never
+/// replaces a rendered document.
+fn paste_from_clipboard(view: &mut Tabs, window: &tao::window::Window) {
+    let mut opened = false;
+    if let Ok(paths) = crate::clipboard_file_paths() {
+        for doc in crate::docs_from_paths(&paths) {
+            view.open(&doc.text, doc.name);
+            view.base = if doc.base.is_empty() { None } else { Some(doc.base) };
+            opened = true;
+        }
+    }
+    if !opened {
+        let Ok(text) = crate::clipboard_text() else { return };
+        if text.is_empty() {
+            return;
+        }
+        apply_pasted_text(view, &text);
+    }
+    window.set_title(&format!("mdview — {}", view.title(view.active())));
+    window.request_redraw();
+}
+
+/// Ctrl+O: the same comdlg32 picker the WebView path uses, opening every
+/// picked document (a folder expands to its markdown files) as a tab.
+#[cfg(target_os = "windows")]
+fn open_file_dialog(view: &mut Tabs, window: &tao::window::Window) {
+    let Ok(paths) = crate::pick_file_dialog(window.hwnd()) else { return };
+    for doc in crate::docs_from_paths(&paths) {
+        view.open(&doc.text, doc.name);
+        view.base = if doc.base.is_empty() { None } else { Some(doc.base) };
+    }
+    window.set_title(&format!("mdview — {}", view.title(view.active())));
+    window.request_redraw();
+}
+
 pub fn run(
     initial_text: &str,
     name: String,
@@ -7901,6 +7950,19 @@ pub fn run(
                                     if let Some(Err(err)) = view.copy_selection() {
                                         eprintln!("mdview: copy failed: {err}");
                                     }
+                                    return;
+                                }
+                                Key::Character(c)
+                                    if c.eq_ignore_ascii_case("v") && !modifiers.alt_key() =>
+                                {
+                                    paste_from_clipboard(&mut view, &window);
+                                    return;
+                                }
+                                #[cfg(target_os = "windows")]
+                                Key::Character(c)
+                                    if c.eq_ignore_ascii_case("o") && !modifiers.alt_key() =>
+                                {
+                                    open_file_dialog(&mut view, &window);
                                     return;
                                 }
                                 Key::Character(c) if c.eq_ignore_ascii_case("p") => {
@@ -12552,5 +12614,17 @@ mod tests {
             );
             assert!((ascent + descent - lh).abs() < 1e-3);
         }
+    }
+
+    #[test]
+    fn paste_fills_an_empty_tab_and_opens_a_new_one_over_a_document() {
+        let bg = (250, 247, 241, 255);
+        let mut tabs = Tabs::new(NativeView::new("", String::new(), bg), bg);
+        apply_pasted_text(&mut tabs, "# one\n\nbody");
+        assert_eq!(tabs.len(), 1, "an empty tab takes the paste");
+        assert!(matches!(tabs.document.blocks.first(), Some(Block::Heading(_))));
+        apply_pasted_text(&mut tabs, "# two\n\nbody");
+        assert_eq!(tabs.len(), 2, "a rendered document is never replaced");
+        assert_eq!(tabs.active(), 1);
     }
 }
