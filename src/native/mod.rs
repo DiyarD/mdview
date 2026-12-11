@@ -5917,6 +5917,9 @@ pub struct HomeRow {
     /// Painted hit rects from the last paint (the row and its delete ×).
     pub rect: Option<tiny_skia::Rect>,
     pub delete_rect: Option<tiny_skia::Rect>,
+    /// When the delete box was first clicked: a second click within three
+    /// seconds deletes (the page's "Delete?" confirmation).
+    pub armed_at: Option<std::time::Instant>,
 }
 
 /// One editable block cell (the page's editor cell): the top-level block
@@ -8343,6 +8346,7 @@ impl Home {
             snippet,
             rect: None,
             delete_rect: None,
+            armed_at: None,
         };
         let loaded = if query.is_empty() {
             store.recent(8).map(|docs| {
@@ -8376,6 +8380,34 @@ impl Home {
     /// (the caller then reloads the list).
     fn edit(&mut self, key: &tao::keyboard::Key<'_>, ctrl: bool) -> bool {
         field_edit(&mut self.query, &mut self.caret, key, ctrl)
+    }
+
+    /// Whether row `i`'s delete box is armed (clicked less than 3 s ago).
+    pub fn armed(&self, i: usize) -> bool {
+        self.rows.get(i).is_some_and(|r| {
+            r.armed_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3))
+        })
+    }
+
+    /// Disarm every row's delete box (the page disarms on any other click).
+    pub fn disarm(&mut self) {
+        for row in &mut self.rows {
+            row.armed_at = None;
+        }
+    }
+
+    /// The page's two-step delete: a first click arms the box ("Delete?"), a
+    /// second click within three seconds deletes. Returns whether to delete.
+    pub fn arm_or_delete(&mut self, i: usize) -> bool {
+        let delete = self.armed(i);
+        self.disarm();
+        if !delete {
+            if let Some(row) = self.rows.get_mut(i) {
+                row.armed_at = Some(std::time::Instant::now());
+            }
+        }
+        delete
     }
 }
 
@@ -10559,15 +10591,19 @@ impl NativeView {
             }
             y += 8.0 * s;
             self.home.rows[i].rect = tiny_skia::Rect::from_xywh(left, row_top, max_w, y - row_top);
+            let armed = self.home.armed(i);
+            let (label, btn_w) = if armed { ("Delete?", 52.0 * s) } else { ("×", 18.0 * s) };
             self.home.rows[i].delete_rect =
-                tiny_skia::Rect::from_xywh(left + max_w - 18.0 * s, row_top, 18.0 * s, 18.0 * s);
+                tiny_skia::Rect::from_xywh(left + max_w - btn_w, row_top, btn_w, 18.0 * s);
             if let Some(r) = self.home.rows[i].delete_rect {
+                let ink = if armed { color([166, 76, 64]) } else { quote };
+                let size = if armed { BODY * 0.8 * s } else { BODY * s };
                 let _ = self.paint_line(
                     out,
-                    "×",
-                    BODY * s,
+                    label,
+                    size,
                     SANS,
-                    quote,
+                    ink,
                     r.x() + 4.0 * s,
                     r.y(),
                     r.width() - 4.0 * s,
@@ -12168,12 +12204,14 @@ pub fn run(
                                 // search field, Browse, and each saved row.
                                 if view.home_active() {
                                     match view.home_click(cursor.0 as f32, cursor.1 as f32) {
-                                        HomeHit::Search | HomeHit::Blur => {}
+                                        HomeHit::Search | HomeHit::Blur => view.home.disarm(),
                                         HomeHit::Browse => {
+                                            view.home.disarm();
                                             #[cfg(target_os = "windows")]
                                             open_file_dialog(&mut view, &window);
                                         }
                                         HomeHit::Open(i) => {
+                                            view.home.disarm();
                                             with_store(|store| open_saved(&mut view, store, i));
                                             window.set_title(&format!(
                                                 "mdview — {}",
@@ -12181,12 +12219,16 @@ pub fn run(
                                             ));
                                         }
                                         HomeHit::Delete(i) => {
-                                            with_store(|store| {
-                                                if let Some(row) = view.home.rows.get(i) {
-                                                    let _ = store.delete(row.id);
-                                                }
-                                                let _ = view.home.load(store);
-                                            });
+                                            // Two steps: arm ("Delete?"), then
+                                            // delete within three seconds.
+                                            if view.home.arm_or_delete(i) {
+                                                with_store(|store| {
+                                                    if let Some(row) = view.home.rows.get(i) {
+                                                        let _ = store.delete(row.id);
+                                                    }
+                                                    let _ = view.home.load(store);
+                                                });
+                                            }
                                         }
                                     }
                                     window.request_redraw();

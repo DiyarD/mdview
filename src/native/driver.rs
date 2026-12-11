@@ -188,19 +188,22 @@ impl Driver {
         let hit = self.tabs.home_click(x, y);
         match hit {
             HomeHit::Open(i) => {
+                self.tabs.home.disarm();
                 if let Some(store) = &self.store {
                     open_saved(&mut self.tabs, store, i);
                 }
             }
             HomeHit::Delete(i) => {
-                if let Some(store) = &self.store {
-                    if let Some(row) = self.tabs.home.rows.get(i) {
-                        let _ = store.delete(row.id);
+                if self.tabs.home.arm_or_delete(i) {
+                    if let Some(store) = &self.store {
+                        if let Some(row) = self.tabs.home.rows.get(i) {
+                            let _ = store.delete(row.id);
+                        }
                     }
+                    self.reload_home();
                 }
-                self.reload_home();
             }
-            _ => {}
+            _ => self.tabs.home.disarm(),
         }
         hit
     }
@@ -603,8 +606,19 @@ mod checks {
         d.reload_home();
         assert_eq!(d.tabs.home.rows.len(), 2);
         let doomed = d.tabs.home.rows[0].id;
+        // Two steps: the first click arms ("Delete?"), the second deletes.
+        assert_eq!(d.click_home_target(HomeHit::Delete(0)), HomeHit::Delete(0));
+        assert!(d.tabs.home.armed(0));
+        assert!(d.store.as_ref().unwrap().open_document(doomed).unwrap().is_some());
+        assert_eq!(d.tabs.home.rows.len(), 2);
         assert_eq!(d.click_home_target(HomeHit::Delete(0)), HomeHit::Delete(0));
         assert!(d.store.as_ref().unwrap().open_document(doomed).unwrap().is_none());
+        assert_eq!(d.tabs.home.rows.len(), 1);
+        // Any other click disarms the box.
+        assert_eq!(d.click_home_target(HomeHit::Delete(0)), HomeHit::Delete(0));
+        assert!(d.tabs.home.armed(0));
+        assert_eq!(d.click_home_target(HomeHit::Search), HomeHit::Search);
+        assert!(!d.tabs.home.armed(0));
     }
 
     #[test]
@@ -768,6 +782,16 @@ mod checks {
         d.shortcut('z');
         assert_eq!(d.tabs.document.spans.len(), 4);
         assert!(d.tabs.text.contains("inserted para"));
+        // A paragraph appended at EOF after a block with no trailing newline
+        // needs its own blank line: one separator would be a soft break.
+        let mut tail = Driver::new("# Tail doc\n\nlast block");
+        tail.shortcut('e');
+        assert!(tail.click_block(1));
+        tail.press(KeyCode::Enter, Key::Enter, ModifiersState::ALT);
+        tail.type_text("appended para");
+        tail.press(KeyCode::Enter, Key::Enter, ModifiersState::CONTROL);
+        assert_eq!(tail.tabs.text, "# Tail doc\n\nlast block\n\nappended para\n");
+        assert_eq!(tail.tabs.document.spans.len(), 3);
     }
 
     #[test]
