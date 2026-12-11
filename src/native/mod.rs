@@ -5805,6 +5805,12 @@ pub struct NativeView {
     /// pill and passes none.
     pub toc_exits: usize,
     pub name: String,
+    /// The markdown source this view was laid out from (kept for saving).
+    pub text: String,
+    /// Where it came from: a file path or URL (empty for a paste).
+    pub source: String,
+    /// The saved-document row, once saved or opened from the store.
+    pub saved_id: Option<i64>,
     pub theme: Theme,
     pub width: u32,
     pub height: u32,
@@ -6359,6 +6365,9 @@ impl NativeView {
             toc_exits: if heading_count(&document.blocks) >= 2 { 2 } else { 0 },
             document,
             name,
+            text: text.to_string(),
+            source: String::new(),
+            saved_id: None,
             theme: Theme::from_background(background),
             width: 1100,
             height: 750,
@@ -6403,7 +6412,63 @@ impl NativeView {
             crate::grant_open_root(base);
         }
         self.set_document(&text, name);
+        self.source = path.to_string_lossy().into_owned();
         self.last_error = None;
+        Ok(())
+    }
+
+    /// The store's source identity for this view, mirroring the page's
+    /// `sourceInfo`: a URL source is "url", a file or folder "file", and a
+    /// bare paste "paste" with no reference.
+    pub fn source_info(&self) -> (&'static str, &str) {
+        let is_url = |s: &str| {
+            let s = s.to_ascii_lowercase();
+            s.starts_with("http://") || s.starts_with("https://") || s.starts_with("file:///")
+        };
+        let source = self.source.trim();
+        if !source.is_empty() {
+            return (if is_url(source) { "url" } else { "file" }, source);
+        }
+        let base = self.base.as_deref().unwrap_or("").trim();
+        if is_url(base) {
+            return ("url", base);
+        }
+        if !base.is_empty() {
+            return ("file", base);
+        }
+        ("paste", "")
+    }
+
+    /// Save this document to the store (Ctrl+S): the row id is remembered so
+    /// later saves and renames hit the same row, and the sanitized title the
+    /// store returns becomes the tab name.
+    pub fn save(&mut self, store: &crate::db::Store) -> Result<(), String> {
+        let (kind, reference) = self.source_info();
+        let base = self.base.clone().unwrap_or_default();
+        let saved = store
+            .save(self.saved_id, &self.name, &self.text, &base, kind, reference)
+            .map_err(|e| e.to_string())?;
+        self.saved_id = Some(saved.id);
+        if !saved.title.is_empty() {
+            self.name = saved.title;
+        }
+        Ok(())
+    }
+
+    /// Rename the document from the tab input: the tab takes the trimmed,
+    /// length-capped name, and a saved row is renamed with it.
+    pub fn rename(
+        &mut self,
+        store: Option<&crate::db::Store>,
+        name: &str,
+    ) -> Result<(), String> {
+        let name = name.trim();
+        if !name.is_empty() {
+            self.name = name.chars().take(48).collect();
+        }
+        if let (Some(id), Some(store)) = (self.saved_id, store) {
+            store.rename(id, &self.name).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
@@ -6444,6 +6509,9 @@ impl NativeView {
     }
 
     pub fn set_document(&mut self, text: &str, name: String) {
+        self.text = text.to_string();
+        self.source.clear();
+        self.saved_id = None;
         self.document = Document::parse(text);
         self.toc_exits = if heading_count(&self.document.blocks) >= 2 { 2 } else { 0 };
         self.name = name;
@@ -7341,11 +7409,21 @@ pub struct Tabs {
     active: usize,
     /// Background colour new tabs are created with.
     background: (u8, u8, u8, u8),
+    /// The inline tab-title editor, when open.
+    pub renaming: Option<Rename>,
+    /// The last tab-card click, for double-click detection.
+    last_tab_click: Option<(std::time::Instant, usize)>,
 }
 
 impl Tabs {
     pub fn new(view: NativeView, background: (u8, u8, u8, u8)) -> Self {
-        Self { tabs: vec![view], active: 0, background }
+        Self {
+            tabs: vec![view],
+            active: 0,
+            background,
+            renaming: None,
+            last_tab_click: None,
+        }
     }
 
     /// For the tab strip painting (the next slice).
@@ -7415,6 +7493,92 @@ impl Tabs {
             &self.tabs[i].name
         }
     }
+
+    /// A click on tab `i`'s card: activate it, and a second click on the same
+    /// card within the system double-click interval starts renaming it (the
+    /// page's double-click rename).
+    pub fn click_tab(&mut self, i: usize) {
+        let now = std::time::Instant::now();
+        let interval = double_click_limits().0;
+        let repeat = self.last_tab_click.is_some_and(|(then, last)| {
+            last == i && now.checked_duration_since(then).is_some_and(|d| d < interval)
+        });
+        self.last_tab_click = Some((now, i));
+        self.activate(i);
+        if repeat {
+            self.start_rename(i);
+        }
+    }
+
+    /// Edit tab `i`'s title inline, caret at the end.
+    pub fn start_rename(&mut self, i: usize) {
+        if i < self.tabs.len() {
+            let draft = self.tabs[i].name.clone();
+            let caret = draft.chars().count();
+            self.renaming = Some(Rename { tab: i, draft, caret });
+        }
+    }
+
+    /// The tab-title editor's keys. Enter/Tab commit (the caller writes the
+    /// name to the store on `RenameCommit`), Escape cancels, and printable
+    /// keys edit at the caret with the usual movement keys.
+    pub fn rename_key(
+        &mut self,
+        key: &tao::keyboard::Key<'_>,
+        modifiers: tao::keyboard::ModifiersState,
+    ) -> KeyAction {
+        use tao::keyboard::Key;
+        if self.renaming.is_none() {
+            return KeyAction::Ignored;
+        }
+        let ctrl = modifiers.control_key() || modifiers.super_key();
+        match key {
+            Key::Enter | Key::Tab => {
+                let Rename { tab, draft, .. } = self.renaming.take().expect("checked above");
+                let name = draft.trim();
+                if !name.is_empty() {
+                    self.tabs[tab].name = name.chars().take(48).collect();
+                }
+                self.active = tab;
+                self.last_tab_click = None;
+                return KeyAction::RenameCommit;
+            }
+            Key::Escape => {
+                self.renaming = None;
+                self.last_tab_click = None;
+                return KeyAction::Redraw;
+            }
+            _ => {}
+        }
+        let rename = self.renaming.as_mut().expect("checked above");
+        let chars = rename.draft.chars().count();
+        match key {
+            Key::Backspace if !ctrl && rename.caret > 0 => {
+                let start = char_to_byte(&rename.draft, rename.caret - 1);
+                let end = char_to_byte(&rename.draft, rename.caret);
+                rename.draft.replace_range(start..end, "");
+                rename.caret -= 1;
+            }
+            Key::Delete if !ctrl && rename.caret < chars => {
+                let start = char_to_byte(&rename.draft, rename.caret);
+                let end = char_to_byte(&rename.draft, rename.caret + 1);
+                rename.draft.replace_range(start..end, "");
+            }
+            Key::ArrowLeft if !ctrl => rename.caret = rename.caret.saturating_sub(1),
+            Key::ArrowRight if !ctrl => rename.caret = (rename.caret + 1).min(chars),
+            Key::Home if !ctrl => rename.caret = 0,
+            Key::End if !ctrl => rename.caret = chars,
+            Key::Character(text) if !ctrl => {
+                for ch in text.chars().filter(|c| !c.is_control()) {
+                    let at = char_to_byte(&rename.draft, rename.caret);
+                    rename.draft.insert(at, ch);
+                    rename.caret += 1;
+                }
+            }
+            _ => {}
+        }
+        KeyAction::Redraw
+    }
 }
 
 impl std::ops::Deref for Tabs {
@@ -7429,6 +7593,21 @@ impl std::ops::DerefMut for Tabs {
     fn deref_mut(&mut self) -> &mut NativeView {
         &mut self.tabs[self.active]
     }
+}
+
+/// The inline tab-title editor's state.
+#[derive(Clone, Debug)]
+pub struct Rename {
+    /// The tab whose title is being edited.
+    pub tab: usize,
+    pub draft: String,
+    /// Caret position in chars.
+    pub caret: usize,
+}
+
+/// Byte offset of char index `n` in `s` (its length past the end).
+fn char_to_byte(s: &str, n: usize) -> usize {
+    s.char_indices().nth(n).map(|(i, _)| i).unwrap_or(s.len())
 }
 
 /// What one key event asked for. The view resolves everything it can itself;
@@ -7449,6 +7628,10 @@ pub enum KeyAction {
     AnnotateAdd,
     /// Delete the annotations the selection touches.
     AnnotateRemove,
+    /// Save the active document to the store.
+    Save,
+    /// The renamed tab's title must be written to the store.
+    RenameCommit,
     /// Nothing left to clear: close the window.
     Exit,
 }
@@ -7465,6 +7648,10 @@ impl Tabs {
         modifiers: tao::keyboard::ModifiersState,
     ) -> KeyAction {
         use tao::keyboard::{Key, KeyCode};
+        // The inline title editor owns every key while it is open.
+        if self.renaming.is_some() {
+            return self.rename_key(key, modifiers);
+        }
         // Ctrl on Windows/Linux, Cmd on macOS. Match the logical key: on
         // AZERTY/Dvorak Ctrl+A is not the key labelled A physically.
         let ctrl = modifiers.control_key() || modifiers.super_key();
@@ -7504,6 +7691,9 @@ impl Tabs {
                 Key::Character(c) if c.eq_ignore_ascii_case("t") => {
                     self.open("", String::new());
                     return KeyAction::Redraw;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("s") => {
+                    return KeyAction::Save;
                 }
                 Key::Character(c) if c.eq_ignore_ascii_case("f") => {
                     self.open_find();
@@ -7627,7 +7817,10 @@ fn paint_tabs(
     for i in 0..tabs.len() {
         let active = i == tabs.active();
         let brush = color(if active { theme.fg } else { theme.quote });
-        let layout = engine.text_layout(tabs.title(i), 1.0e6, TAB_FONT, SANS, brush, &[], 1.4);
+        // While a title is being edited, the card shows the draft.
+        let editing = tabs.renaming.as_ref().filter(|r| r.tab == i);
+        let title = editing.map_or(tabs.title(i), |r| r.draft.as_str());
+        let layout = engine.text_layout(title, 1.0e6, TAB_FONT, SANS, brush, &[], 1.4);
         let card_w = (layout.width() + pad * 3.0 + close_w)
             .min(240.0 * s)
             .max(80.0 * s);
@@ -7647,6 +7840,7 @@ fn paint_tabs(
         // Title, clipped to the room left of the close box.
         let text_x = x + pad;
         let text_y = card_y + (card_h - layout.height()) / 2.0;
+        let title_h = layout.height();
         let placed = PlacedText {
             x: text_x,
             y: text_y,
@@ -7660,6 +7854,23 @@ fn paint_tabs(
             math: Vec::new(),
         };
         paint_text(out, &placed, 0.0, cache, Some((text_x, x + card_w - close_w - pad)));
+        // The title editor's caret: the width of the shaped prefix, so it
+        // tracks the caret through the draft instead of sitting at the end.
+        if let Some(rename) = editing {
+            let caret_byte = char_to_byte(&rename.draft, rename.caret);
+            let prefix = &rename.draft[..caret_byte];
+            let caret_x =
+                text_x + engine.text_layout(prefix, 1.0e6, TAB_FONT, SANS, brush, &[], 1.4).width();
+            if caret_x <= x + card_w - close_w - pad {
+                let mut caret = Paint::default();
+                caret.set_color_rgba8(theme.fg[0], theme.fg[1], theme.fg[2], 255);
+                if let Some(r) =
+                    tiny_skia::Rect::from_xywh(caret_x, text_y, s.max(1.0), title_h)
+                {
+                    out.fill_rect(r, &caret, Transform::identity(), None);
+                }
+            }
+        }
         // Close box: a small ×.
         let close_x = x + card_w - close_w - pad / 2.0;
         if let Some(crect) =
@@ -7775,6 +7986,25 @@ fn load_annotations(view: &mut NativeView, document_id: Option<i64>, dark: bool)
 /// Save/export the active document as a PDF beside it (or in the temp
 /// directory), then hand it to the system PDF viewer: there is no native
 /// print dialog. Ctrl+P and the tab strip's PDF button both run this.
+/// Write a committed tab rename to the store row: the tab already holds the
+/// new name, and a tab that was never saved has no row to rename.
+fn commit_rename(view: &mut Tabs) {
+    let name = view.name.clone();
+    if view.saved_id.is_none() {
+        return;
+    }
+    match crate::db::store()
+        .and_then(|m| m.lock().map_err(|_| "document database lock poisoned".to_string()))
+    {
+        Ok(store) => {
+            if let Err(e) = view.rename(Some(&store), &name) {
+                eprintln!("mdview: could not rename: {e}");
+            }
+        }
+        Err(e) => eprintln!("mdview: could not rename: {e}"),
+    }
+}
+
 fn export_pdf(view: &NativeView) {
     let pdf = print::print_pdf(&view.document, print::PAPER_A4, view.base.as_deref(), &view.theme);
     let path = print::output_path(view.base.as_deref(), &view.name);
@@ -7838,7 +8068,9 @@ fn paste_from_clipboard(view: &mut Tabs, window: &tao::window::Window) {
     if let Ok(paths) = crate::clipboard_file_paths() {
         for doc in crate::docs_from_paths(&paths) {
             view.open(&doc.text, doc.name);
-            view.base = if doc.base.is_empty() { None } else { Some(doc.base) };
+            view.base = if doc.base.is_empty() { None } else { Some(doc.base.clone()) };
+            view.saved_id = crate::native_document_id(&doc.source, &doc.base);
+            view.source = doc.source;
             opened = true;
         }
     }
@@ -7860,7 +8092,9 @@ fn open_file_dialog(view: &mut Tabs, window: &tao::window::Window) {
     let Ok(paths) = crate::pick_file_dialog(window.hwnd()) else { return };
     for doc in crate::docs_from_paths(&paths) {
         view.open(&doc.text, doc.name);
-        view.base = if doc.base.is_empty() { None } else { Some(doc.base) };
+        view.base = if doc.base.is_empty() { None } else { Some(doc.base.clone()) };
+        view.saved_id = crate::native_document_id(&doc.source, &doc.base);
+        view.source = doc.source;
     }
     window.set_title(&format!("mdview — {}", view.title(view.active())));
     window.request_redraw();
@@ -7870,6 +8104,7 @@ pub fn run(
     initial_text: &str,
     name: String,
     base: String,
+    source: String,
     background: (u8, u8, u8, u8),
     document_id: Option<i64>,
     primary_listener: Option<std::net::TcpListener>,
@@ -7896,6 +8131,10 @@ pub fn run(
     let context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
     let mut surface = softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
     let mut view = Tabs::new(NativeView::new(initial_text, name, background), background);
+    // The startup document's origin and store row: annotation shortcuts and
+    // saves follow the active tab's id from here on.
+    view.source = source;
+    view.saved_id = document_id;
     if !base.is_empty() {
         // Same confinement as the WebView path: local media may only come
         // from folders the user opened.
@@ -7968,17 +8207,33 @@ pub fn run(
                             ElementState::Pressed => {
                                 // The tab strip owns clicks above the document.
                                 if cursor.1 < (TAB_STRIP * view.scale) as f64 {
+                                    // A click while the title editor is open commits it
+                                    // and is consumed (the editor closes first).
+                                    if view.renaming.is_some() {
+                                        let _ = view.rename_key(&tao::keyboard::Key::Enter, modifiers);
+                                        commit_rename(&mut view);
+                                        window.set_title(&format!(
+                                            "mdview — {}",
+                                            view.title(view.active())
+                                        ));
+                                        window.request_redraw();
+                                        return;
+                                    }
                                     let (mx, my) = (cursor.0 as f32, cursor.1 as f32);
                                     let hit = tab_hits
                                         .iter()
                                         .find(|(r, _)| mx >= r.left() && mx <= r.right() && my >= r.top() && my <= r.bottom())
                                         .map(|(_, a)| *a);
                                     match hit {
-                                        Some(TabAction::Activate(i)) => view.activate(i),
+                                        Some(TabAction::Activate(i)) => view.click_tab(i),
                                         Some(TabAction::Close(i)) => {
+                                            view.last_tab_click = None;
                                             view.close(i);
                                         }
-                                        Some(TabAction::New) => view.open("", String::new()),
+                                        Some(TabAction::New) => {
+                                            view.last_tab_click = None;
+                                            view.open("", String::new());
+                                        }
                                         Some(TabAction::ExportPdf) => export_pdf(&view),
                                         None => {}
                                     }
@@ -8091,7 +8346,8 @@ pub fn run(
                             KeyAction::AnnotateAdd => {
                                 // Ctrl+Alt+H: highlight the selection.
                                 if let Some(anchor) = view.anchor_selection() {
-                                    if let Some(id) = document_id {
+                                    let doc = view.saved_id;
+                                    if let Some(id) = doc {
                                         if let Ok(store) = crate::db::store() {
                                             if let Ok(store) = store.lock() {
                                                 let _ = store.annotation_add(
@@ -8107,7 +8363,7 @@ pub fn run(
                                             }
                                         }
                                     }
-                                    load_annotations(&mut view, document_id, dark);
+                                    load_annotations(&mut view, doc, dark);
                                     window.request_redraw();
                                 }
                             }
@@ -8123,9 +8379,42 @@ pub fn run(
                                             }
                                         }
                                     }
-                                    load_annotations(&mut view, document_id, dark);
+                                    let doc = view.saved_id;
+                                    load_annotations(&mut view, doc, dark);
                                     window.request_redraw();
                                 }
+                            }
+                            KeyAction::Save => {
+                                // Ctrl+S: one store write for the active
+                                // document; its row id is kept for renames and
+                                // later saves, and its annotations reload.
+                                match crate::db::store().and_then(|store| {
+                                    store
+                                        .lock()
+                                        .map_err(|_| "document database lock poisoned".to_string())
+                                }) {
+                                    Ok(store) => match view.save(&store) {
+                                        Ok(()) => {
+                                            let doc = view.saved_id;
+                                            load_annotations(&mut view, doc, dark);
+                                            window.set_title(&format!(
+                                                "mdview — {}",
+                                                view.title(view.active())
+                                            ));
+                                            window.request_redraw();
+                                        }
+                                        Err(err) => eprintln!("mdview: could not save: {err}"),
+                                    },
+                                    Err(err) => eprintln!("mdview: could not save: {err}"),
+                                }
+                            }
+                            KeyAction::RenameCommit => {
+                                commit_rename(&mut view);
+                                window.set_title(&format!(
+                                    "mdview — {}",
+                                    view.title(view.active())
+                                ));
+                                window.request_redraw();
                             }
                             KeyAction::Exit => *control_flow = ControlFlow::Exit,
                         }
@@ -8148,7 +8437,6 @@ pub fn run(
                 match remote {
                     NativeRemote::NewTab => view.open("", String::new()),
                     NativeRemote::Open { name, text, base, source } => {
-                        let _ = source;
                         if !base.is_empty() {
                             // Same confinement as the WebView path: local
                             // media may only come from folders the user opened.
@@ -8156,6 +8444,9 @@ pub fn run(
                         }
                         view.open(&text, name);
                         view.base = if base.is_empty() { None } else { Some(base) };
+                        let base_ref = view.base.clone().unwrap_or_default();
+                        view.saved_id = crate::native_document_id(&source, &base_ref);
+                        view.source = source;
                     }
                 }
                 window.set_title(&format!("mdview — {}", view.title(view.active())));

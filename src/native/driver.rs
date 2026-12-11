@@ -30,6 +30,8 @@ pub struct Driver {
     pub clipboard: String,
     /// PDF exports requested (Ctrl+P or the strip button).
     pub exports: usize,
+    /// A store for Ctrl+S and rename checks; none in the plain driver.
+    pub store: Option<crate::db::Store>,
 }
 
 impl Driver {
@@ -43,6 +45,7 @@ impl Driver {
             actions: Vec::new(),
             clipboard: String::new(),
             exports: 0,
+            store: None,
         };
         driver.tabs.resize(driver.width, driver.height);
         driver
@@ -65,6 +68,17 @@ impl Driver {
                 apply_pasted_text(&mut self.tabs, &text);
             }
             KeyAction::ExportPdf => self.exports += 1,
+            KeyAction::Save => {
+                if let Some(store) = &self.store {
+                    self.tabs.save(store).expect("save to the driver store");
+                }
+            }
+            KeyAction::RenameCommit => {
+                if let Some(store) = &self.store {
+                    let name = self.tabs.name.clone();
+                    self.tabs.rename(Some(store), &name).expect("rename in the driver store");
+                }
+            }
             _ => {}
         }
         action
@@ -102,11 +116,15 @@ impl Driver {
             return false;
         };
         match action {
-            TabAction::Activate(i) => self.tabs.activate(i),
+            TabAction::Activate(i) => self.tabs.click_tab(i),
             TabAction::Close(i) => {
+                self.tabs.last_tab_click = None;
                 self.tabs.close(i);
             }
-            TabAction::New => self.tabs.open("", String::new()),
+            TabAction::New => {
+                self.tabs.last_tab_click = None;
+                self.tabs.open("", String::new());
+            }
             TabAction::ExportPdf => self.exports += 1,
         }
         true
@@ -245,5 +263,59 @@ mod checks {
         let text = d.text();
         assert!(text.contains("Title"), "{text:?}");
         assert!(text.contains("body text"), "{text:?}");
+    }
+
+    #[test]
+    fn ctrl_s_saves_and_rename_hits_the_same_row() {
+        let mut d = Driver::new("# Saved doc\n\nbody\n");
+        d.store = Some(crate::db::Store::open_in_memory().expect("store"));
+        d.tabs.name = "Saved doc".into();
+        assert_eq!(d.shortcut('s'), KeyAction::Save);
+        let id = d.tabs.saved_id.expect("Ctrl+S records the row id");
+        // Saving identical content from the same source updates the same row.
+        d.shortcut('s');
+        assert_eq!(d.tabs.saved_id, Some(id));
+        // Rename trims, caps, and reaches the store row.
+        d.tabs.rename(d.store.as_ref(), "  Renamed tab  ").expect("rename");
+        assert_eq!(d.tabs.name, "Renamed tab");
+        let hits = d.store.as_ref().unwrap().search("Renamed tab", 10).expect("search");
+        assert!(hits.iter().any(|h| h.id == id), "{hits:?}");
+        // A different pasted document is its own row.
+        d.tabs.set_document("# other\n", "other".into());
+        d.shortcut('s');
+        assert_ne!(d.tabs.saved_id, Some(id));
+    }
+
+    #[test]
+    fn double_click_renames_and_enter_commits_to_the_store() {
+        let mut d = Driver::new("# doc\n\nbody\n");
+        d.store = Some(crate::db::Store::open_in_memory().expect("store"));
+        d.tabs.name = "old".into();
+        d.shortcut('s');
+        let id = d.tabs.saved_id.expect("saved");
+        // Two clicks on the same card are a double click.
+        d.click(TabAction::Activate(0));
+        d.click(TabAction::Activate(0));
+        assert!(d.tabs.renaming.is_some());
+        // Replace the draft: three backspaces clear "old", then type.
+        for _ in 0..3 {
+            d.press(KeyCode::Backspace, Key::Backspace, ModifiersState::empty());
+        }
+        d.type_text("new");
+        assert_eq!(
+            d.press(KeyCode::Enter, Key::Enter, ModifiersState::empty()),
+            KeyAction::RenameCommit
+        );
+        assert_eq!(d.tabs.name, "new");
+        assert!(d.tabs.renaming.is_none());
+        let hits = d.store.as_ref().unwrap().search("new", 10).expect("search");
+        assert!(hits.iter().any(|h| h.id == id), "{hits:?}");
+        // Escape cancels and leaves the name alone.
+        d.click(TabAction::Activate(0));
+        d.click(TabAction::Activate(0));
+        assert!(d.tabs.renaming.is_some());
+        d.press(KeyCode::Escape, Key::Escape, ModifiersState::empty());
+        assert!(d.tabs.renaming.is_none());
+        assert_eq!(d.tabs.name, "new");
     }
 }

@@ -169,6 +169,7 @@ fn main() {
             &initial.text,
             initial.name,
             initial.base,
+            initial.source,
             startup_bg(),
             document_id,
             primary_listener,
