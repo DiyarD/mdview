@@ -5867,6 +5867,12 @@ pub struct NativeView {
     pub panel_hits: Vec<(tiny_skia::Rect, usize)>,
     /// The contents pill's heading list and hit rects.
     pub toc: Toc,
+    /// The modal Cancel / Discard / Apply prompt, if open.
+    pub confirm: Option<Confirm>,
+    /// The remembered Escape choice ("apply" or "discard"), from prefs.
+    pub esc_action: Option<String>,
+    /// Prefs changed and need writing (the loop persists them).
+    pub prefs_dirty: bool,
     /// Edit mode (Ctrl+E) and the open block cell, if any.
     pub edit_mode: bool,
     pub cell: Option<EditCell>,
@@ -6002,6 +6008,32 @@ pub enum TocHit {
     Jump(usize),
     /// A dock arrow: the pill moved.
     DockChanged,
+}
+
+/// What a confirmation is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ConfirmKind {
+    /// Closing tab `i` with an uncommitted edit.
+    CloseTab(usize),
+    /// Closing the window with an uncommitted edit.
+    Exit,
+    /// Escape with an uncommitted edit: how should Escape behave?
+    Escape,
+}
+
+/// A modal Cancel / Discard / Apply prompt over the document (the page's
+/// `#confirmSave`).
+pub struct Confirm {
+    pub kind: ConfirmKind,
+    pub title: String,
+    pub desc: String,
+    pub cancel: String,
+    pub discard: String,
+    pub apply: String,
+    /// The focused button: 0 cancel, 1 discard, 2 apply.
+    pub focus: usize,
+    /// Button hit rects from the last paint.
+    pub hits: Vec<(tiny_skia::Rect, usize)>,
 }
 
 /// The numeric heading level (1-6).
@@ -6377,6 +6409,351 @@ impl NativeView {
                 self.toc.dock_right = Some(r);
             } else {
                 self.toc.dock_left = Some(r);
+            }
+        }
+    }
+}
+
+impl NativeView {
+    /// Whether the open editor surface has text not in the document yet.
+    pub fn has_uncommitted(&self) -> bool {
+        if let Some(c) = &self.cell {
+            return if c.is_insert {
+                !c.draft.trim().is_empty()
+            } else {
+                self.span_range(c.span).is_some_and(|r| self.text[r] != c.draft)
+            };
+        }
+        if let Some(sv) = &self.source_view {
+            return sv.cell.draft != self.text;
+        }
+        false
+    }
+
+    /// Drop the open editor's draft without touching the document.
+    pub fn discard_edit(&mut self) {
+        self.revert_cell_shift();
+        self.cell = None;
+        self.source_view = None;
+    }
+
+    /// Commit whichever editor surface is open (cell or source view).
+    fn commit_edit(&mut self) -> bool {
+        if self.cell.is_some() {
+            self.commit_cell(CellReason::Apply)
+        } else {
+            self.apply_source_view()
+        }
+    }
+
+    /// Escape with an editor open: commit when clean, else the remembered
+    /// choice, else ask once.
+    fn escape_edit(&mut self) -> KeyAction {
+        if !self.has_uncommitted() {
+            return if self.commit_edit() {
+                KeyAction::Save
+            } else {
+                KeyAction::Redraw
+            };
+        }
+        match self.esc_action.as_deref() {
+            Some("apply") => {
+                return if self.commit_edit() {
+                    KeyAction::Save
+                } else {
+                    KeyAction::Redraw
+                };
+            }
+            Some("discard") => {
+                self.discard_edit();
+                return KeyAction::Redraw;
+            }
+            _ => {}
+        }
+        self.open_confirm(ConfirmKind::Escape);
+        KeyAction::Redraw
+    }
+
+    /// Open the modal prompt for `kind` (one at a time).
+    fn open_confirm(&mut self, kind: ConfirmKind) {
+        if self.confirm.is_some() {
+            return;
+        }
+        let (title, desc, cancel, discard, apply) = match kind {
+            ConfirmKind::CloseTab(_) | ConfirmKind::Exit => (
+                "Unsaved editing?",
+                "You left text mid-edit. It isn’t in the document yet — save it, or discard it and close.",
+                "Cancel",
+                "Discard",
+                "Save & close",
+            ),
+            ConfirmKind::Escape => (
+                "How should Esc behave?",
+                "You have unsaved changes in the editor. This choice is remembered.",
+                "Cancel",
+                "Discard changes",
+                "Keep & apply",
+            ),
+        };
+        self.confirm = Some(Confirm {
+            kind,
+            title: title.to_string(),
+            desc: desc.to_string(),
+            cancel: cancel.to_string(),
+            discard: discard.to_string(),
+            apply: apply.to_string(),
+            focus: 0,
+            hits: Vec::new(),
+        });
+    }
+
+    /// The prompt: a scrim, a card with its title and description, and three
+    /// buttons (the focused one accented). Fills the button hit rects.
+    fn paint_confirm(&mut self, out: &mut Pixmap) {
+        let Some((title, desc, cancel, discard, apply, focus)) = self
+            .confirm
+            .as_ref()
+            .map(|c| {
+                (
+                    c.title.clone(),
+                    c.desc.clone(),
+                    c.cancel.clone(),
+                    c.discard.clone(),
+                    c.apply.clone(),
+                    c.focus,
+                )
+            })
+        else {
+            return;
+        };
+        let s = self.scale;
+        let theme = self.theme;
+        let (w, h) = (self.width as f32, self.height as f32);
+        let mut scrim = Paint::default();
+        scrim.set_color_rgba8(0, 0, 0, 96);
+        if let Some(rect) = tiny_skia::Rect::from_xywh(0.0, 0.0, w, h) {
+            out.fill_rect(rect, &scrim, Transform::identity(), None);
+        }
+        let pad = 18.0 * s;
+        let card_w = (440.0 * s).min(w - 32.0 * s);
+        let title_size = BODY * 1.05 * s;
+        let desc_size = BODY * 0.8 * s;
+        let btn_size = BODY * 0.78 * s;
+        let fg = color(theme.fg);
+        let quote = color(theme.quote);
+        let title_h = self
+            .engine
+            .text_layout(&title, card_w - 2.0 * pad, title_size, SANS, fg, &[], 1.4)
+            .height();
+        let desc_h = self
+            .engine
+            .text_layout(&desc, card_w - 2.0 * pad, desc_size, SANS, quote, &[], 1.4)
+            .height();
+        let btn_h = 28.0 * s;
+        let labels = [cancel, discard, apply];
+        let mut btn_ws = [0f32; 3];
+        for k in 0..3 {
+            let tw = self
+                .engine
+                .text_layout(&labels[k], 1.0e6, btn_size, SANS, fg, &[], 1.4)
+                .width();
+            btn_ws[k] = tw + 22.0 * s;
+        }
+        let gap = 8.0 * s;
+        let btns_w: f32 = btn_ws.iter().sum::<f32>() + 2.0 * gap;
+        let card_h = pad + title_h + 8.0 * s + desc_h + 16.0 * s + btn_h + pad;
+        let card_x = (w - card_w) / 2.0;
+        let card_y = ((h - card_h) / 2.0).max(self.top_inset + 8.0 * s);
+        let Some(card) = tiny_skia::Rect::from_xywh(card_x, card_y, card_w, card_h) else {
+            return;
+        };
+        if let Some(path) = rounded_rect_path(card, 10.0 * s) {
+            let mut fill = Paint::default();
+            fill.set_color_rgba8(theme.card[0], theme.card[1], theme.card[2], 255);
+            out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+            let mut stroke = Paint::default();
+            stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+            let line = tiny_skia::Stroke { width: s, ..Default::default() };
+            out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+        }
+        let _ = self.paint_line(
+            out,
+            &title,
+            title_size,
+            SANS,
+            fg,
+            card_x + pad,
+            card_y + pad,
+            card_w - 2.0 * pad,
+        );
+        let desc_y = card_y + pad + title_h + 8.0 * s;
+        let _ = self.paint_line(
+            out,
+            &desc,
+            desc_size,
+            SANS,
+            quote,
+            card_x + pad,
+            desc_y,
+            card_w - 2.0 * pad,
+        );
+        let btn_y = card_y + card_h - pad - btn_h;
+        let mut bx = card_x + card_w - pad - btns_w;
+        let mut hits = Vec::new();
+        for k in 0..3 {
+            let bw = btn_ws[k];
+            if let Some(rect) = tiny_skia::Rect::from_xywh(bx, btn_y, bw, btn_h) {
+                if let Some(path) = rounded_rect_path(rect, 6.0 * s) {
+                    let mut fill = Paint::default();
+                    if k == focus {
+                        let a = accent(theme);
+                        fill.set_color_rgba8(a[0], a[1], a[2], 40);
+                    } else {
+                        fill.set_color_rgba8(theme.bg[0], theme.bg[1], theme.bg[2], 255);
+                    }
+                    out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+                    let mut stroke = Paint::default();
+                    let edge: [u8; 4] = if k == focus {
+                        accent(theme)
+                    } else {
+                        [theme.border[0], theme.border[1], theme.border[2], 255]
+                    };
+                    stroke.set_color_rgba8(edge[0], edge[1], edge[2], 255);
+                    let line = tiny_skia::Stroke { width: s, ..Default::default() };
+                    out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+                }
+                let tw = self
+                    .engine
+                    .text_layout(&labels[k], 1.0e6, btn_size, SANS, fg, &[], 1.4)
+                    .width();
+                let _ = self.paint_line(
+                    out,
+                    &labels[k],
+                    btn_size,
+                    SANS,
+                    fg,
+                    bx + (bw - tw) / 2.0,
+                    btn_y + (btn_h - btn_size * 1.4) / 2.0,
+                    bw,
+                );
+                hits.push((rect, k));
+            }
+            bx += bw + gap;
+        }
+        if let Some(c) = &mut self.confirm {
+            c.hits = hits;
+        }
+    }
+}
+
+impl Tabs {
+    /// Ctrl+W / the tab close box: close now, or ask first when mid-edit.
+    pub fn request_close_tab(&mut self, i: usize) -> KeyAction {
+        if i == self.active() && self.has_uncommitted() {
+            self.open_confirm(ConfirmKind::CloseTab(i));
+        } else {
+            self.close(i);
+        }
+        KeyAction::Redraw
+    }
+
+    /// A window-close request: exit now, or ask first when mid-edit.
+    pub fn request_exit(&mut self) -> KeyAction {
+        if self.has_uncommitted() {
+            self.open_confirm(ConfirmKind::Exit);
+            KeyAction::Redraw
+        } else {
+            KeyAction::Exit
+        }
+    }
+
+    /// One key for the open confirmation: Tab/arrows move the focus, Enter
+    /// activates it, Escape cancels.
+    pub fn confirm_key(
+        &mut self,
+        physical: tao::keyboard::KeyCode,
+        modifiers: tao::keyboard::ModifiersState,
+    ) -> KeyAction {
+        use tao::keyboard::KeyCode;
+        let shift = modifiers.shift_key();
+        match physical {
+            KeyCode::Tab => self.confirm_focus(if shift { 2 } else { 1 }),
+            KeyCode::ArrowLeft => self.confirm_focus(2),
+            KeyCode::ArrowRight => self.confirm_focus(1),
+            KeyCode::Escape => {
+                self.confirm = None;
+                KeyAction::Redraw
+            }
+            KeyCode::Enter => {
+                let focus = self.confirm.as_ref().map(|c| c.focus).unwrap_or(0);
+                self.confirm_choose(focus)
+            }
+            _ => KeyAction::Redraw,
+        }
+    }
+
+    fn confirm_focus(&mut self, step: usize) -> KeyAction {
+        if let Some(c) = &mut self.confirm {
+            c.focus = (c.focus + step) % 3;
+        }
+        KeyAction::Redraw
+    }
+
+    /// A click on the prompt: a button activates, the scrim swallows.
+    pub fn confirm_click(&mut self, x: f32, y: f32) -> KeyAction {
+        let hit = self.confirm.as_ref().and_then(|c| {
+            c.hits
+                .iter()
+                .find(|(r, _)| x >= r.left() && x <= r.right() && y >= r.top() && y <= r.bottom())
+                .map(|(_, i)| *i)
+        });
+        match hit {
+            Some(i) => self.confirm_choose(i),
+            None => KeyAction::Redraw,
+        }
+    }
+
+    /// Run the chosen button: 0 cancel, 1 discard, 2 apply.
+    pub fn confirm_choose(&mut self, choice: usize) -> KeyAction {
+        let Some(c) = self.confirm.take() else { return KeyAction::Redraw };
+        if choice == 0 {
+            return KeyAction::Redraw;
+        }
+        let apply = choice == 2;
+        match c.kind {
+            ConfirmKind::CloseTab(i) => {
+                if apply && self.has_uncommitted() {
+                    self.commit_edit();
+                    return KeyAction::SaveAndCloseTab(i);
+                }
+                if !apply {
+                    self.discard_edit();
+                }
+                self.close(i);
+                KeyAction::Redraw
+            }
+            ConfirmKind::Exit => {
+                if apply && self.has_uncommitted() {
+                    self.commit_edit();
+                    return KeyAction::SaveAndExit;
+                }
+                if !apply {
+                    self.discard_edit();
+                }
+                KeyAction::Exit
+            }
+            ConfirmKind::Escape => {
+                self.esc_action = Some(if apply { "apply" } else { "discard" }.to_string());
+                self.prefs_dirty = true;
+                if apply {
+                    return if self.commit_edit() {
+                        KeyAction::Save
+                    } else {
+                        KeyAction::Redraw
+                    };
+                }
+                self.discard_edit();
+                KeyAction::Redraw
             }
         }
     }
@@ -6864,9 +7241,7 @@ impl NativeView {
             }
         }
         match physical {
-            KeyCode::Escape => {
-                self.apply_source_view();
-            }
+            KeyCode::Escape => return self.escape_edit(),
             KeyCode::Backspace => self.cell_backspace(),
             KeyCode::Delete => self.cell_delete(),
             KeyCode::ArrowLeft => self.cell_caret(-1),
@@ -7140,10 +7515,7 @@ impl NativeView {
             }
         }
         match physical {
-            KeyCode::Escape => {
-                // Leaving the cell commits it (the page's blur path).
-                return if self.commit_cell(CellReason::Apply) { KeyAction::Save } else { KeyAction::Redraw };
-            }
+            KeyCode::Escape => return self.escape_edit(),
             KeyCode::Backspace => self.cell_backspace(),
             KeyCode::Delete => self.cell_delete(),
             KeyCode::ArrowLeft => self.cell_caret(-1),
@@ -7232,6 +7604,11 @@ impl NativeView {
                 touched = true;
             }
         }
+        if let Some(ea) = v.get("escAction").and_then(|x| x.as_str()) {
+            if ea == "apply" || ea == "discard" {
+                self.esc_action = Some(ea.to_string());
+            }
+        }
         if touched {
             self.apply_display();
         }
@@ -7240,13 +7617,16 @@ impl NativeView {
 
     /// The display settings as a prefs.json object (the keys this UI owns).
     pub fn prefs_json(&self) -> String {
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "theme": if self.dark { "dark" } else { "light" },
             "fontScale": self.font_scale,
             "readWidth": self.read_width,
             "tocPos": self.toc.pos.name(),
-        })
-        .to_string()
+        });
+        if let Some(ea) = &self.esc_action {
+            v["escAction"] = serde_json::json!(ea);
+        }
+        v.to_string()
     }
 
     /// Set the font zoom, clamped to the page's range and rounded to tenths.
@@ -8402,6 +8782,9 @@ impl NativeView {
             annotation_panel: false,
             panel_hits: Vec::new(),
             toc: Toc::default(),
+            confirm: None,
+            esc_action: None,
+            prefs_dirty: false,
             edit_mode: false,
             cell: None,
             source_view: None,
@@ -9391,12 +9774,14 @@ impl NativeView {
         // The source view covers the document entirely.
         if self.source_view.is_some() {
             self.paint_source_view(pixmap);
+            self.paint_confirm(pixmap);
             return;
         }
         if self.home_active() {
             self.paint_home(pixmap);
             self.paint_scrollbar(pixmap);
             self.paint_find_bar(pixmap);
+            self.paint_confirm(pixmap);
             return;
         }
         self.layout();
@@ -9430,6 +9815,7 @@ impl NativeView {
         self.paint_annotation_editor(pixmap);
         self.paint_toc(pixmap);
         self.paint_find_bar(pixmap);
+        self.paint_confirm(pixmap);
     }
 
     /// The scrollbar: a thumb for the current scroll offset, drawn whenever
@@ -10525,6 +10911,10 @@ pub enum KeyAction {
     Display,
     /// Toggle the window's fullscreen state.
     Fullscreen,
+    /// The confirmation chose apply for a tab: save it, then close it.
+    SaveAndCloseTab(usize),
+    /// The confirmation chose apply for the window: save, then exit.
+    SaveAndExit,
 }
 
 /// What a palette click implies for the store. The view state (armed delete,
@@ -10561,6 +10951,10 @@ impl Tabs {
         modifiers: tao::keyboard::ModifiersState,
     ) -> KeyAction {
         use tao::keyboard::{Key, KeyCode};
+        // The confirmation is modal: it owns every key while it is open.
+        if self.confirm.is_some() {
+            return self.confirm_key(physical, modifiers);
+        }
         // The inline title editor owns every key while it is open.
         if self.renaming.is_some() {
             return self.rename_key(key, modifiers);
@@ -10656,8 +11050,7 @@ impl Tabs {
                     return KeyAction::AnnotateRemove;
                 }
                 Key::Character(c) if c.eq_ignore_ascii_case("w") => {
-                    self.close(self.active());
-                    return KeyAction::Redraw;
+                    return self.request_close_tab(self.active());
                 }
                 Key::Character(c) if c.eq_ignore_ascii_case("t") => {
                     self.open("", String::new());
@@ -10793,7 +11186,7 @@ impl Tabs {
                 } else if self.selection.is_some() {
                     self.clear_selection();
                 } else {
-                    return KeyAction::Exit;
+                    return self.request_exit();
                 }
             }
             _ => return KeyAction::Ignored,
@@ -11349,7 +11742,10 @@ pub fn run(
         *control_flow = ControlFlow::Wait;
         match event {
             Event::WindowEvent { event, .. } => match event {
-                WindowEvent::CloseRequested => *control_flow = ControlFlow::Exit,
+                WindowEvent::CloseRequested => match view.request_exit() {
+                    KeyAction::Exit => *control_flow = ControlFlow::Exit,
+                    _ => window.request_redraw(),
+                },
                 WindowEvent::Resized(size) => {
                     view.resize(size.width, size.height);
                     window.request_redraw();
@@ -11387,6 +11783,24 @@ pub fn run(
                     if button == MouseButton::Left {
                         match state {
                             ElementState::Pressed => {
+                                // The confirmation is modal: it takes every
+                                // click.
+                                if view.confirm.is_some() {
+                                    match view.confirm_click(cursor.0 as f32, cursor.1 as f32) {
+                                        KeyAction::SaveAndCloseTab(i) => {
+                                            with_store(|store| {
+                                                let _ = view.save(store);
+                                            });
+                                            view.close(i);
+                                        }
+                                        KeyAction::SaveAndExit => {
+                                            *control_flow = ControlFlow::Exit
+                                        }
+                                        _ => {}
+                                    }
+                                    window.request_redraw();
+                                    return;
+                                }
                                 // The tab strip owns clicks above the document.
                                 if cursor.1 < (TAB_STRIP * view.scale) as f64 {
                                     // A click while the title editor is open commits it
@@ -11728,7 +12142,39 @@ pub fn run(
                                     Some(tao::window::Fullscreen::Borderless(None))
                                 });
                             }
+                            KeyAction::SaveAndCloseTab(i) => {
+                                match crate::db::store().and_then(|store| {
+                                    store
+                                        .lock()
+                                        .map_err(|_| "document database lock poisoned".to_string())
+                                }) {
+                                    Ok(store) => {
+                                        let _ = view.save(&store);
+                                    }
+                                    Err(err) => eprintln!("mdview: could not save: {err}"),
+                                }
+                                view.close(i);
+                                window.request_redraw();
+                            }
+                            KeyAction::SaveAndExit => {
+                                match crate::db::store().and_then(|store| {
+                                    store
+                                        .lock()
+                                        .map_err(|_| "document database lock poisoned".to_string())
+                                }) {
+                                    Ok(store) => {
+                                        let _ = view.save(&store);
+                                    }
+                                    Err(err) => eprintln!("mdview: could not save: {err}"),
+                                }
+                                *control_flow = ControlFlow::Exit;
+                            }
                             KeyAction::Exit => *control_flow = ControlFlow::Exit,
+                        }
+                        // Settings changed by the key need one prefs write.
+                        if view.prefs_dirty {
+                            persist_prefs(&view);
+                            view.prefs_dirty = false;
                         }
                     }
                 }

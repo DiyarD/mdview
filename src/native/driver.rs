@@ -99,6 +99,17 @@ impl Driver {
                     save_editor_note(&mut self.tabs, store);
                 }
             }
+            KeyAction::SaveAndCloseTab(i) => {
+                if let Some(store) = &self.store {
+                    let _ = self.tabs.save(store);
+                }
+                self.tabs.close(i);
+            }
+            KeyAction::SaveAndExit => {
+                if let Some(store) = &self.store {
+                    let _ = self.tabs.save(store);
+                }
+            }
             _ => {}
         }
         action
@@ -139,7 +150,7 @@ impl Driver {
             TabAction::Activate(i) => self.tabs.click_tab(i),
             TabAction::Close(i) => {
                 self.tabs.last_tab_click = None;
-                self.tabs.close(i);
+                self.tabs.request_close_tab(i);
             }
             TabAction::New => {
                 self.tabs.last_tab_click = None;
@@ -729,6 +740,95 @@ mod checks {
     }
 
     #[test]
+    fn closing_mid_edit_asks_then_applies_or_discards() {
+        let mut d = Driver::new("# one\n\nbody\n");
+        d.store = Some(crate::db::Store::open_in_memory().expect("store"));
+        let doc_id = d
+            .store
+            .as_ref()
+            .unwrap()
+            .save(None, "doc", "# one\n\nbody\n", "", "paste", "")
+            .expect("save")
+            .id;
+        d.tabs.saved_id = Some(doc_id);
+        d.shortcut('e');
+        assert!(d.click_block(0));
+        d.type_text("X"); // at the caret start: "X# one\n"
+        // Ctrl+W asks first: the tab is still there.
+        assert_eq!(d.shortcut('w'), KeyAction::Redraw);
+        assert!(d.tabs.confirm.is_some());
+        assert_eq!(d.tabs.len(), 1);
+        // Cancel keeps the tab and the cell.
+        d.press(KeyCode::Escape, Key::Escape, ModifiersState::empty());
+        assert!(d.tabs.confirm.is_none());
+        assert!(d.tabs.cell.is_some());
+        // Discard drops the edit and closes the (last) tab to an empty one.
+        d.shortcut('w');
+        d.press(KeyCode::Tab, Key::Tab, ModifiersState::empty()); // focus Discard
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::empty());
+        assert!(d.tabs.confirm.is_none());
+        assert!(d.tabs.cell.is_none());
+        assert_eq!(d.tabs.text, "");
+        assert_eq!(d.tabs.len(), 1);
+        // Apply commits and saves before the tab closes.
+        let doc_id = d
+            .store
+            .as_ref()
+            .unwrap()
+            .save(None, "two", "# two\n\nbody\n", "", "paste", "")
+            .expect("save")
+            .id;
+        d.tabs.open("# two\n\nbody\n", "two".into());
+        d.tabs.saved_id = Some(doc_id);
+        d.shortcut('e');
+        assert!(d.click_block(0));
+        d.press(KeyCode::End, Key::End, ModifiersState::empty());
+        d.type_text("!");
+        d.shortcut('w');
+        d.press(KeyCode::Tab, Key::Tab, ModifiersState::empty());
+        d.press(KeyCode::Tab, Key::Tab, ModifiersState::empty()); // focus Save & close
+        assert_eq!(
+            d.press(KeyCode::Enter, Key::Enter, ModifiersState::empty()),
+            KeyAction::SaveAndCloseTab(1)
+        );
+        let row = d.store.as_ref().unwrap().open_document(doc_id).unwrap().unwrap();
+        assert!(row.text.contains("# two!"));
+        // Escape with uncommitted text asks once and remembers the choice.
+        d.tabs.open("# three\n\nbody\n", "three".into());
+        d.shortcut('e');
+        assert!(d.click_block(0));
+        d.type_text("Y");
+        d.press(KeyCode::Escape, Key::Escape, ModifiersState::empty());
+        assert!(d.tabs.confirm.is_some());
+        // Keep & apply (focus 2).
+        d.press(KeyCode::Tab, Key::Tab, ModifiersState::empty());
+        d.press(KeyCode::Tab, Key::Tab, ModifiersState::empty());
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::empty());
+        assert_eq!(d.tabs.esc_action.as_deref(), Some("apply"));
+        assert!(d.tabs.cell.is_none());
+        assert!(d.tabs.text.contains("Y# three"));
+        let prefs: serde_json::Value = serde_json::from_str(&d.tabs.prefs_json()).unwrap();
+        assert_eq!(prefs["escAction"], "apply");
+        // The remembered choice applies directly: no prompt next time.
+        assert!(d.click_block(0));
+        d.type_text("Z");
+        d.press(KeyCode::Escape, Key::Escape, ModifiersState::empty());
+        assert!(d.tabs.confirm.is_none());
+        assert!(d.tabs.text.contains("ZY# three"));
+        // A window-close request with an uncommitted edit asks too.
+        assert!(d.click_block(0));
+        d.type_text("Q");
+        assert_eq!(d.tabs.request_exit(), KeyAction::Redraw);
+        assert!(d.tabs.confirm.is_some());
+        // Discard allows the exit.
+        d.press(KeyCode::Tab, Key::Tab, ModifiersState::empty());
+        assert_eq!(
+            d.press(KeyCode::Enter, Key::Enter, ModifiersState::empty()),
+            KeyAction::Exit
+        );
+    }
+
+    #[test]
     fn toc_lists_headings_jumps_and_docks() {
         // A long tail so the last heading can reach the top of the viewport.
         let tail = "filler line\n\n".repeat(40);
@@ -895,9 +995,14 @@ mod checks {
         assert_eq!(d.shortcut('v'), KeyAction::Paste);
         assert!(d.source_text().unwrap().contains("SRCPASTE"));
         assert_eq!(d.tabs.text, before);
-        // A clean Escape closes it.
+        // Escape with uncommitted text asks first; Keep & apply closes it.
         d.press(KeyCode::Escape, Key::Escape, ModifiersState::empty());
+        assert!(d.tabs.confirm.is_some());
+        d.press(KeyCode::Tab, Key::Tab, ModifiersState::empty());
+        d.press(KeyCode::Tab, Key::Tab, ModifiersState::empty());
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::empty());
         assert!(d.tabs.source_view.is_none());
+        assert!(d.tabs.text.contains("SRCPASTE"));
         // Emptying the source view empties the document.
         d.press(KeyCode::KeyE, Key::Character("E"), shift_ctrl);
         d.shortcut('a');
