@@ -948,7 +948,8 @@ export/open requests, Escape, Ctrl+S, double-click rename, home search, the anno
 propose/badge/panel, block-cell edit mode, the Ctrl+S cell contract, the whole-document source
 view, the reading settings, the contents pill, the close-confirmation prompt, and the similarity
 offer with annotation restore (`432d890`, `7ca463f`, `7c8c356`, `d434768`, `699a613`, `1141a98`,
-`b227e5a`, `4dd0bb7`, `e6b5fb7`, `62cd004`, `66d6da4`, `4ea05a9`, `9da1ee8`, `21e7415`). Saved-document identity is wired
+`b227e5a`, `4dd0bb7`, `e6b5fb7`, `62cd004`, `66d6da4`, `4ea05a9`, `9da1ee8`, `21e7415`,
+`7552a7c`). Saved-document identity is wired
 through the same commits: each tab keeps its markdown source, origin and store row id; Ctrl+S saves
 the active document (source kind/ref mirror the page's `sourceInfo`); the inline tab-title editor
 commits with Enter/Tab and renames the store row. An empty tab paints the page's home panel -
@@ -971,9 +972,12 @@ mid-edit (and Escape with unsaved text, whose answer is remembered) goes through
 Cancel / Discard / Save & close prompt. A pasted or opened document that matches a saved one shows
 the page's similarity banner (Open saved / Dismiss, never a silent swap), and every path that
 adopts a saved row restores its annotations, and Ctrl+S in a cell saves and keeps the editor open
-(a second save never duplicates a new paragraph). The remaining page checks - the page-specific
-async and bridge contracts, and the rest of the 156 - are the next ports; the PDF output is gated
-separately by `tools/compare-pdf-parity.js`.
+(a second save never duplicates a new paragraph). An audit of the 147 named page checks against
+the native suite is in progress; the gaps it has found so far (a pasted tab always named "pasted",
+the palette staying open after a click away, a source-view apply that did not save, an immediate
+home delete) are fixed and driver-checked. The remaining page checks - the page-specific
+async and bridge contracts, and the rest - are mapped below or still being walked; the PDF output
+is gated separately by `tools/compare-pdf-parity.js`.
 
 **Page-only checks and their native equivalents.** Some of the page's checks assert the web
 architecture itself (the IPC bridge, CM6's DOM, async re-render races). Those cannot be ported
