@@ -507,6 +507,47 @@ mod checks {
     }
 
     #[test]
+    fn escape_and_edit_mode_contracts() {
+        // An empty document is still a document: edit mode turns on.
+        let mut d = Driver::new("");
+        assert_eq!(d.shortcut('e'), KeyAction::Redraw);
+        assert!(d.tabs.edit_mode);
+        // Escape with no cell leaves edit mode.
+        assert_eq!(
+            d.press(KeyCode::Escape, Key::Escape, ModifiersState::empty()),
+            KeyAction::Redraw
+        );
+        assert!(!d.tabs.edit_mode);
+        // A clean cell closes on Escape without asking.
+        let mut d = Driver::new("# one\n\nbody\n");
+        d.shortcut('e');
+        assert!(d.click_block(1));
+        d.press(KeyCode::Escape, Key::Escape, ModifiersState::empty());
+        assert!(d.tabs.cell.is_none());
+        assert!(d.tabs.confirm.is_none());
+        // Edit mode is per tab: a fresh tab never inherits it.
+        let mut d = Driver::new("# one\n\nbody\n");
+        d.shortcut('e');
+        assert!(d.tabs.edit_mode);
+        d.shortcut('t');
+        assert!(!d.tabs.edit_mode);
+        // Window close with a dirty cell: Cancel keeps the cell and the
+        // window open.
+        let mut d = Driver::new("# one\n\nbody\n");
+        d.shortcut('e');
+        assert!(d.click_block(1));
+        d.type_text("X");
+        assert_eq!(d.tabs.request_exit(), KeyAction::Redraw);
+        assert!(d.tabs.confirm.is_some());
+        assert_eq!(
+            d.press(KeyCode::Enter, Key::Enter, ModifiersState::empty()),
+            KeyAction::Redraw
+        );
+        assert!(d.tabs.confirm.is_none());
+        assert!(d.tabs.cell.is_some());
+    }
+
+    #[test]
     fn export_and_open_leave_the_view_untouched() {
         let mut d = Driver::new("one\n");
         assert_eq!(d.shortcut('p'), KeyAction::ExportPdf);

@@ -11231,8 +11231,7 @@ impl Tabs {
             }
         }
         // Edit mode: Ctrl+E toggles it; a cell commits first. Ctrl+Shift+E
-        // is the page's whole-document source view (not ported): it does
-        // nothing rather than silently toggling edit mode underneath.
+        // is the page's whole-document source view (handled above).
         if ctrl && !modifiers.alt_key() {
             if let Key::Character(c) = key {
                 if c.eq_ignore_ascii_case("e") && !modifiers.shift_key() {
