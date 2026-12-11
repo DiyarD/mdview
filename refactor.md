@@ -902,8 +902,8 @@ block-height deltas (pin 18 pt on field-notes, measured 17.4; 8 pt where measure
 single word over 30 pt or any word pair over 500 pt apart on the same page fails. Emoji words are
 the one documented exception to the top-edge check: poppler computes their box top from the Type 3
 bitmap font's 63 pt bbox while both PDFs paint them on the line (PyMuPDF extracts both within 1 pt
-of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **260 native**,
-**112 default**; UI **156/156**; geometry **PASS**; copy parity **PASS**.
+of Chromium's line); their x and box bottom are still gated (1 pt and 5 pt). Tests: **264 native**,
+**113 web-only** (`--no-default-features`); UI **156/156**; geometry **PASS**; copy parity **PASS**.
 
 **Inline replaced boxes (2026-12-11).** A raw `<img>` inside a paragraph stays on the text line:
 its bottom sits on the line's baseline, and the line box is the tallest ascent (strut or image)
@@ -924,6 +924,21 @@ parley reports 17/11.
   the remaining JS.
 - **Exit:** no JS in the repo, no WebView2 dependency, idle RAM under the target, all 156+ behaviour
   checks green against the native driver.
+
+**Phase 8 progress (2026-12-11).** The native renderer is the default entry (`default = ["native"]`,
+`229014f`): `mdview` opens the native window, `--webview` keeps the WebView2 path for one release,
+and `--native` stays an accepted alias. The native path takes the same single-instance lock and
+receives remote opens (file/URL reads happen on the accepting thread), so a second launch opens a
+tab in whichever instance is running. It now also has Ctrl+V paste - Explorer file lists open as
+documents with their directory, text fills an empty tab or opens a new one - and the Ctrl+O file
+dialog (`246f604`). Measured idle footprint of the debug build with one small document: **45.7 MB
+working set, 8.5 MB private**, against 306-334 MB private for the WebView2 path.
+
+`tao` is not deletable together with `wry`: the native window itself is a tao window. What goes is
+the WebView2 path's use of wry and its page. Still open before the exit: the 156 behaviour checks
+run against the page, not a native driver, because the native UI does not yet have the page's edit
+mode, annotation editor, saved-document search/rename or settings; `wry` and the CM6/JS assets stay
+until those are ported and the suite runs natively.
 
 ### Envelope (estimates, after Phase 1 / Phase 8)
 
