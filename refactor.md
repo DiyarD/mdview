@@ -997,6 +997,14 @@ literally; the native side must satisfy the same user-visible contract by constr
 | the edit button is visible/disabled, and the rendered block is hidden while its cell is open | There is no page toolbar (Ctrl+E cannot toggle under the source view, driver-checked); the cell card replaces the block in flow and later items shift, restored exactly on close (`opening_a_cell_pushes_later_blocks_down_and_closing_restores_them`). |
 | key events go through CM6 (`.cm-content`, `keyInSrc`, `keyInCell`) | The driver's `cell_text()` / `source_text()` read the native edit core, which the window drives through the same `Tabs::key` resolver. |
 
+**Deletion checklist (after the `--webview` release).** Nothing here may run earlier: the release keeps the old path. Verified inventory at `ed6bf7d`:
+
+- `Cargo.toml`: drop `wry`; fold the `native` feature's dependencies in as the only renderer (or keep the feature as default-only); fix the description/keywords still saying WebView2. `miniz_oxide` stays: the store compresses with it (`src/db.rs`).
+- `src/main.rs`: remove the `wry` import, the `--webview` gate, the WebView2 window/IPC handler, the custom-protocol asset routes and the `include_bytes!` embedding of `frontend/` (36 lines mention webview/wry today); keep the native entry, store, prefs, dialogs and the Win32 clipboard.
+- `frontend/`: delete it - 27 files, ≈1.9 MB (`index.html`, `code-highlight.css`, `vendor/` with the KaTeX fonts and CM6).
+- `tools/`: delete `test-ui.js`, `page-harness.js`, `build-preview.js`, `docs-screenshots.js`, `vendor-cm6*` and the page-based comparators (`compare-copy-parity.js`, `compare-native-geometry.js`, `compare-pdf-parity.js`); the page-independent fixtures (`copy-parity.md`, `unicode-parity.md`) stay.
+- Verify: `cargo build --bin mdview`, `cargo test --bin mdview`, and a final `refactor.md` Phase 8 status update.
+
 ### Envelope (estimates, after Phase 1 / Phase 8)
 
 | | today | Phase 1 | Phase 8 (target) |
