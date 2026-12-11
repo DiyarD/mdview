@@ -940,6 +940,13 @@ run against the page, not a native driver, because the native UI does not yet ha
 mode, annotation editor, saved-document search/rename or settings; `wry` and the CM6/JS assets stay
 until those are ported and the suite runs natively.
 
+The native driver now exists (`src/native/driver.rs`, `bd06828`): the window's keyboard handling is
+one shared `Tabs::key` resolver, and ten behaviour checks from `tools/test-ui.js` run against the
+driver headlessly - boot, Ctrl+T/Ctrl+W, closing the last tab (resets to a fresh empty tab, matching
+the page), Tab cycling, tab-strip hit-testing, find open/type/close, the paste rule, export/open
+requests and Escape. The remaining checks need the page features listed above before they can be
+ported.
+
 ### Envelope (estimates, after Phase 1 / Phase 8)
 
 | | today | Phase 1 | Phase 8 (target) |
