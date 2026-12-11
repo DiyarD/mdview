@@ -953,8 +953,9 @@ the active document (source kind/ref mirror the page's `sourceInfo`); the inline
 commits with Enter/Tab and renames the store row. An empty tab paints the page's home panel -
 welcome copy, Browse, a search field and the saved-document list (recents for an empty query, FTS
 hits otherwise) - and clicking a row opens it in a new tab. Clicking a painted highlight opens the
-annotation palette: colour swatches update the row, a note field auto-saves as it is typed, and
-delete arms then deletes. A selection shows a Highlight button that stores it as an annotation and
+annotation palette: colour swatches update the row, a note field auto-saves as it is typed (a
+highlight that already has a note reopens with it expanded), and delete arms then deletes. A
+selection shows a Highlight button that saves the document first, stores it as an annotation and
 deselects; a count badge toggles a panel listing every highlight with its note, and a row selects
 and reveals its annotation (Ctrl+Shift+A toggles it too). Edit mode (Ctrl+E) opens a top-level
 block's raw source in an in-flow cell on click: typing with wrapped painting and a caret, Shift+Enter
@@ -967,9 +968,9 @@ mid-edit (and Escape with unsaved text, whose answer is remembered) goes through
 Cancel / Discard / Save & close prompt. A pasted or opened document that matches a saved one shows
 the page's similarity banner (Open saved / Dismiss, never a silent swap), and every path that
 adopts a saved row restores its annotations, and Ctrl+S in a cell saves and keeps the editor open
-(a second save never duplicates a new paragraph). The remaining page checks - the annotation
-editor details, the page-specific async and bridge contracts, and the rest of the 156 - are the
-next ports; the PDF output is gated separately by `tools/compare-pdf-parity.js`.
+(a second save never duplicates a new paragraph). The remaining page checks - the page-specific
+async and bridge contracts, and the rest of the 156 - are the next ports; the PDF output is gated
+separately by `tools/compare-pdf-parity.js`.
 
 ### Envelope (estimates, after Phase 1 / Phase 8)
 
