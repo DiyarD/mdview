@@ -5869,6 +5869,10 @@ pub struct NativeView {
     pub toc: Toc,
     /// The modal Cancel / Discard / Apply prompt, if open.
     pub confirm: Option<Confirm>,
+    /// The similarity offer for this tab, if the open text matches a saved row.
+    pub similar: Option<SimilarOffer>,
+    /// The user dismissed this tab's offer: never offer it again for it.
+    pub similar_dismissed: bool,
     /// The remembered Escape choice ("apply" or "discard"), from prefs.
     pub esc_action: Option<String>,
     /// Prefs changed and need writing (the loop persists them).
@@ -6008,6 +6012,41 @@ pub enum TocHit {
     Jump(usize),
     /// A dock arrow: the pill moved.
     DockChanged,
+}
+
+/// A saved document that matches the open text: the page's similarity offer.
+/// It is never a silent swap - opening the saved row is an explicit click.
+pub struct SimilarOffer {
+    pub id: i64,
+    pub title: String,
+    pub exact: bool,
+    pub updated_at: i64,
+    pub open_rect: Option<tiny_skia::Rect>,
+    pub dismiss_rect: Option<tiny_skia::Rect>,
+}
+
+impl SimilarOffer {
+    /// The banner sentence, exactly the page's `textContent`.
+    pub fn message(&self) -> String {
+        let title = if self.title.is_empty() {
+            "a saved document"
+        } else {
+            self.title.as_str()
+        };
+        format!(
+            "{} {title} (saved {}).",
+            if self.exact { "This is identical to" } else { "This looks like" },
+            rel_time(self.updated_at)
+        )
+    }
+}
+
+/// What a click on the similarity banner hit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SimilarHit {
+    None,
+    Open,
+    Dismiss,
 }
 
 /// What a confirmation is for.
@@ -6642,6 +6681,162 @@ impl NativeView {
         }
         if let Some(c) = &mut self.confirm {
             c.hits = hits;
+        }
+    }
+}
+
+impl NativeView {
+    /// Check the open text against the saved-document store. A match from the
+    /// same file/URL is the same document (adopt its row id silently); a
+    /// match from anywhere else is only an offer.
+    pub fn check_similar(&mut self, store: &crate::db::Store) {
+        if self.similar_dismissed || self.saved_id.is_some() || self.text.is_empty() {
+            return;
+        }
+        let Ok(Some(m)) = store.find_similar(&self.text, &self.source) else {
+            return;
+        };
+        if !m.source_ref.is_empty() && m.source_ref == self.source {
+            self.adopt_saved(store, m.id);
+            return;
+        }
+        self.similar = Some(SimilarOffer {
+            id: m.id,
+            title: m.title,
+            exact: m.exact,
+            updated_at: m.updated_at,
+            open_rect: None,
+            dismiss_rect: None,
+        });
+        // The banner reserves space above the document: re-lay out.
+        self.laid = None;
+    }
+
+    /// Keep the new document: hide the offer for this tab.
+    pub fn similar_dismiss(&mut self) {
+        self.similar = None;
+        self.similar_dismissed = true;
+        self.laid = None;
+    }
+
+    /// Open the offered saved document in place of this tab's text.
+    pub fn similar_open(&mut self, store: &crate::db::Store) -> bool {
+        let Some(offer) = self.similar.take() else { return false };
+        let Ok(Some(doc)) = store.open_document(offer.id) else { return false };
+        self.set_document(&doc.text, doc.title.clone());
+        self.base = if doc.base.is_empty() { None } else { Some(doc.base.clone()) };
+        self.source = doc.source_ref.clone();
+        self.similar_dismissed = true;
+        self.adopt_saved(store, doc.id);
+        true
+    }
+
+    /// A click on the similarity banner at (x, y), by the last paint's rects.
+    pub fn similar_click(&mut self, x: f32, y: f32) -> SimilarHit {
+        let inside = |r: Option<tiny_skia::Rect>| {
+            r.is_some_and(|r| x >= r.left() && x <= r.right() && y >= r.top() && y <= r.bottom())
+        };
+        let Some(offer) = &self.similar else { return SimilarHit::None };
+        if inside(offer.open_rect) {
+            SimilarHit::Open
+        } else if inside(offer.dismiss_rect) {
+            SimilarHit::Dismiss
+        } else {
+            SimilarHit::None
+        }
+    }
+
+    /// The vertical space the similarity banner reserves above the document
+    /// (layout adds it to the top inset).
+    fn banner_height(&self) -> f32 {
+        if self.similar.is_some() {
+            64.0 * self.scale
+        } else {
+            0.0
+        }
+    }
+
+    /// The similarity banner at the top of the page: the sentence and the
+    /// Open saved / Dismiss buttons. Fills their hit rects.
+    fn paint_similar(&mut self, out: &mut Pixmap) {
+        let Some(message) = self.similar.as_ref().map(|o| o.message()) else { return };
+        let s = self.scale;
+        let theme = self.theme;
+        let (col_x, col_w) = self.page_column();
+        let y = self.top_inset + 8.0 * s;
+        let h = 48.0 * s;
+        let Some(card) = tiny_skia::Rect::from_xywh(col_x, y, col_w, h) else { return };
+        if let Some(path) = rounded_rect_path(card, 8.0 * s) {
+            let mut fill = Paint::default();
+            fill.set_color_rgba8(theme.card[0], theme.card[1], theme.card[2], 255);
+            out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+            let mut stroke = Paint::default();
+            stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+            let line = tiny_skia::Stroke { width: s, ..Default::default() };
+            out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+        }
+        let small = BODY * 0.78 * s;
+        let fg = color(theme.fg);
+        let quote = color(theme.quote);
+        let btn_h = 26.0 * s;
+        let btn_y = y + (h - btn_h) / 2.0;
+        let open = "Open saved";
+        let dismiss = "Dismiss";
+        let ow = self.engine.text_layout(open, 1.0e6, small, SANS, fg, &[], 1.4).width() + 18.0 * s;
+        let dw = self.engine.text_layout(dismiss, 1.0e6, small, SANS, fg, &[], 1.4).width() + 18.0 * s;
+        let gap = 8.0 * s;
+        let ox = col_x + col_w - 12.0 * s - ow;
+        let dx = ox - gap - dw;
+        let open_rect = tiny_skia::Rect::from_xywh(ox, btn_y, ow, btn_h);
+        let dismiss_rect = tiny_skia::Rect::from_xywh(dx, btn_y, dw, btn_h);
+        // Buttons: Open saved is primary, Dismiss plain.
+        for (rect, label, primary) in [
+            (open_rect, open, true),
+            (dismiss_rect, dismiss, false),
+        ] {
+            let Some(rect) = rect else { continue };
+            if let Some(path) = rounded_rect_path(rect, 5.0 * s) {
+                let mut fill = Paint::default();
+                if primary {
+                    let a = accent(theme);
+                    fill.set_color_rgba8(a[0], a[1], a[2], 255);
+                } else {
+                    fill.set_color_rgba8(theme.bg[0], theme.bg[1], theme.bg[2], 255);
+                }
+                out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+                if !primary {
+                    let mut stroke = Paint::default();
+                    stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+                    let line = tiny_skia::Stroke { width: s, ..Default::default() };
+                    out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+                }
+            }
+            let tw = self.engine.text_layout(label, 1.0e6, small, SANS, fg, &[], 1.4).width();
+            let ink = if primary { color(self.theme.card) } else { fg };
+            let _ = self.paint_line(
+                out,
+                label,
+                small,
+                SANS,
+                ink,
+                rect.x() + (rect.width() - tw) / 2.0,
+                rect.y() + (rect.height() - small * 1.4) / 2.0,
+                rect.width(),
+            );
+        }
+        let _ = self.paint_line(
+            out,
+            &message,
+            small,
+            SANS,
+            quote,
+            col_x + 14.0 * s,
+            y + (h - small * 1.4) / 2.0,
+            (dx - (col_x + 14.0 * s) - 8.0 * s).max(20.0),
+        );
+        if let Some(o) = &mut self.similar {
+            o.open_rect = open_rect;
+            o.dismiss_rect = dismiss_rect;
         }
     }
 }
@@ -8783,6 +8978,8 @@ impl NativeView {
             panel_hits: Vec::new(),
             toc: Toc::default(),
             confirm: None,
+            similar: None,
+            similar_dismissed: false,
             esc_action: None,
             prefs_dirty: false,
             edit_mode: false,
@@ -8920,6 +9117,9 @@ impl NativeView {
         self.saved_id = None;
         self.name = name;
         self.scroll = 0.0;
+        // A new document gets a fresh similarity check.
+        self.similar = None;
+        self.similar_dismissed = false;
         self.replace_source(text);
     }
 
@@ -9707,7 +9907,7 @@ impl NativeView {
         // content is 40px, not 156.
         let page = (self.read_width * s).min(self.width as f32);
         let pad_x = PAGE_PAD_X * s;
-        let pad_top = PAGE_PAD_TOP * s + self.top_inset;
+        let pad_top = PAGE_PAD_TOP * s + self.top_inset + self.banner_height();
         let pad_bottom = PAGE_PAD_BOTTOM * s;
         let center = ((self.width as f32 - page) / 2.0).max(0.0);
         let column = (page - pad_x * 2.0).max(80.0 * s);
@@ -9811,6 +10011,7 @@ impl NativeView {
         );
         self.paint_scrollbar(pixmap);
         self.paint_cell(pixmap);
+        self.paint_similar(pixmap);
         self.paint_annotation_chrome(pixmap);
         self.paint_annotation_editor(pixmap);
         self.paint_toc(pixmap);
@@ -11453,7 +11654,19 @@ fn open_saved(view: &mut Tabs, store: &crate::db::Store, index: usize) {
     view.open(&doc.text, doc.title.clone());
     view.base = if doc.base.is_empty() { None } else { Some(doc.base.clone()) };
     view.source = doc.source_ref.clone();
-    view.saved_id = Some(doc.id);
+    view.adopt_saved(store, doc.id);
+}
+
+impl NativeView {
+    /// Adopt a saved row for the active document and bring its annotations
+    /// back: the page refreshes them whenever a tab has a saved id.
+    pub fn adopt_saved(&mut self, store: &crate::db::Store, id: i64) {
+        self.saved_id = Some(id);
+        let dark = Theme::is_dark(self.theme.bg);
+        if let Ok(rows) = store.annotation_list(id) {
+            self.set_annotations(&loaded_annotations(&rows, dark));
+        }
+    }
 }
 
 /// Perform a palette click's store change; the caller refreshes the view
@@ -11622,6 +11835,9 @@ fn paste_from_clipboard(view: &mut Tabs, window: &tao::window::Window) {
             view.open(&doc.text, doc.name);
             view.base = if doc.base.is_empty() { None } else { Some(doc.base.clone()) };
             view.saved_id = crate::native_document_id(&doc.source, &doc.base);
+            if let Some(id) = view.saved_id {
+                with_store(|store| view.adopt_saved(store, id));
+            }
             view.source = doc.source;
             opened = true;
         }
@@ -11646,6 +11862,9 @@ fn open_file_dialog(view: &mut Tabs, window: &tao::window::Window) {
         view.open(&doc.text, doc.name);
         view.base = if doc.base.is_empty() { None } else { Some(doc.base.clone()) };
         view.saved_id = crate::native_document_id(&doc.source, &doc.base);
+        if let Some(id) = view.saved_id {
+            with_store(|store| view.adopt_saved(store, id));
+        }
         view.source = doc.source;
     }
     window.set_title(&format!("mdview — {}", view.title(view.active())));
@@ -11844,6 +12063,22 @@ pub fn run(
                                     click_count = 1;
                                     word_anchor = None;
                                     return;
+                                }
+                                // The similarity banner is part of the page.
+                                match view.similar_click(cursor.0 as f32, cursor.1 as f32) {
+                                    SimilarHit::Open => {
+                                        with_store(|store| {
+                                            view.similar_open(store);
+                                        });
+                                        window.request_redraw();
+                                        return;
+                                    }
+                                    SimilarHit::Dismiss => {
+                                        view.similar_dismiss();
+                                        window.request_redraw();
+                                        return;
+                                    }
+                                    SimilarHit::None => {}
                                 }
                                 // The contents pill floats over the document.
                                 match view.toc_click(cursor.0 as f32, cursor.1 as f32) {
@@ -12049,7 +12284,11 @@ pub fn run(
                                 with_store(|store| view.ensure_home_loaded(store));
                                 window.request_redraw();
                             }
-                            KeyAction::Paste => paste_from_clipboard(&mut view, &window),
+                            KeyAction::Paste => {
+                                paste_from_clipboard(&mut view, &window);
+                                // A pasted document may match a saved one.
+                                with_store(|store| view.check_similar(store));
+                            }
                             KeyAction::ExportPdf => export_pdf(&view),
                             KeyAction::OpenFile => {
                                 #[cfg(target_os = "windows")]
@@ -12204,6 +12443,9 @@ pub fn run(
                         view.base = if base.is_empty() { None } else { Some(base) };
                         let base_ref = view.base.clone().unwrap_or_default();
                         view.saved_id = crate::native_document_id(&source, &base_ref);
+                        if let Some(id) = view.saved_id {
+                            with_store(|store| view.adopt_saved(store, id));
+                        }
                         view.source = source;
                     }
                 }

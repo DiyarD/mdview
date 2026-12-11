@@ -75,6 +75,10 @@ impl Driver {
             KeyAction::Paste if !self.clipboard.is_empty() => {
                 let text = self.clipboard.clone();
                 apply_pasted_text(&mut self.tabs, &text);
+                // A pasted document may match a saved one.
+                if let Some(store) = &self.store {
+                    self.tabs.check_similar(store);
+                }
             }
             KeyAction::ExportPdf => self.exports += 1,
             KeyAction::Save => {
@@ -303,8 +307,7 @@ impl Driver {
     }
 
     /// Click a contents-pill control (painted first so its rect is real).
-    pub fn click_toc(&mut self, target: TocTarget) -> TocHit {
-        self.paint();
+    pub fn click_toc(&mut self, target: TocTarget) -> TocHit {        self.paint();
         let rect = match target {
             TocTarget::Pill => self.tabs.toc.pill_rect,
             TocTarget::Row(i) => self
@@ -319,6 +322,29 @@ impl Driver {
         };
         let Some(r) = rect else { return TocHit::None };
         self.tabs.toc_click(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0)
+    }
+
+    /// Click a similarity-banner button (painted first for its rect) and
+    /// perform it: Open saved replaces the tab's document from the store.
+    pub fn click_similar(&mut self, open: bool) -> SimilarHit {
+        self.paint();
+        let rect = self
+            .tabs
+            .similar
+            .as_ref()
+            .and_then(|o| if open { o.open_rect } else { o.dismiss_rect });
+        let Some(r) = rect else { return SimilarHit::None };
+        let hit = self.tabs.similar_click(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
+        match hit {
+            SimilarHit::Open => {
+                if let Some(store) = &self.store {
+                    self.tabs.similar_open(store);
+                }
+            }
+            SimilarHit::Dismiss => self.tabs.similar_dismiss(),
+            SimilarHit::None => {}
+        }
+        hit
     }
 
     /// Click the propose button under the selection (painting first for its
@@ -826,6 +852,68 @@ mod checks {
             d.press(KeyCode::Enter, Key::Enter, ModifiersState::empty()),
             KeyAction::Exit
         );
+    }
+
+    #[test]
+    fn similar_document_offer_opens_or_dismisses() {
+        let mut d = Driver::new("");
+        d.store = Some(crate::db::Store::open_in_memory().expect("store"));
+        let text = "# Sim doc\n\nsim-target-marker alpha bravo charlie";
+        let doc_id = d
+            .store
+            .as_ref()
+            .unwrap()
+            .save(None, "Renamed doc", text, "", "paste", "")
+            .expect("save")
+            .id;
+        // Pasting a matching document offers the saved one (never a silent
+        // swap).
+        d.clipboard = text.into();
+        assert_eq!(d.shortcut('v'), KeyAction::Paste);
+        assert!(d.tabs.similar.is_some());
+        let message = d.tabs.similar.as_ref().unwrap().message();
+        assert!(message.contains("Renamed doc"), "{message}");
+        assert!(message.starts_with("This is identical to"), "{message}");
+        // Dismiss hides it for this tab, and it is not offered again.
+        assert_eq!(d.click_similar(false), SimilarHit::Dismiss);
+        assert!(d.tabs.similar.is_none());
+        assert!(d.tabs.similar_dismissed);
+        d.tabs.check_similar(d.store.as_ref().unwrap());
+        assert!(d.tabs.similar.is_none());
+        // A fresh tab pasting it again offers it; Open saved replaces the
+        // tab with the stored document and adopts its row.
+        d.shortcut('t');
+        assert_eq!(d.shortcut('v'), KeyAction::Paste);
+        assert!(d.tabs.similar.is_some());
+        assert_eq!(d.click_similar(true), SimilarHit::Open);
+        assert!(d.tabs.similar.is_none());
+        assert_eq!(d.tabs.saved_id, Some(doc_id));
+        assert_eq!(d.tabs.text, text);
+    }
+
+    #[test]
+    fn reopening_a_saved_document_restores_its_annotations() {
+        let mut d = Driver::new("");
+        d.store = Some(crate::db::Store::open_in_memory().expect("store"));
+        let doc_id = d
+            .store
+            .as_ref()
+            .unwrap()
+            .save(None, "Annotated", "alpha beta gamma\n", "", "paste", "")
+            .expect("save")
+            .id;
+        d.store
+            .as_ref()
+            .unwrap()
+            .annotation_add(doc_id, "beta", "alpha ", " gamma", 6, 10, "green", "a note")
+            .expect("annotation");
+        d.reload_home();
+        // Open the row from the home screen: its annotation loads with it.
+        assert_eq!(d.click_home_target(HomeHit::Open(0)), HomeHit::Open(0));
+        assert_eq!(d.tabs.saved_id, Some(doc_id));
+        assert_eq!(d.tabs.annotations().len(), 1);
+        assert_eq!(d.tabs.anchors[0].color_name, "green");
+        assert_eq!(d.tabs.anchors[0].note, "a note");
     }
 
     #[test]
