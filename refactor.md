@@ -980,7 +980,8 @@ a pasted tab always named "pasted", the palette staying open after a click away,
 apply that did not save, an immediate home delete, no note marker - are fixed and checked. A
 handful of purely cosmetic page assertions (toolbar button geometry, empty-state copy) have no
 native counterpart because that chrome differs. The PDF output is gated separately by
-`tools/compare-pdf-parity.js`.
+`tools/compare-pdf-parity.js`. Deleting `wry`, CM6 and the JS assets waits for the one release
+behind `--webview`, as the plan sequences it (confirmed 2026-12-11).
 
 **Page-only checks and their native equivalents.** Some of the page's checks assert the web
 architecture itself (the IPC bridge, CM6's DOM, async re-render races). Those cannot be ported
