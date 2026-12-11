@@ -10072,6 +10072,7 @@ impl NativeView {
             current,
             &self.annotations,
         );
+        self.paint_note_markers(pixmap);
         self.paint_scrollbar(pixmap);
         self.paint_cell(pixmap);
         self.paint_similar(pixmap);
@@ -10080,6 +10081,60 @@ impl NativeView {
         self.paint_toc(pixmap);
         self.paint_find_bar(pixmap);
         self.paint_confirm(pixmap);
+    }
+
+    /// The page's `.ann-note-marker`: a small circle with a note glyph at
+    /// the end of each highlight that carries a note.
+    fn paint_note_markers(&mut self, out: &mut Pixmap) {
+        let s = self.scale;
+        let scroll = self.scroll;
+        let noted: Vec<usize> = self
+            .annotations
+            .iter()
+            .filter_map(|a| {
+                let id = a.id?;
+                let anchor = self.anchors.iter().find(|x| x.id == Some(id))?;
+                (!anchor.note.is_empty()).then_some(a.range.end)
+            })
+            .collect();
+        if noted.is_empty() {
+            return;
+        }
+        let theme = self.theme;
+        let r = 8.5 * s;
+        for end in noted {
+            let Some((x, y, h)) = self.point_at_offset(end) else { continue };
+            let (cx, cy) = (x + r, y + h - r - scroll);
+            if cy + r < 0.0 || cy - r > self.height as f32 {
+                continue;
+            }
+            let mut pb = PathBuilder::new();
+            let n = 24;
+            for k in 0..=n {
+                let a = k as f32 / n as f32 * std::f32::consts::TAU;
+                let (px, py) = (cx + r * a.cos(), cy + r * a.sin());
+                if k == 0 {
+                    pb.move_to(px, py);
+                } else {
+                    pb.line_to(px, py);
+                }
+            }
+            if let Some(path) = pb.finish() {
+                let mut fill = Paint::default();
+                fill.set_color_rgba8(theme.quote[0], theme.quote[1], theme.quote[2], 87);
+                out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+            }
+            let mut ink = Paint::default();
+            ink.set_color_rgba8(theme.fg[0], theme.fg[1], theme.fg[2], 255);
+            for k in 0..3 {
+                let width = if k == 2 { 5.0 } else { 9.0 } * s;
+                if let Some(line) =
+                    tiny_skia::Rect::from_xywh(cx - 4.5 * s, cy - 2.5 * s + k as f32 * 2.5 * s, width, s)
+                {
+                    out.fill_rect(line, &ink, Transform::identity(), None);
+                }
+            }
+        }
     }
 
     /// The scrollbar: a thumb for the current scroll offset, drawn whenever
@@ -14423,6 +14478,25 @@ mod tests {
         // The same range selected paints the same cells: the annotation is
         // confined to its own range, not just painted somewhere.
         assert_eq!(ann_mask, changed(&blank, &sel_layer), "annotation mask is not its range");
+        // A note paints its marker at the end of the highlight.
+        let end = moved + 14;
+        let (mx, my, mh) = view.point_at_offset(end).unwrap();
+        let (cx, cy) = (mx + 8.5, my + mh - 8.5 - view.scroll);
+        let pixel = |p: &Pixmap, x: f32, y: f32| {
+            let i = (y as usize * 1100 + x as usize) * 4;
+            p.data()[i..i + 4].to_vec()
+        };
+        let before = pixel(&painted, cx, cy);
+        view.set_annotations(&[LoadedAnnotation {
+            id: Some(1),
+            anchor: anchor("marked passage", "", "", moved, moved + 14),
+            color: [255, 200, 0, 120],
+            color_name: "yellow".into(),
+            note: "a note".into(),
+        }]);
+        let mut noted = Pixmap::new(1100, 750).unwrap();
+        view.paint(&mut noted);
+        assert_ne!(pixel(&noted, cx, cy), before, "note marker not painted");
     }
 
     #[test]
