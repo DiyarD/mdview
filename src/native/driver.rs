@@ -478,10 +478,12 @@ mod checks {
     #[test]
     fn paste_fills_an_empty_tab_then_opens_a_new_one() {
         let mut d = Driver::new("");
-        d.clipboard = "# pasted\n\nbody".into();
+        d.clipboard = "# UI test doc\n\nalpha bravo charlie".into();
         assert_eq!(d.shortcut('v'), KeyAction::Paste);
         assert!(d.visible(Visible::Tabs(1)));
         assert!(matches!(d.tabs.document.blocks.first(), Some(Block::Heading(_))));
+        // The tab is titled from the markdown heading, the page's titleOf.
+        assert_eq!(d.tabs.name, "UI test doc");
         assert_eq!(d.shortcut('v'), KeyAction::Paste);
         assert!(d.visible(Visible::Tabs(2)));
     }
@@ -760,10 +762,14 @@ mod checks {
             .unwrap();
         d.load_annotations(false);
         let (x, y, h) = d.tabs.point_at_offset(7).unwrap();
-        assert!(d.tabs.open_annotation_at(x + 1.0, y + h / 2.0));
+        assert!(d.tabs.release_click(x + 1.0, y + h / 2.0));
         let editor = d.tabs.annotation_editor.as_ref().unwrap();
         assert_eq!(editor.id, inner.id);
         assert_eq!(editor.color, "blue");
+        // A click on plain text dismisses the palette.
+        let (x, y, h) = d.tabs.point_at_offset(16).unwrap();
+        assert!(d.tabs.release_click(x + 1.0, y + h / 2.0));
+        assert!(d.tabs.annotation_editor.is_none());
     }
 
     #[test]

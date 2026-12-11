@@ -9299,6 +9299,23 @@ impl NativeView {
         true
     }
 
+    /// A click release in the document (not a drag): opens the palette on a
+    /// highlight, or dismisses it on plain text. Returns whether to redraw.
+    pub fn release_click(&mut self, x: f32, y: f32) -> bool {
+        if self.edit_mode {
+            return false;
+        }
+        if self.open_annotation_at(x, y) {
+            return true;
+        }
+        if self.annotation_editor.is_some() {
+            // A click away dismisses the palette, as the page does.
+            self.annotation_editor = None;
+            return true;
+        }
+        false
+    }
+
     /// The palette's keys: the note field (when expanded) edits its draft and
     /// Escape closes it; otherwise Escape dismisses the palette. Returns
     /// `AnnotationSave` when the draft changed and the store needs the write.
@@ -11870,6 +11887,38 @@ fn spawn_remote_opens(
 
 /// The page's paste rule: an empty tab takes the text, a rendered document
 /// gets a new tab (a paste never replaces what is being read).
+/// The page's `titleOf`: a tab's name from its markdown - the first ATX
+/// heading (1-3 hashes, up to 42 UTF-16 units), else the first line longer
+/// than two characters (up to 32), else "untitled".
+fn title_of(md: &str) -> String {
+    let utf16_prefix = |s: &str, max: usize| -> String {
+        let mut out = String::new();
+        let mut units = 0;
+        for c in s.chars() {
+            if units + c.len_utf16() > max {
+                break;
+            }
+            units += c.len_utf16();
+            out.push(c);
+        }
+        out
+    };
+    for line in md.lines() {
+        let hashes = line.chars().take_while(|c| *c == '#').count();
+        if (1..=3).contains(&hashes) {
+            let rest = line[hashes..].trim_start();
+            if rest.len() < line[hashes..].len() && !rest.is_empty() {
+                return utf16_prefix(rest, 42);
+            }
+        }
+    }
+    md.lines()
+        .map(str::trim)
+        .find(|s| s.chars().count() > 2)
+        .map(|s| utf16_prefix(s, 32))
+        .unwrap_or_else(|| "untitled".into())
+}
+
 fn apply_pasted_text(view: &mut Tabs, text: &str) {
     // A paste inside an editor surface inserts at the caret: it never
     // replaces the tab.
@@ -11892,9 +11941,9 @@ fn apply_pasted_text(view: &mut Tabs, text: &str) {
         }
     }
     if view.document.blocks.is_empty() {
-        view.set_document(text, "pasted".to_string());
+        view.set_document(text, title_of(text));
     } else {
-        view.open(text, "pasted".to_string());
+        view.open(text, title_of(text));
     }
 }
 
@@ -12332,11 +12381,10 @@ pub fn run(
                                 if dragged {
                                     last_click = None;
                                 } else if click_count == 1
-                                    && !view.edit_mode
-                                    && view.open_annotation_at(cursor.0 as f32, cursor.1 as f32)
+                                    && view.release_click(cursor.0 as f32, cursor.1 as f32)
                                 {
-                                    // A click (not a drag) on a highlight
-                                    // opens its palette.
+                                    // A click (not a drag) opens a
+                                    // highlight's palette, or dismisses it.
                                     window.request_redraw();
                                 }
                             }
