@@ -983,7 +983,10 @@ native counterpart because that chrome differs. The PDF output is gated separate
 `tools/compare-pdf-parity.js`. Deleting `wry`, CM6 and the JS assets waits for the one release
 behind `--webview`, as the plan sequences it (confirmed 2026-12-11). GitHub Actions CI
 (`.github/workflows/ci.yml`, `e0986b2`) runs the Windows build and suite and checks Linux and
-macOS, so the remaining ungated Win32 code surfaces as real compiler errors on those runners.
+macOS. The Win32 clipboard, file-dialog and window-owner code is split per platform
+(`clipboard_text` / `clipboard_file_paths` / `pick_file_dialog`, `windows-sys` target-gated), and
+the Linux x64 build was verified locally in WSL Ubuntu 24.04 (`cargo build` green, 2026-12-11);
+macOS relies on CI.
 
 **Page-only checks and their native equivalents.** Some of the page's checks assert the web
 architecture itself (the IPC bridge, CM6's DOM, async re-render races). Those cannot be ported

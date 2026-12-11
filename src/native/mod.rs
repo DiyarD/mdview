@@ -24,8 +24,6 @@ use tao::{
     event_loop::{ControlFlow, EventLoopBuilder},
     window::WindowBuilder,
 };
-#[cfg(target_os = "windows")]
-use tao::platform::windows::WindowExtWindows;
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 use crate::doc::{
@@ -12042,11 +12040,10 @@ fn paste_from_clipboard(view: &mut Tabs, window: &tao::window::Window) {
     window.request_redraw();
 }
 
-/// Ctrl+O: the same comdlg32 picker the WebView path uses, opening every
-/// picked document (a folder expands to its markdown files) as a tab.
-#[cfg(target_os = "windows")]
+/// Ctrl+O: the same picker the WebView path uses, opening every picked
+/// document (a folder expands to its markdown files) as a tab.
 fn open_file_dialog(view: &mut Tabs, window: &tao::window::Window) {
-    let Ok(paths) = crate::pick_file_dialog(window.hwnd()) else { return };
+    let Ok(paths) = crate::pick_file_dialog(crate::window_owner(window)) else { return };
     for doc in crate::docs_from_paths(&paths) {
         view.open(&doc.text, doc.name);
         view.base = if doc.base.is_empty() { None } else { Some(doc.base.clone()) };
@@ -12345,7 +12342,6 @@ pub fn run(
                                         HomeHit::Search | HomeHit::Blur => view.home.disarm(),
                                         HomeHit::Browse => {
                                             view.home.disarm();
-                                            #[cfg(target_os = "windows")]
                                             open_file_dialog(&mut view, &window);
                                         }
                                         HomeHit::Open(i) => {
@@ -12489,7 +12485,6 @@ pub fn run(
                             }
                             KeyAction::ExportPdf => export_pdf(&view),
                             KeyAction::OpenFile => {
-                                #[cfg(target_os = "windows")]
                                 open_file_dialog(&mut view, &window);
                             }
                             KeyAction::AnnotateAdd => {

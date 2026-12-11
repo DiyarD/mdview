@@ -41,7 +41,6 @@ rusqlite = { version = "0.42", features = ["bundled"] }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 global-hotkey = "0.8"
 tray-icon = "0.25"
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_Foundation"] }
 # Phase 4 native reading renderer (behind the `native` feature): pure-Rust text
 # layout, CPU raster and window presentation. None of it is in the default
 # build while the WebView path is still the shipping one.
@@ -63,6 +62,9 @@ ratex-layout = { version = "0.1.16", optional = true }
 ratex-svg = { version = "0.1.16", optional = true, features = ["embed-fonts"] }
 merman = { version = "0.11.0", optional = true }
 resvg = { version = "0.50", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_Controls_Dialogs", "Win32_Foundation"] }
 
 [features]
 # Phase 8: the native reading renderer is the default; `--webview` keeps the

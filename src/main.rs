@@ -16,6 +16,7 @@ use serde_json::json;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
+#[cfg(target_os = "windows")]
 use tao::platform::windows::WindowExtWindows;
 use tao::window::{Fullscreen, WindowBuilder};
 use wry::{DragDropEvent, NewWindowResponse, PageLoadEvent, WebViewBuilder};
@@ -422,7 +423,7 @@ fn main() {
                 UserEvent::PickFile { id } => {
                     // Modal file dialog runs on the UI thread (owner window + z-order).
                     let id_json = serde_json::to_string(&id).unwrap_or("\"\"".into());
-                    let js = match pick_file_dialog(window.hwnd()) {
+                    let js = match pick_file_dialog(window_owner(&window)) {
                         Ok(paths) => {
                             let payload = serde_json::to_string(&docs_from_paths(&paths))
                                 .unwrap_or_else(|_| "[]".into());
@@ -2328,6 +2329,7 @@ fn collect_md(dir: &Path, depth: u8, docs: &mut Vec<DocPayload>) {
 /// Read the text on the Windows clipboard directly, in the caller's process.
 /// WebView2's navigator.clipboard.read() is permission-blocked here, so the
 /// Paste button goes through Win32 like every other native read in the app.
+#[cfg(target_os = "windows")]
 fn clipboard_text() -> Result<String, String> {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -2394,6 +2396,46 @@ fn clipboard_text() -> Result<String, String> {
         let _ = CloseClipboard();
         res
     }
+}
+
+/// macOS: `pbpaste`, the counterpart of the pbcopy copy path.
+#[cfg(target_os = "macos")]
+fn clipboard_text() -> Result<String, String> {
+    let out = std::process::Command::new("pbpaste")
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("could not read the clipboard".into());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Linux: the same tools as the copy path, in read mode.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn clipboard_text() -> Result<String, String> {
+    let tools: [(&str, &[&str]); 3] = [
+        ("wl-paste", &["--no-newline"]),
+        ("xclip", &["-selection", "clipboard", "-o"]),
+        ("xsel", &["-b", "-o"]),
+    ];
+    for (cmd, args) in tools {
+        let Ok(out) = std::process::Command::new(cmd).args(args).output() else {
+            continue;
+        };
+        if out.status.success() {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            // The same bound the Win32 read enforces.
+            if text.len() > MAX_MD_BYTES {
+                let mut cut = MAX_MD_BYTES;
+                while cut > 0 && !text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                text.truncate(cut);
+            }
+            return Ok(text);
+        }
+    }
+    Err("no clipboard tool (install wl-clipboard, xclip or xsel)".into())
 }
 
 /// Put text on the system clipboard (the native window's Ctrl+C).
@@ -2484,6 +2526,7 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 }
 
 /// Files copied in Explorer (CF_HDROP) -> their real paths.
+#[cfg(target_os = "windows")]
 fn clipboard_file_paths() -> Result<Vec<PathBuf>, String> {
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows_sys::Win32::UI::Shell::DragQueryFileW;
@@ -2520,6 +2563,13 @@ fn clipboard_file_paths() -> Result<Vec<PathBuf>, String> {
     }
 }
 
+/// No CF_HDROP equivalent is read here: a copied path arrives as text and
+/// opens through the paste-a-path rule instead.
+#[cfg(not(target_os = "windows"))]
+fn clipboard_file_paths() -> Result<Vec<PathBuf>, String> {
+    Err("no file in the clipboard".into())
+}
+
 fn clipboard_docs_json() -> Result<String, String> {
     let paths = clipboard_file_paths()?;
     let docs = docs_from_paths(&paths);
@@ -2529,8 +2579,20 @@ fn clipboard_docs_json() -> Result<String, String> {
     serde_json::to_string(&docs).map_err(|e| e.to_string())
 }
 
+/// The native window handle for a modal dialog owner (0 where the
+/// platform's picker has no owner concept).
+#[cfg(target_os = "windows")]
+fn window_owner(window: &tao::window::Window) -> isize {
+    window.hwnd()
+}
+#[cfg(not(target_os = "windows"))]
+fn window_owner(_window: &tao::window::Window) -> isize {
+    0
+}
+
 /// Native open-file dialog (comdlg32) — the only picker that returns real
 /// paths, so Browse gets a directory and images load like every other flow.
+#[cfg(target_os = "windows")]
 fn pick_file_dialog(owner: isize) -> Result<Vec<PathBuf>, String> {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -2565,6 +2627,72 @@ fn pick_file_dialog(owner: isize) -> Result<Vec<PathBuf>, String> {
     } else {
         Err(format!("file dialog error {err}"))
     }
+}
+
+/// macOS: the system panel through AppleScript, the same external-tool
+/// approach as the clipboard's pbcopy.
+#[cfg(target_os = "macos")]
+fn pick_file_dialog(_owner: isize) -> Result<Vec<PathBuf>, String> {
+    let script = r#"set theFiles to (choose file with multiple selections allowed)
+set thePaths to {}
+repeat with f in theFiles
+set end of thePaths to POSIX path of f
+end repeat
+set AppleScript's text item delimiters to linefeed
+return thePaths as text"#;
+    let out = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("cancelled".into());
+    }
+    let paths: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if paths.is_empty() {
+        Err("no file selected".into())
+    } else {
+        Ok(paths)
+    }
+}
+
+/// Linux: the desktop's own picker - zenity (GNOME) or kdialog (KDE), the
+/// same external-tool approach as the clipboard's wl-copy/xclip.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn pick_file_dialog(_owner: isize) -> Result<Vec<PathBuf>, String> {
+    let attempts: [(&str, &[&str]); 2] = [
+        (
+            "zenity",
+            &["--file-selection", "--multiple", "--separator=\n", "--title=Open"],
+        ),
+        (
+            "kdialog",
+            &["--getopenfilename", ".", "*.md *.txt", "--multiple", "--separate-output"],
+        ),
+    ];
+    for (cmd, args) in attempts {
+        let Ok(out) = std::process::Command::new(cmd).args(args).output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let paths: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        if !paths.is_empty() {
+            return Ok(paths);
+        }
+    }
+    Err("no file picker (install zenity or kdialog)".into())
 }
 
 fn short_name(p: &str) -> String {

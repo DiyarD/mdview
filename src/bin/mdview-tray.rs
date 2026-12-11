@@ -124,15 +124,17 @@ fn launch_mdview() {
         Some(path) => Command::new(path),
         None => Command::new("mdview.exe"), // PATH fallback
     };
+    // We own the hotkey press, so lend mdview our foreground rights:
+    // its window opens ACTIVE, and the first click lands on the button
+    // instead of merely activating the window ("press twice" bug).
+    #[cfg(target_os = "windows")]
     if let Ok(child) = cmd.spawn() {
-        // We own the hotkey press, so lend mdview our foreground rights:
-        // its window opens ACTIVE, and the first click lands on the button
-        // instead of merely activating the window ("press twice" bug).
-        #[cfg(target_os = "windows")]
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    drop(cmd.spawn());
 }
 
 /// Tray glyph: same M mark as the main window, on accent blue so the two
