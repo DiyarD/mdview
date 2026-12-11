@@ -32,6 +32,7 @@ mod sanitize;
 const SINGLE_ADDR: &str = "127.0.0.1:17842";
 const MAX_MD_BYTES: usize = 4 * 1024 * 1024; // 4MB cap per paste keeps memory flat
 const MAX_FETCH_BYTES: usize = 3 * 1024 * 1024;
+#[cfg(target_os = "windows")]
 const CF_HDROP_FMT: u32 = 15; // clipboard format holding dropped file paths
 const MAX_DOC_BATCH: usize = 8; // one drop/pick opens at most this many docs
 
@@ -1151,7 +1152,7 @@ fn fetch_remote_image_capped(url: &str, max: usize) -> Result<(String, Vec<u8>),
             return Err(format!("too large: {len} bytes"));
         }
     }
-    let bytes = read_capped(resp.body_mut().as_reader(), max)?;
+    let bytes = read_bytes_capped(resp.body_mut().as_reader(), max)?;
     if bytes.is_empty() {
         return Err("empty image".into());
     }
@@ -2140,7 +2141,7 @@ fn path_is_within_open_roots(target: &str) -> bool {
 /// Read at most `max` bytes from a stream. One extra byte is read so an
 /// oversized body is detected rather than silently truncated, and the stream
 /// is never drained past that byte.
-fn read_capped<R: Read>(mut reader: R, max: usize) -> Result<Vec<u8>, String> {
+fn read_bytes_capped<R: Read>(mut reader: R, max: usize) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     reader
         .by_ref()
@@ -2203,7 +2204,7 @@ fn fetch_url_text(url: &str) -> Result<String, String> {
     }
     // content-length is optional and attacker-controlled, so the real bound
     // is enforced while streaming: at most MAX+1 bytes are read.
-    let body = read_capped(resp.body_mut().as_reader(), MAX_FETCH_BYTES)?;
+    let body = read_bytes_capped(resp.body_mut().as_reader(), MAX_FETCH_BYTES)?;
     if body.iter().take(8192).any(|&b| b == 0) {
         return Err("URL did not return text".into());
     }
@@ -2326,6 +2327,89 @@ fn collect_md(dir: &Path, depth: u8, docs: &mut Vec<DocPayload>) {
     }
 }
 
+/// Outcome of a capped text read.
+#[cfg(any(unix, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum CappedText {
+    /// The stream ended within the cap. Invalid UTF-8 becomes U+FFFD, the
+    /// same lossy policy as the Win32 UTF-16 clipboard read.
+    Text(String),
+    /// The stream holds more than the cap.
+    TooLarge,
+}
+
+/// Read at most `cap` bytes of text from `reader`.
+///
+/// At most `cap + 1` bytes are ever pulled from the reader: an oversized
+/// stream is detected by that one extra byte instead of being buffered whole
+/// and truncated afterwards. Exactly `cap` bytes is accepted - the boundary
+/// the Win32 clipboard read enforces with MAX_MD_BYTES. IO failures surface as
+/// the `Err` of the result, so callers can tell them from `TooLarge`.
+#[cfg(any(unix, test))]
+fn read_capped<R: Read>(mut reader: R, cap: usize) -> std::io::Result<CappedText> {
+    let mut buf = Vec::new();
+    reader.by_ref().take(cap as u64 + 1).read_to_end(&mut buf)?;
+    if buf.len() > cap {
+        return Ok(CappedText::TooLarge);
+    }
+    Ok(CappedText::Text(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+/// One clipboard tool's outcome, so callers can tell "missing or failed"
+/// (try the next tool) from "produced too much" (a final error).
+#[cfg(unix)]
+enum ToolOutcome {
+    Text(String),
+    /// The tool could not be spawned, exited non-zero, or its output could
+    /// not be read: another tool may still serve the clipboard.
+    Unusable,
+    /// The tool ran but its output exceeded the cap.
+    TooLarge,
+}
+
+/// Run a clipboard tool, streaming its stdout through `read_capped`.
+///
+/// Spawn failures and non-zero exits are `Unusable`; oversized output is
+/// `TooLarge`, a real answer from a working tool that must never fall through
+/// to a tool which would truncate it.
+#[cfg(unix)]
+fn run_text_tool(cmd: &str, args: &[&str], cap: usize) -> ToolOutcome {
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new(cmd)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return ToolOutcome::Unusable;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.wait();
+        return ToolOutcome::Unusable;
+    };
+    match read_capped(stdout, cap) {
+        Ok(CappedText::TooLarge) => {
+            // Stop the producer rather than wait on a child that may be
+            // blocked writing the rest of its oversized output.
+            let _ = child.kill();
+            let _ = child.wait();
+            ToolOutcome::TooLarge
+        }
+        Ok(CappedText::Text(text)) => {
+            if child.wait().map(|s| s.success()).unwrap_or(false) {
+                ToolOutcome::Text(text)
+            } else {
+                ToolOutcome::Unusable
+            }
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            ToolOutcome::Unusable
+        }
+    }
+}
+
 /// Read the text on the Windows clipboard directly, in the caller's process.
 /// WebView2's navigator.clipboard.read() is permission-blocked here, so the
 /// Paste button goes through Win32 like every other native read in the app.
@@ -2398,41 +2482,35 @@ fn clipboard_text() -> Result<String, String> {
     }
 }
 
-/// macOS: `pbpaste`, the counterpart of the pbcopy copy path.
+/// macOS: `pbpaste`, the counterpart of the pbcopy copy path, bounded like
+/// the Win32 read.
 #[cfg(target_os = "macos")]
 fn clipboard_text() -> Result<String, String> {
-    let out = std::process::Command::new("pbpaste")
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err("could not read the clipboard".into());
+    match run_text_tool("pbpaste", &[], MAX_MD_BYTES) {
+        ToolOutcome::Text(text) => Ok(text),
+        ToolOutcome::TooLarge => Err("clipboard text too large".into()),
+        ToolOutcome::Unusable => Err("could not read the clipboard".into()),
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Linux: the same tools as the copy path, in read mode.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn clipboard_text() -> Result<String, String> {
     let tools: [(&str, &[&str]); 3] = [
-        ("wl-paste", &["--no-newline"]),
+        // An explicit text type: without it wl-paste emits whatever MIME type
+        // sits first on the clipboard (an image, a PDF, ...). "text" matches
+        // text/plain;charset=utf-8, then text/plain, then any text MIME.
+        ("wl-paste", &["--no-newline", "--type", "text"]),
         ("xclip", &["-selection", "clipboard", "-o"]),
         ("xsel", &["-b", "-o"]),
     ];
     for (cmd, args) in tools {
-        let Ok(out) = std::process::Command::new(cmd).args(args).output() else {
-            continue;
-        };
-        if out.status.success() {
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            // The same bound the Win32 read enforces.
-            if text.len() > MAX_MD_BYTES {
-                let mut cut = MAX_MD_BYTES;
-                while cut > 0 && !text.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                text.truncate(cut);
-            }
-            return Ok(text);
+        match run_text_tool(cmd, args, MAX_MD_BYTES) {
+            ToolOutcome::Text(text) => return Ok(text),
+            // A working tool answered with too much: never fall through to
+            // one that would truncate it.
+            ToolOutcome::TooLarge => return Err("clipboard text too large".into()),
+            ToolOutcome::Unusable => continue,
         }
     }
     Err("no clipboard tool (install wl-clipboard, xclip or xsel)".into())
@@ -2563,9 +2641,33 @@ fn clipboard_file_paths() -> Result<Vec<PathBuf>, String> {
     }
 }
 
-/// No CF_HDROP equivalent is read here: a copied path arrives as text and
-/// opens through the paste-a-path rule instead.
-#[cfg(not(target_os = "windows"))]
+/// macOS: a Finder copy stores a file URL (furl) on the clipboard. pbpaste
+/// would only return the file's name, not its path, so ask AppleScript for the
+/// POSIX path of the stored file URL.
+#[cfg(target_os = "macos")]
+fn clipboard_file_paths() -> Result<Vec<PathBuf>, String> {
+    let out = std::process::Command::new("osascript")
+        .args(["-e", "POSIX path of (the clipboard as «class furl»)"])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("no file in the clipboard".into());
+    }
+    // Only the one line terminator osascript appends is stripped: a path may
+    // legitimately contain (or end in) spaces or newlines.
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let path = raw.strip_suffix('\n').unwrap_or(&raw);
+    let path = path.strip_suffix('\r').unwrap_or(path);
+    if path.is_empty() {
+        return Err("no file in the clipboard".into());
+    }
+    Ok(vec![PathBuf::from(path)])
+}
+
+/// Linux: not read here. The clipboard tools expose a copied file as a
+/// URI-list or a text path, with no desktop-neutral way to turn that into the
+/// real path; a pasted path already opens through the paste-a-path rule.
+#[cfg(all(unix, not(target_os = "macos")))]
 fn clipboard_file_paths() -> Result<Vec<PathBuf>, String> {
     Err("no file in the clipboard".into())
 }
@@ -2650,7 +2752,8 @@ return thePaths as text"#;
     }
     let paths: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
         .lines()
-        .map(str::trim)
+        // Only line terminators are stripped: a filename may legitimately
+        // start or end with whitespace.
         .filter(|l| !l.is_empty())
         .map(PathBuf::from)
         .collect();
@@ -2677,20 +2780,22 @@ fn pick_file_dialog(_owner: isize) -> Result<Vec<PathBuf>, String> {
     ];
     for (cmd, args) in attempts {
         let Ok(out) = std::process::Command::new(cmd).args(args).output() else {
+            // Not installed: the next picker may still exist.
             continue;
         };
         if !out.status.success() {
-            continue;
+            // The picker ran and the user cancelled (or it failed): same
+            // answer as the Windows and macOS dialogs, never a second dialog.
+            return Err("cancelled".into());
         }
         let paths: Vec<PathBuf> = String::from_utf8_lossy(&out.stdout)
             .lines()
-            .map(str::trim)
+            // Only line terminators are stripped: filenames may contain
+            // leading or trailing whitespace.
             .filter(|l| !l.is_empty())
             .map(PathBuf::from)
             .collect();
-        if !paths.is_empty() {
-            return Ok(paths);
-        }
+        return if paths.is_empty() { Err("cancelled".into()) } else { Ok(paths) };
     }
     Err("no file picker (install zenity or kdialog)".into())
 }
@@ -3922,6 +4027,87 @@ mod tests {
             .expect("exactly MAX is still allowed");
         assert_eq!(text.len(), MAX_MD_BYTES);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reader with a fixed budget that turns hostile once the budget is
+    /// spent: a capped read that drains past cap+1 hits the error.
+    struct CapTripwire(usize);
+    impl std::io::Read for CapTripwire {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "read past the cap",
+                ));
+            }
+            let n = buf.len().min(self.0).min(4);
+            self.0 -= n;
+            buf[..n].fill(b'x');
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn capped_read_accepts_exactly_the_cap_and_rejects_one_more() {
+        let cap = 8;
+        assert_eq!(
+            read_capped(std::io::Cursor::new(b"12345678".to_vec()), cap).unwrap(),
+            CappedText::Text("12345678".into())
+        );
+        assert_eq!(
+            read_capped(std::io::Cursor::new(b"123456789".to_vec()), cap).unwrap(),
+            CappedText::TooLarge
+        );
+        // The real clipboard bound: exactly MAX_MD_BYTES is text, one byte
+        // over is TooLarge (never a truncated document).
+        match read_capped(std::io::Cursor::new(vec![b'a'; MAX_MD_BYTES]), MAX_MD_BYTES).unwrap() {
+            CappedText::Text(t) => assert_eq!(t.len(), MAX_MD_BYTES),
+            CappedText::TooLarge => panic!("exactly MAX_MD_BYTES must be accepted"),
+        }
+        assert_eq!(
+            read_capped(
+                std::io::Cursor::new(vec![b'a'; MAX_MD_BYTES + 1]),
+                MAX_MD_BYTES
+            )
+            .unwrap(),
+            CappedText::TooLarge
+        );
+    }
+
+    #[test]
+    fn capped_read_keeps_multi_byte_utf8_at_the_boundary_whole() {
+        let cap = 8;
+        // "é" is two bytes: 7 ASCII + é is 9 bytes, over the cap.
+        assert_eq!(
+            read_capped(std::io::Cursor::new("1234567é".as_bytes().to_vec()), cap).unwrap(),
+            CappedText::TooLarge
+        );
+        // 6 ASCII + é is exactly 8 bytes and decodes intact.
+        assert_eq!(
+            read_capped(std::io::Cursor::new("123456é".as_bytes().to_vec()), cap).unwrap(),
+            CappedText::Text("123456é".into())
+        );
+    }
+
+    #[test]
+    fn capped_read_never_drains_past_the_cap() {
+        // cap+1 bytes exist and then the reader errors: the oversized answer
+        // must be decided on that one extra byte, not by reading to EOF.
+        assert_eq!(read_capped(CapTripwire(9), 8).unwrap(), CappedText::TooLarge);
+    }
+
+    #[test]
+    fn capped_read_propagates_io_errors() {
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+        }
+        assert!(read_capped(Broken, 8).is_err());
     }
 
     #[test]

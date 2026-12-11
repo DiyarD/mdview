@@ -116,25 +116,33 @@ fn main() {
 }
 
 fn launch_mdview() {
+    // The helper sits next to the main binary it launches.
+    #[cfg(target_os = "windows")]
+    const MDVIEW_EXE: &str = "mdview.exe";
+    #[cfg(not(target_os = "windows"))]
+    const MDVIEW_EXE: &str = "mdview";
     let mut cmd = match std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("mdview.exe")))
+        .and_then(|p| p.parent().map(|d| d.join(MDVIEW_EXE)))
         .filter(|c| c.exists())
     {
         Some(path) => Command::new(path),
-        None => Command::new("mdview.exe"), // PATH fallback
+        None => Command::new(MDVIEW_EXE), // PATH fallback
     };
-    // We own the hotkey press, so lend mdview our foreground rights:
-    // its window opens ACTIVE, and the first click lands on the button
-    // instead of merely activating the window ("press twice" bug).
-    #[cfg(target_os = "windows")]
-    if let Ok(child) = cmd.spawn() {
-        unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
+    match cmd.spawn() {
+        Ok(child) => {
+            // We own the hotkey press, so lend mdview our foreground rights:
+            // its window opens ACTIVE, and the first click lands on the button
+            // instead of merely activating the window ("press twice" bug).
+            #[cfg(target_os = "windows")]
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id());
+            }
+            #[cfg(not(target_os = "windows"))]
+            drop(child);
         }
+        Err(e) => eprintln!("mdview-tray: could not launch {MDVIEW_EXE}: {e}"),
     }
-    #[cfg(not(target_os = "windows"))]
-    drop(cmd.spawn());
 }
 
 /// Tray glyph: same M mark as the main window, on accent blue so the two
