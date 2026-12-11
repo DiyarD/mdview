@@ -10827,6 +10827,12 @@ impl Tabs {
         Ok(())
     }
 
+    /// Open a path into the active tab (a paste on an empty tab replaces it,
+    /// the page's rule) - the file's directory becomes its media base.
+    pub fn open_path_into_active(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.tabs[self.active].open_path(path)
+    }
+
     pub fn active(&self) -> usize {
         self.active
     }
@@ -11856,6 +11862,20 @@ fn apply_pasted_text(view: &mut Tabs, text: &str) {
     if view.cell.is_some() || view.source_view.is_some() {
         view.cell_insert(text);
         return;
+    }
+    // A pasted path opens the file it names: the document is stored under
+    // the file itself, so two docs from one folder never collide on it.
+    let path = text.trim();
+    if !path.is_empty() && !path.contains(['\n', '\r']) {
+        let p = std::path::Path::new(path);
+        if p.is_file() {
+            if view.document.blocks.is_empty() {
+                let _ = view.open_path_into_active(p);
+            } else {
+                let _ = view.open_path(p);
+            }
+            return;
+        }
     }
     if view.document.blocks.is_empty() {
         view.set_document(text, "pasted".to_string());

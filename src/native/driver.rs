@@ -485,6 +485,28 @@ mod checks {
     }
 
     #[test]
+    fn a_pasted_path_opens_the_file_and_saves_under_it() {
+        let dir = std::env::temp_dir().join("mdview-driver-paste");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("alpha.md");
+        std::fs::write(&file, "# From disk\n\nfrom disk").expect("write");
+        let mut d = Driver::new("");
+        d.store = Some(crate::db::Store::open_in_memory().expect("store"));
+        d.clipboard = file.to_string_lossy().into_owned();
+        assert_eq!(d.shortcut('v'), KeyAction::Paste);
+        assert!(d.tabs.text.contains("from disk"));
+        assert_eq!(d.tabs.source_info().0, "file");
+        assert_eq!(d.tabs.source_info().1, file.to_string_lossy());
+        assert_eq!(d.shortcut('s'), KeyAction::Save);
+        let rows = d.store.as_ref().unwrap().recent(8).unwrap();
+        assert_eq!(rows.len(), 1);
+        let doc = d.store.as_ref().unwrap().open_document(rows[0].id).unwrap().unwrap();
+        assert_eq!(doc.source_kind, "file");
+        assert_eq!(doc.source_ref, file.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn export_and_open_leave_the_view_untouched() {
         let mut d = Driver::new("one\n");
         assert_eq!(d.shortcut('p'), KeyAction::ExportPdf);
