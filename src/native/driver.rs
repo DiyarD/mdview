@@ -248,6 +248,29 @@ impl Driver {
         true
     }
 
+    /// Click a top-level block by span index (edit mode must be on). The
+    /// document is laid out first so the block's rect is real, and the click
+    /// goes through the same `edit_click` the window's mouse handler calls.
+    pub fn click_block(&mut self, span: usize) -> bool {
+        self.tabs.layout();
+        let Some(block) = self
+            .tabs
+            .laid
+            .as_ref()
+            .and_then(|l| l.blocks.iter().find(|b| b.index == span).cloned())
+        else {
+            return false;
+        };
+        let x = self.width as f32 / 2.0;
+        let y = (block.y0 + block.y1) / 2.0 - self.tabs.scroll;
+        self.tabs.edit_click(x, y)
+    }
+
+    /// The open cell's draft, if any.
+    pub fn cell_text(&self) -> Option<String> {
+        self.tabs.cell.as_ref().map(|c| c.draft.clone())
+    }
+
     /// Click the propose button under the selection (painting first for its
     /// rect). The chrome click handler mirrors the window's.
     pub fn click_propose(&mut self) -> AnnChromeHit {
@@ -591,5 +614,124 @@ mod checks {
         let shift_ctrl = ModifiersState::CONTROL | ModifiersState::SHIFT;
         d.press(KeyCode::KeyA, Key::Character("A"), shift_ctrl);
         assert!(!d.tabs.annotation_panel);
+    }
+
+    #[test]
+    fn edit_mode_opens_a_cell_types_and_commits() {
+        let mut d = Driver::new("# Edit me\n\nfirst body\n\nsecond body\n");
+        d.store = Some(crate::db::Store::open_in_memory().expect("store"));
+        let doc_id = d
+            .store
+            .as_ref()
+            .unwrap()
+            .save(None, "doc", "# Edit me\n\nfirst body\n\nsecond body\n", "", "paste", "")
+            .expect("save")
+            .id;
+        d.tabs.saved_id = Some(doc_id);
+        // Ctrl+E enables edit mode.
+        assert_eq!(d.shortcut('e'), KeyAction::Redraw);
+        assert!(d.tabs.edit_mode);
+        // A click on the heading opens its raw source.
+        assert!(d.click_block(0));
+        assert_eq!(d.cell_text().as_deref(), Some("# Edit me\n"));
+        // Typing lands in the cell at the caret.
+        d.press(KeyCode::End, Key::End, ModifiersState::empty());
+        d.type_text(" (edited)");
+        assert_eq!(d.cell_text().as_deref(), Some("# Edit me (edited)\n"));
+        // Ctrl+Enter applies, closes the cell and saves the document.
+        assert_eq!(
+            d.press(KeyCode::Enter, Key::Enter, ModifiersState::CONTROL),
+            KeyAction::Save
+        );
+        assert!(d.tabs.cell.is_none());
+        assert!(d.tabs.text.contains("# Edit me (edited)"));
+        let row = d.store.as_ref().unwrap().open_document(doc_id).unwrap().unwrap();
+        assert!(row.text.contains("# Edit me (edited)"));
+        // Ctrl+E leaves edit mode.
+        d.shortcut('e');
+        assert!(!d.tabs.edit_mode);
+    }
+
+    #[test]
+    fn edit_cells_advance_insert_delete_and_undo() {
+        let mut d = Driver::new("# Edit me\n\nfirst body\n\nsecond body\n");
+        d.shortcut('e');
+        assert!(d.click_block(0));
+        // Shift+Enter commits and moves to the next block.
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::SHIFT);
+        assert_eq!(d.cell_text().as_deref(), Some("first body\n"));
+        // Alt+Enter opens a new-paragraph cell after it.
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::ALT);
+        assert!(d.tabs.cell.as_ref().unwrap().is_insert);
+        d.type_text("inserted para");
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::SHIFT);
+        assert!(d.tabs.text.contains("inserted para"));
+        assert_eq!(d.tabs.document.spans.len(), 4);
+        // Shift+Enter advanced into the inserted block; close it first.
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::CONTROL);
+        assert!(d.tabs.cell.is_none());
+        // Ctrl+Z outside the cell undoes the committed edits, Ctrl+Y redoes.
+        d.shortcut('z');
+        assert!(!d.tabs.text.contains("inserted para"));
+        d.shortcut('y');
+        assert!(d.tabs.text.contains("inserted para"));
+        // Ctrl+A + Backspace empties a cell; committing it deletes the block.
+        assert!(d.click_block(2));
+        assert_eq!(d.cell_text().as_deref(), Some("inserted para\n"));
+        d.shortcut('a');
+        d.press(KeyCode::Backspace, Key::Backspace, ModifiersState::empty());
+        assert_eq!(d.cell_text().as_deref(), Some(""));
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::CONTROL);
+        assert_eq!(d.tabs.document.spans.len(), 3);
+        // Undo restores the deleted block.
+        d.shortcut('z');
+        assert_eq!(d.tabs.document.spans.len(), 4);
+        assert!(d.tabs.text.contains("inserted para"));
+    }
+
+    #[test]
+    fn opening_a_cell_pushes_later_blocks_down_and_closing_restores_them() {
+        let mut d = Driver::new("# one\n\nbody two\n");
+        d.shortcut('e');
+        d.tabs.layout();
+        let tops = |d: &Driver| -> Vec<(usize, f32)> {
+            d.tabs
+                .laid
+                .as_ref()
+                .unwrap()
+                .blocks
+                .iter()
+                .map(|b| (b.index, b.y0))
+                .collect()
+        };
+        let before = tops(&d);
+        assert_eq!(before.len(), 2);
+        assert!(d.click_block(0));
+        let during = tops(&d);
+        // The edited block stays; everything after it moves down by the
+        // cell's extra height (never up: the card covers the block).
+        assert_eq!(during[0], before[0]);
+        assert!(during[1].1 > before[1].1);
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::CONTROL);
+        assert_eq!(tops(&d), before);
+    }
+
+    #[test]
+    fn cell_edits_keep_crlf_and_paste_at_the_caret() {
+        let mut d = Driver::new("# CRLF doc\r\n\r\nbody\r\n");
+        d.shortcut('e');
+        assert!(d.click_block(1));
+        d.press(KeyCode::End, Key::End, ModifiersState::empty());
+        d.type_text("!");
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::CONTROL);
+        assert_eq!(d.tabs.text, "# CRLF doc\r\n\r\nbody!\r\n");
+        // A paste inside a cell inserts at the caret and never replaces the tab.
+        assert!(d.click_block(0));
+        let before = d.tabs.text.clone();
+        d.clipboard = "PASTE".into();
+        assert_eq!(d.shortcut('v'), KeyAction::Paste);
+        assert!(d.cell_text().unwrap().contains("PASTE"));
+        assert_eq!(d.tabs.text, before);
+        assert_eq!(d.tabs.len(), 1);
     }
 }

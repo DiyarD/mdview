@@ -5860,6 +5860,17 @@ pub struct NativeView {
     pub badge_rect: Option<tiny_skia::Rect>,
     pub annotation_panel: bool,
     pub panel_hits: Vec<(tiny_skia::Rect, usize)>,
+    /// Edit mode (Ctrl+E) and the open block cell, if any.
+    pub edit_mode: bool,
+    pub cell: Option<EditCell>,
+    /// Source patches for document-level undo/redo of committed edits.
+    undo: Vec<Patch>,
+    redo: Vec<Patch>,
+    /// The vertical shift the open cell currently applies to the layout
+    /// (items after the edited block moved down by the cell's extra height).
+    cell_shift: f32,
+    /// The layout generation the shift was applied to.
+    cell_shift_gen: u64,
     cache: GlyphCache,
 }
 
@@ -5887,6 +5898,911 @@ pub struct HomeRow {
     /// Painted hit rects from the last paint (the row and its delete ×).
     pub rect: Option<tiny_skia::Rect>,
     pub delete_rect: Option<tiny_skia::Rect>,
+}
+
+/// One editable block cell (the page's editor cell): the top-level block
+/// being edited and its source draft with the caret.
+#[derive(Clone, Debug)]
+pub struct EditCell {
+    /// The top-level span being edited (see `Document::spans`).
+    pub span: usize,
+    pub draft: String,
+    /// Caret position in chars.
+    pub caret: usize,
+    /// A virtual "new paragraph" cell: the draft is inserted after `span`.
+    pub is_insert: bool,
+    /// Ctrl+A selected everything: the next edit replaces the draft.
+    pub select_all: bool,
+    /// The draft differs from the block's source (or is a non-blank insert).
+    /// The cell's own undo/redo history: (draft, caret) snapshots.
+    history: Vec<(String, usize)>,
+    future: Vec<(String, usize)>,
+}
+
+/// One document-level edit, the undo/redo unit: a splice of `removed` for
+/// `inserted` at a byte offset. Both directions apply the same shape, so
+/// there is no asymmetry to get wrong.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Patch {
+    pub offset: usize,
+    pub removed: String,
+    pub inserted: String,
+}
+
+/// Why a cell is being committed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CellReason {
+    /// Ctrl+Enter: apply and close.
+    Apply,
+    /// Shift+Enter: apply and open the next block.
+    Next,
+    /// Alt+Enter: apply and open a new-paragraph cell below.
+    Insert,
+    /// Ctrl+S: apply but keep the cell open.
+    Stay,
+}
+
+/// Cell geometry, logical px: the bar above the source text and the padding
+/// around it.
+const CELL_BAR: f32 = 24.0;
+const CELL_PAD: f32 = 8.0;
+/// Cell source font size, logical px (the page's editor theme: 13px).
+const CELL_FONT: f32 = 13.0;
+/// Document-level undo cap (the page's `DOC_UNDO_MAX`).
+const DOC_UNDO_MAX: usize = 200;
+/// The cell's own undo history cap.
+const CELL_UNDO_MAX: usize = 200;
+
+/// Line start byte offsets of `text` (the page's `mdLineStarts`).
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(i + 1);
+        }
+    }
+    starts
+}
+
+/// The document's line separator: CRLF if present, CR-only if that is all
+/// there is, else LF. An edit never silently rewrites a document's endings.
+fn line_sep(text: &str) -> &'static str {
+    if text.contains("\r\n") {
+        "\r\n"
+    } else if text.contains('\r') {
+        "\r"
+    } else {
+        "\n"
+    }
+}
+
+impl NativeView {
+    /// Byte offset of char `chars` in `s` (the end for an over-long index).
+    fn byte_of_char(s: &str, chars: usize) -> usize {
+        s.char_indices().nth(chars).map_or(s.len(), |(i, _)| i)
+    }
+
+    /// The source range of top-level span `span` (line span -> byte range).
+    pub fn span_range(&self, span: usize) -> Option<std::ops::Range<usize>> {
+        let sp = self.document.spans.get(span)?;
+        let starts = line_starts(&self.text);
+        let start = *starts.get(sp.start_line)?;
+        let end = starts.get(sp.end_line).copied().unwrap_or(self.text.len());
+        (start <= end && end <= self.text.len()).then_some(start..end)
+    }
+
+    /// Turn edit mode on or off. Turning it on closes the annotation palette
+    /// (one interaction mode at a time); turning it off commits the open cell.
+    pub fn set_edit_mode(&mut self, on: bool) {
+        if on {
+            self.annotation_editor = None;
+            self.edit_mode = true;
+        } else {
+            self.commit_cell(CellReason::Apply);
+            self.edit_mode = false;
+        }
+    }
+
+    /// Open span `span`'s source in a cell. False outside edit mode, with a
+    /// cell already open, or for a span with no source range.
+    pub fn open_cell(&mut self, span: usize) -> bool {
+        if !self.edit_mode || self.cell.is_some() {
+            return false;
+        }
+        let Some(range) = self.span_range(span) else { return false };
+        self.cell = Some(EditCell {
+            span,
+            draft: self.text[range].to_string(),
+            caret: 0,
+            is_insert: false,
+            select_all: false,
+            history: Vec::new(),
+            future: Vec::new(),
+        });
+        self.refresh_cell_shift();
+        true
+    }
+
+    /// Open a virtual "new paragraph" cell after span `after` (at EOF when
+    /// that span does not exist).
+    pub fn open_insert_cell(&mut self, after: usize) -> bool {
+        if !self.edit_mode || self.cell.is_some() {
+            return false;
+        }
+        self.cell = Some(EditCell {
+            span: after,
+            draft: String::new(),
+            caret: 0,
+            is_insert: true,
+            select_all: false,
+            history: Vec::new(),
+            future: Vec::new(),
+        });
+        self.refresh_cell_shift();
+        true
+    }
+
+    /// Where the insert cell splices: the end of span `after`'s source.
+    fn insert_at(&self, after: usize) -> usize {
+        self.span_range(after).map_or(self.text.len(), |r| r.end)
+    }
+
+    /// Keep the cell's undo history: one snapshot per edit.
+    fn cell_push_history(&mut self) {
+        let Some(c) = &mut self.cell else { return };
+        c.history.push((c.draft.clone(), c.caret));
+        if c.history.len() > CELL_UNDO_MAX {
+            c.history.remove(0);
+        }
+        c.future.clear();
+    }
+
+    /// Insert `text` at the caret (replacing a select-all first).
+    pub fn cell_insert(&mut self, text: &str) {
+        if self.cell.is_none() {
+            return;
+        }
+        self.cell_push_history();
+        {
+            let c = self.cell.as_mut().unwrap();
+            if c.select_all {
+                c.draft.clear();
+                c.caret = 0;
+                c.select_all = false;
+            }
+            let at = Self::byte_of_char(&c.draft, c.caret);
+            c.draft.insert_str(at, text);
+            c.caret += text.chars().count();
+        }
+        self.refresh_cell_shift();
+    }
+
+    fn cell_backspace(&mut self) {
+        let Some(c) = &self.cell else { return };
+        if !c.select_all && c.caret == 0 {
+            return;
+        }
+        self.cell_push_history();
+        {
+            let c = self.cell.as_mut().unwrap();
+            if c.select_all {
+                c.draft.clear();
+                c.caret = 0;
+                c.select_all = false;
+            } else {
+                let start = Self::byte_of_char(&c.draft, c.caret - 1);
+                let end = Self::byte_of_char(&c.draft, c.caret);
+                c.draft.replace_range(start..end, "");
+                c.caret -= 1;
+            }
+        }
+        self.refresh_cell_shift();
+    }
+
+    fn cell_delete(&mut self) {
+        let Some(c) = &self.cell else { return };
+        if c.select_all {
+            self.cell_backspace();
+            return;
+        }
+        let len = c.draft.chars().count();
+        if c.caret >= len {
+            return;
+        }
+        self.cell_push_history();
+        {
+            let c = self.cell.as_mut().unwrap();
+            let start = Self::byte_of_char(&c.draft, c.caret);
+            let end = Self::byte_of_char(&c.draft, c.caret + 1);
+            c.draft.replace_range(start..end, "");
+        }
+        self.refresh_cell_shift();
+    }
+
+    fn cell_caret(&mut self, delta: i32) {
+        let Some(c) = &mut self.cell else { return };
+        let len = c.draft.chars().count();
+        let next = (c.caret as i32 + delta).clamp(0, len as i32) as usize;
+        c.caret = next;
+        c.select_all = false;
+    }
+
+    /// Up/down: move to the same column on the previous/next logical line.
+    fn cell_line(&mut self, dir: i32) {
+        let Some(c) = &self.cell else { return };
+        let chars: Vec<char> = c.draft.chars().collect();
+        let caret = c.caret.min(chars.len());
+        let line_start = chars[..caret]
+            .iter()
+            .rposition(|&ch| ch == '\n')
+            .map_or(0, |i| i + 1);
+        let col = caret - line_start;
+        let target = if dir < 0 {
+            if line_start == 0 {
+                0
+            } else {
+                let prev_start = chars[..line_start - 1]
+                    .iter()
+                    .rposition(|&ch| ch == '\n')
+                    .map_or(0, |i| i + 1);
+                prev_start + col.min(line_start - 1 - prev_start)
+            }
+        } else {
+            let Some(nl) = chars[caret..].iter().position(|&ch| ch == '\n') else {
+                return;
+            };
+            let next_start = caret + nl + 1;
+            let next_end = chars[next_start..]
+                .iter()
+                .position(|&ch| ch == '\n')
+                .map_or(chars.len(), |i| next_start + i);
+            next_start + col.min(next_end - next_start)
+        };
+        let c = self.cell.as_mut().unwrap();
+        c.caret = target;
+        c.select_all = false;
+    }
+
+    /// Home/end: the logical line's bounds (Ctrl: the whole draft's).
+    fn cell_home_end(&mut self, end: bool, whole: bool) {
+        let Some(c) = &self.cell else { return };
+        let chars: Vec<char> = c.draft.chars().collect();
+        let caret = c.caret.min(chars.len());
+        let target = if whole {
+            if end { chars.len() } else { 0 }
+        } else if end {
+            // The logical line's end, before a CRLF's CR (the page's editor
+            // treats CRLF as one line break).
+            let line_end = chars[caret..]
+                .iter()
+                .position(|&ch| ch == '\n')
+                .map_or(chars.len(), |i| caret + i);
+            if line_end > caret && chars[line_end - 1] == '\r' {
+                line_end - 1
+            } else {
+                line_end
+            }
+        } else {
+            chars[..caret]
+                .iter()
+                .rposition(|&ch| ch == '\n')
+                .map_or(0, |i| i + 1)
+        };
+        let c = self.cell.as_mut().unwrap();
+        c.caret = target;
+        c.select_all = false;
+    }
+
+    fn cell_undo(&mut self) {
+        let Some(c) = &mut self.cell else { return };
+        let Some((draft, caret)) = c.history.pop() else { return };
+        c.future.push((c.draft.clone(), c.caret));
+        c.draft = draft;
+        c.caret = caret;
+        c.select_all = false;
+        self.refresh_cell_shift();
+    }
+
+    fn cell_redo(&mut self) {
+        let Some(c) = &mut self.cell else { return };
+        let Some((draft, caret)) = c.future.pop() else { return };
+        c.history.push((c.draft.clone(), c.caret));
+        c.draft = draft;
+        c.caret = caret;
+        c.select_all = false;
+        self.refresh_cell_shift();
+    }
+
+    /// One patch step: push it (capped) and drop the redo branch.
+    fn push_patch(&mut self, p: Patch) {
+        self.undo.push(p);
+        if self.undo.len() > DOC_UNDO_MAX {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// Undo the last committed edit. Refuses (like the page) when the
+    /// document drifted since the patch: never guess.
+    pub fn doc_undo(&mut self) -> bool {
+        let Some(p) = self.undo.pop() else { return false };
+        if self.text.get(p.offset..p.offset + p.inserted.len()) != Some(p.inserted.as_str()) {
+            self.undo.push(p);
+            return false;
+        }
+        let text = format!(
+            "{}{}{}",
+            &self.text[..p.offset],
+            p.removed,
+            &self.text[p.offset + p.inserted.len()..]
+        );
+        self.redo.push(p);
+        self.revert_cell_shift();
+        self.cell = None;
+        self.replace_source(&text);
+        true
+    }
+
+    /// Redo the last undone edit, refusing on drift.
+    pub fn doc_redo(&mut self) -> bool {
+        let Some(p) = self.redo.pop() else { return false };
+        if self.text.get(p.offset..p.offset + p.removed.len()) != Some(p.removed.as_str()) {
+            self.redo.push(p);
+            return false;
+        }
+        let text = format!(
+            "{}{}{}",
+            &self.text[..p.offset],
+            p.inserted,
+            &self.text[p.offset + p.removed.len()..]
+        );
+        self.undo.push(p);
+        self.revert_cell_shift();
+        self.cell = None;
+        self.replace_source(&text);
+        true
+    }
+
+    /// Commit the open cell: splice its draft into the source (recording one
+    /// undo patch), then close it - reopening the next block or an insert cell
+    /// for Shift+Enter / Alt+Enter. Returns whether the document changed.
+    pub fn commit_cell(&mut self, reason: CellReason) -> bool {
+        let Some(cell) = self.cell.clone() else { return false };
+        let sep = line_sep(&self.text);
+        let mut changed = false;
+        let keep = if cell.is_insert { !cell.draft.trim().is_empty() } else { true };
+        if keep {
+            let patch = if cell.is_insert {
+                let at = self.insert_at(cell.span);
+                let body = cell.draft.trim_matches(['\r', '\n']);
+                let before = &self.text[..at];
+                let lead: String = if before.is_empty()
+                    || before.ends_with(&format!("{sep}{sep}"))
+                {
+                    String::new()
+                } else if before.ends_with(sep) {
+                    // One separator already ends the line: the paragraph
+                    // follows it directly.
+                    sep.to_string()
+                } else {
+                    // A new paragraph at EOF must start its own paragraph:
+                    // a single separator after a block without a trailing
+                    // newline is a soft break.
+                    format!("{sep}{sep}")
+                };
+                Patch {
+                    offset: at,
+                    removed: String::new(),
+                    inserted: format!("{lead}{body}{sep}"),
+                }
+            } else {
+                match self.span_range(cell.span) {
+                    Some(range) => Patch {
+                        offset: range.start,
+                        removed: self.text[range].to_string(),
+                        inserted: cell.draft.clone(),
+                    },
+                    None => Patch {
+                        offset: 0,
+                        removed: String::new(),
+                        inserted: String::new(),
+                    },
+                }
+            };
+            changed = patch.removed != patch.inserted;
+            if changed {
+                self.revert_cell_shift();
+                let text = format!(
+                    "{}{}{}",
+                    &self.text[..patch.offset],
+                    patch.inserted,
+                    &self.text[patch.offset + patch.removed.len()..]
+                );
+                self.push_patch(patch);
+                self.replace_source(&text);
+                if reason == CellReason::Stay {
+                    // It is a real block now: a second Ctrl+S must edit it,
+                    // not duplicate it. The caret survives.
+                    let caret = cell.caret;
+                    self.cell = None;
+                    if self.open_cell(cell.span) {
+                        if let Some(c) = &mut self.cell {
+                            c.caret = caret.min(c.draft.chars().count());
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        self.revert_cell_shift();
+        self.cell = None;
+        match reason {
+            CellReason::Next => {
+                self.open_cell(cell.span + 1);
+            }
+            CellReason::Insert => {
+                self.open_insert_cell(cell.span);
+            }
+            _ => {}
+        }
+        changed
+    }
+
+    /// One key for the open cell. Returns Ignored only for chords the window
+    /// shortcuts should still see (Ctrl+E is handled before the cell).
+    fn cell_key(
+        &mut self,
+        key: &tao::keyboard::Key<'_>,
+        physical: tao::keyboard::KeyCode,
+        modifiers: tao::keyboard::ModifiersState,
+    ) -> KeyAction {
+        use tao::keyboard::{Key, KeyCode};
+        let ctrl = (modifiers.control_key() || modifiers.super_key()) && !modifiers.alt_key();
+        if modifiers.shift_key() && matches!(key, Key::Enter) {
+            return if self.commit_cell(CellReason::Next) { KeyAction::Save } else { KeyAction::Redraw };
+        }
+        if modifiers.alt_key() && matches!(key, Key::Enter) {
+            return if self.commit_cell(CellReason::Insert) { KeyAction::Save } else { KeyAction::Redraw };
+        }
+        if ctrl && matches!(key, Key::Enter) {
+            return if self.commit_cell(CellReason::Apply) { KeyAction::Save } else { KeyAction::Redraw };
+        }
+        if ctrl {
+            match key {
+                Key::Character(c) if c.eq_ignore_ascii_case("a") => {
+                    if let Some(cell) = &mut self.cell {
+                        cell.select_all = true;
+                    }
+                    return KeyAction::Redraw;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("v") => return KeyAction::Paste,
+                Key::Character(c) if c.eq_ignore_ascii_case("s") => {
+                    return if self.commit_cell(CellReason::Stay) { KeyAction::Save } else { KeyAction::Redraw };
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("z") && !modifiers.shift_key() => {
+                    self.cell_undo();
+                    return KeyAction::Redraw;
+                }
+                Key::Character(c)
+                    if c.eq_ignore_ascii_case("y")
+                        || (modifiers.shift_key() && c.eq_ignore_ascii_case("z")) =>
+                {
+                    self.cell_redo();
+                    return KeyAction::Redraw;
+                }
+                _ => return KeyAction::Ignored,
+            }
+        }
+        match physical {
+            KeyCode::Escape => {
+                // Leaving the cell commits it (the page's blur path).
+                return if self.commit_cell(CellReason::Apply) { KeyAction::Save } else { KeyAction::Redraw };
+            }
+            KeyCode::Backspace => self.cell_backspace(),
+            KeyCode::Delete => self.cell_delete(),
+            KeyCode::ArrowLeft => self.cell_caret(-1),
+            KeyCode::ArrowRight => self.cell_caret(1),
+            KeyCode::ArrowUp => self.cell_line(-1),
+            KeyCode::ArrowDown => self.cell_line(1),
+            KeyCode::Home => self.cell_home_end(false, ctrl),
+            KeyCode::End => self.cell_home_end(true, ctrl),
+            KeyCode::Enter => self.cell_insert("\n"),
+            KeyCode::Tab => self.cell_insert("    "),
+            _ => {
+                if let Key::Character(c) = key {
+                    self.cell_insert(c);
+                }
+            }
+        }
+        KeyAction::Redraw
+    }
+
+    /* ------------------------- cell geometry ------------------------- */
+
+    /// (font size, line height) of the cell source text, physical px.
+    fn cell_metrics(&mut self) -> (f32, f32) {
+        let size = CELL_FONT * self.scale;
+        let brush = color(self.theme.fg);
+        let h = self.engine.text_layout("M", 1.0e6, size, MONO, brush, &[], 1.4).height();
+        (size, h.max(size))
+    }
+
+    /// The page column's left edge and width (mirrors `layout`).
+    fn page_column(&self) -> (f32, f32) {
+        let s = self.scale;
+        let page = (PAGE_MAX_WIDTH * s).min(self.width as f32);
+        let pad_x = PAGE_PAD_X * s;
+        let center = ((self.width as f32 - page) / 2.0).max(0.0);
+        (center + pad_x, (page - pad_x * 2.0).max(80.0 * s))
+    }
+
+    fn cell_text_width(&self) -> f32 {
+        (self.page_column().1 - 2.0 * CELL_PAD * self.scale).max(40.0)
+    }
+
+    /// The draft's visual (wrapped) lines: char range in the draft and the
+    /// segment text, one entry per painted line.
+    fn cell_visual_lines(&mut self) -> Vec<(std::ops::Range<usize>, String)> {
+        let wrap = self.cell_text_width();
+        let size = CELL_FONT * self.scale;
+        let brush = color(self.theme.fg);
+        let Some(draft) = self.cell.as_ref().map(|c| c.draft.clone()) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut base = 0usize;
+        for line in draft.split('\n') {
+            // A CRLF's CR belongs to the line break, not the text: it is not
+            // painted (and the caret clamps to the line end).
+            let clean = line.strip_suffix('\r').unwrap_or(line);
+            let layout = self.engine.text_layout(clean, wrap, size, MONO, brush, &[], 1.4);
+            let mut any = false;
+            for l in layout.lines() {
+                let r = l.text_range();
+                let start = base + clean[..r.start].chars().count();
+                let end = base + clean[..r.end].chars().count();
+                out.push((start..end, clean[r.start..r.end].to_string()));
+                any = true;
+            }
+            if !any {
+                out.push((base..base, String::new()));
+            }
+            base += line.chars().count() + 1;
+        }
+        out
+    }
+
+    fn cell_height(&mut self) -> f32 {
+        let s = self.scale;
+        let lines = self.cell_visual_lines().len().max(1);
+        let (_, lh) = self.cell_metrics();
+        CELL_BAR * s + CELL_PAD * s + lines as f32 * lh + CELL_PAD * s
+    }
+
+    /// The cell's top edge and the height of the block it covers (content y).
+    fn cell_anchor(&self, cell: &EditCell) -> Option<(f32, f32)> {
+        let laid = self.laid.as_ref()?;
+        let block = laid.blocks.iter().find(|b| b.index == cell.span)?;
+        if cell.is_insert {
+            Some((block.y1 + 4.0 * self.scale, 0.0))
+        } else {
+            Some((block.y0, block.y1 - block.y0))
+        }
+    }
+
+    /// The card's height and the height of the block it covers: the source
+    /// editor's height, never less than the block (the rendered block must be
+    /// fully hidden while its cell is open).
+    fn cell_card_height(&mut self, cell: &EditCell) -> Option<(f32, f32)> {
+        let h = self.cell_height();
+        let (_, block_h) = self.cell_anchor(cell)?;
+        Some((h.max(block_h), block_h))
+    }
+
+    /// The cell card in content coordinates (before scrolling).
+    fn cell_rect(&mut self) -> Option<tiny_skia::Rect> {
+        let cell = self.cell.clone()?;
+        let (h, _) = self.cell_card_height(&cell)?;
+        let (x, w) = self.page_column();
+        let (y, _) = self.cell_anchor(&cell)?;
+        tiny_skia::Rect::from_xywh(x, y, w, h)
+    }
+
+    /// Translate every layout item and block after `after_block` down by
+    /// `delta`. Attribution is by block membership (the last block starting at
+    /// or above an item), never a raw y cut: boundary items cannot leak.
+    fn shift_layout(&mut self, after_block: usize, delta: f32) {
+        if delta.abs() < 0.01 {
+            return;
+        }
+        let Some(laid) = &mut self.laid else { return };
+        let starts: Vec<f32> = laid.blocks.iter().map(|b| b.y0).collect();
+        let block_of = |y: f32| -> Option<usize> {
+            let k = starts.partition_point(|&y0| y0 <= y + 0.01);
+            (k > 0).then_some(k - 1)
+        };
+        for item in &mut laid.items {
+            match item {
+                Placed::Text(t) if block_of(t.y).is_some_and(|b| b > after_block) => t.y += delta,
+                Placed::Rect(r) if block_of(r.y).is_some_and(|b| b > after_block) => r.y += delta,
+                Placed::Image(i) if block_of(i.y).is_some_and(|b| b > after_block) => i.y += delta,
+                Placed::IndexOnly(i) if block_of(i.y).is_some_and(|b| b > after_block) => {
+                    i.y += delta;
+                }
+                Placed::Line(l) if block_of(l.y1).is_some_and(|b| b > after_block) => {
+                    l.y1 += delta;
+                    l.y2 += delta;
+                }
+                _ => {}
+            }
+        }
+        for b in &mut laid.blocks {
+            if b.index > after_block {
+                b.y0 += delta;
+                b.y1 += delta;
+            }
+        }
+        laid.height += delta;
+        self.content_height = (self.content_height + delta).max(0.0);
+    }
+
+    /// Undo the shift the open cell applied (only if the layout it was
+    /// applied to is still the cached one).
+    fn revert_cell_shift(&mut self) {
+        if self.cell_shift != 0.0 && self.laid_gen == self.cell_shift_gen {
+            if let Some(span) = self.cell.as_ref().map(|c| c.span) {
+                self.shift_layout(span, -self.cell_shift);
+            }
+        }
+        self.cell_shift = 0.0;
+    }
+
+    /// Recompute the vertical space the open cell occupies: undo the last
+    /// shift, measure the cell, apply the difference. The layout is only
+    /// translated, so closing the cell restores it exactly.
+    fn refresh_cell_shift(&mut self) {
+        self.revert_cell_shift();
+        self.layout();
+        let Some(cell) = self.cell.clone() else { return };
+        let Some((h, block_h)) = self.cell_card_height(&cell) else { return };
+        let delta = h - block_h;
+        self.shift_layout(cell.span, delta);
+        self.cell_shift = delta;
+        self.cell_shift_gen = self.laid_gen;
+        // The cell can grow past the window: keep it in view.
+        if let Some(card) = self.cell_rect() {
+            let window = self.height as f32;
+            let max = (self.content_height - window).max(0.0);
+            if card.bottom() > self.scroll + window {
+                self.scroll = (card.bottom() - window + 8.0 * self.scale).clamp(0.0, max);
+            } else if card.top() < self.scroll {
+                self.scroll = card.top().clamp(0.0, max);
+            }
+        }
+    }
+
+    /// The top-level block at content y (the nearest block in a margin).
+    pub fn block_at(&self, y: f32) -> Option<usize> {
+        let laid = self.laid.as_ref()?;
+        if let Some(b) = laid.blocks.iter().find(|b| y >= b.y0 && y < b.y1) {
+            return Some(b.index);
+        }
+        laid.blocks
+            .iter()
+            .min_by(|a, b| {
+                let da = (y - (a.y0 + a.y1) / 2.0).abs();
+                let db = (y - (b.y0 + b.y1) / 2.0).abs();
+                da.total_cmp(&db)
+            })
+            .map(|b| b.index)
+    }
+
+    /// A click in edit mode: place the cell caret, or commit the cell and
+    /// open the clicked block. False when there is no block to open.
+    pub fn edit_click(&mut self, x: f32, y: f32) -> bool {
+        if !self.edit_mode || self.home_active() {
+            return false;
+        }
+        let content_y = y + self.scroll;
+        if self.cell.is_some() {
+            if let Some(rect) = self.cell_rect() {
+                let inside = x >= rect.left()
+                    && x <= rect.right()
+                    && content_y >= rect.top()
+                    && content_y <= rect.bottom();
+                if inside {
+                    self.cell_place_caret(x, content_y);
+                    return true;
+                }
+            }
+            self.commit_cell(CellReason::Apply);
+        }
+        match self.block_at(content_y) {
+            Some(span) => self.open_cell(span),
+            None => false,
+        }
+    }
+
+    /// Put the caret at the nearest character boundary to (x, y).
+    fn cell_place_caret(&mut self, x: f32, y: f32) {
+        let Some(rect) = self.cell_rect() else { return };
+        let (col_x, _) = self.page_column();
+        let pad = CELL_PAD * self.scale;
+        let size = CELL_FONT * self.scale;
+        let (_, lh) = self.cell_metrics();
+        let lines = self.cell_visual_lines();
+        if lines.is_empty() {
+            return;
+        }
+        let text_top = rect.top() + CELL_BAR * self.scale + pad;
+        let i = (((y - text_top) / lh).floor().max(0.0) as usize).min(lines.len() - 1);
+        let (range, text) = lines[i].clone();
+        let target = x - (col_x + pad);
+        let brush = color(self.theme.fg);
+        let mut width = |n: usize| {
+            let prefix = &text[..Self::byte_of_char(&text, n)];
+            self.engine.text_layout(prefix, 1.0e6, size, MONO, brush, &[], 1.4).width()
+        };
+        // Monotone prefix widths: binary search the last boundary at or
+        // before the click, then pick the nearer of it and the next.
+        let total = text.chars().count();
+        let (mut lo, mut hi) = (0usize, total);
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            if width(mid) <= target {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let best = if lo < total && (width(lo + 1) - target).abs() < (width(lo) - target).abs() {
+            lo + 1
+        } else {
+            lo
+        };
+        if let Some(c) = &mut self.cell {
+            c.caret = range.start + best;
+            c.select_all = false;
+        }
+    }
+
+    /// The caret's (x, y) in paint coordinates.
+    fn cell_caret_point(
+        &mut self,
+        lines: &[(std::ops::Range<usize>, String)],
+        card: tiny_skia::Rect,
+    ) -> Option<(f32, f32)> {
+        let caret = self.cell.as_ref()?.caret;
+        let s = self.scale;
+        let (size, lh) = self.cell_metrics();
+        let mut i = lines.len().saturating_sub(1);
+        for (n, (range, _)) in lines.iter().enumerate() {
+            if caret >= range.start && caret <= range.end {
+                i = n;
+                break;
+            }
+        }
+        let (range, text) = &lines[i];
+        let local = caret.saturating_sub(range.start).min(text.chars().count());
+        let prefix = &text[..Self::byte_of_char(text, local)];
+        let brush = color(self.theme.fg);
+        let w = self.engine.text_layout(prefix, 1.0e6, size, MONO, brush, &[], 1.4).width();
+        let x = (card.x() + CELL_PAD * s + w).min(card.right() - 2.0 * s);
+        let y = card.y() + CELL_BAR * s + CELL_PAD * s + i as f32 * lh;
+        Some((x, y))
+    }
+
+    /// The block cell: bar, source text (wrapped) and caret, painted over
+    /// the block it edits (the block stays laid out underneath, covered).
+    fn paint_cell(&mut self, out: &mut Pixmap) {
+        let Some(card_content) = self.cell_rect() else { return };
+        let scroll = self.scroll;
+        let Some(card) = tiny_skia::Rect::from_xywh(
+            card_content.x(),
+            card_content.y() - scroll,
+            card_content.width(),
+            card_content.height(),
+        ) else {
+            return;
+        };
+        let s = self.scale;
+        let theme = self.theme;
+        let lines = self.cell_visual_lines();
+        let (_, lh) = self.cell_metrics();
+        // The card.
+        if let Some(path) = rounded_rect_path(card, 6.0 * s) {
+            let mut fill = Paint::default();
+            fill.set_color_rgba8(theme.card[0], theme.card[1], theme.card[2], 255);
+            out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+            let mut stroke = Paint::default();
+            stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+            let line = tiny_skia::Stroke { width: s, ..Default::default() };
+            out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+        }
+        // The bar: the block kind and the key hints.
+        if let Some(bar) = tiny_skia::Rect::from_xywh(card.x(), card.y(), card.width(), CELL_BAR * s) {
+            let mut fill = Paint::default();
+            fill.set_color_rgba8(theme.bg[0], theme.bg[1], theme.bg[2], 255);
+            out.fill_rect(bar, &fill, Transform::identity(), None);
+        }
+        let fg = color(theme.fg);
+        let quote = color(theme.quote);
+        let small = BODY * 0.65 * s;
+        let cell = self.cell.clone();
+        let Some(cell) = cell else { return };
+        let label = if cell.is_insert {
+            "new paragraph".to_string()
+        } else {
+            let kind = self.document.spans.get(cell.span).map(|sp| sp.kind).unwrap_or("block");
+            format!("{kind} · editing source")
+        };
+        let _ = self.paint_line(
+            out,
+            &label,
+            small,
+            SANS,
+            fg,
+            card.x() + 8.0 * s,
+            card.y() + 5.0 * s,
+            card.width() - 16.0 * s,
+        );
+        let hint = if cell.is_insert {
+            "Shift+Enter create · Ctrl+Enter apply & close"
+        } else {
+            "Shift+Enter next · Alt+Enter insert · Ctrl+Enter apply"
+        };
+        let hint_w = self.engine.text_layout(hint, 1.0e6, small, SANS, quote, &[], 1.4).width();
+        if hint_w + 16.0 * s < card.width() {
+            let _ = self.paint_line(
+                out,
+                hint,
+                small,
+                SANS,
+                quote,
+                card.x() + card.width() - hint_w - 8.0 * s,
+                card.y() + 5.0 * s,
+                hint_w + 2.0,
+            );
+        }
+        // The source text, one wrapped line at a time.
+        let text_x = card.x() + CELL_PAD * s;
+        let text_top = card.y() + CELL_BAR * s + CELL_PAD * s;
+        let size = CELL_FONT * s;
+        for (i, (_, text)) in lines.iter().enumerate() {
+            let _ = self.paint_line(
+                out,
+                text,
+                size,
+                MONO,
+                fg,
+                text_x,
+                text_top + i as f32 * lh,
+                card.width() - 2.0 * CELL_PAD * s,
+            );
+        }
+        // A select-all band behind the text, then the caret.
+        if cell.select_all {
+            if let Some(sel) = tiny_skia::Rect::from_xywh(
+                text_x,
+                text_top,
+                card.width() - 2.0 * CELL_PAD * s,
+                lines.len() as f32 * lh,
+            ) {
+                let mut paint = Paint::default();
+                let c = theme.selection_color();
+                paint.set_color_rgba8(c[0], c[1], c[2], c[3]);
+                out.fill_rect(sel, &paint, Transform::identity(), None);
+            }
+        }
+        if let Some((x, y)) = self.cell_caret_point(&lines, card) {
+            if let Some(caret) = tiny_skia::Rect::from_xywh(x, y, 1.5 * s, lh) {
+                let mut paint = Paint::default();
+                let accent = accent(theme);
+                paint.set_color_rgba8(accent[0], accent[1], accent[2], 255);
+                out.fill_rect(caret, &paint, Transform::identity(), None);
+            }
+        }
+    }
 }
 
 /// The empty tab's home screen: the welcome text, saved-document search and
@@ -6554,6 +7470,12 @@ impl NativeView {
             badge_rect: None,
             annotation_panel: false,
             panel_hits: Vec::new(),
+            edit_mode: false,
+            cell: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            cell_shift: 0.0,
+            cell_shift_gen: 0,
             cache: GlyphCache::new(),
         }
     }
@@ -6676,13 +7598,19 @@ impl NativeView {
     }
 
     pub fn set_document(&mut self, text: &str, name: String) {
-        self.text = text.to_string();
         self.source.clear();
         self.saved_id = None;
-        self.document = Document::parse(text);
-        self.toc_exits = if heading_count(&self.document.blocks) >= 2 { 2 } else { 0 };
         self.name = name;
         self.scroll = 0.0;
+        self.replace_source(text);
+    }
+
+    /// Re-parse the markdown source and invalidate everything derived from
+    /// the old text, keeping the tab's identity (name, origin, saved row).
+    fn replace_source(&mut self, text: &str) {
+        self.text = text.to_string();
+        self.document = Document::parse(text);
+        self.toc_exits = if heading_count(&self.document.blocks) >= 2 { 2 } else { 0 };
         self.selection = None;
         self.laid = None;
         // The find query survives a document change, but its matches point
@@ -7555,6 +8483,7 @@ impl NativeView {
             &self.annotations,
         );
         self.paint_scrollbar(pixmap);
+        self.paint_cell(pixmap);
         self.paint_annotation_chrome(pixmap);
         self.paint_annotation_editor(pixmap);
         self.paint_find_bar(pixmap);
@@ -7753,8 +8682,11 @@ impl NativeView {
         let label_size = BODY * 0.72 * s;
 
         // Propose: a small button under the end of a non-empty selection.
+        // Inert in edit mode: the cell owns the interaction there.
         self.propose_rect = None;
-        let selection = self.selection_range().filter(|r| r.end > r.start);
+        let selection = self
+            .selection_range()
+            .filter(|r| r.end > r.start && !self.edit_mode);
         if let (Some(range), None) = (selection, self.annotation_editor.as_ref()) {
             let point = match self.point_at_offset(range.end) {
                 Some(p) => Some(p),
@@ -8688,6 +9620,41 @@ impl Tabs {
         // Ctrl on Windows/Linux, Cmd on macOS. Match the logical key: on
         // AZERTY/Dvorak Ctrl+A is not the key labelled A physically.
         let ctrl = modifiers.control_key() || modifiers.super_key();
+        // Edit mode: Ctrl+E toggles it; a cell commits first. Ctrl+Shift+E
+        // is the page's whole-document source view (not ported): it does
+        // nothing rather than silently toggling edit mode underneath.
+        if ctrl && !modifiers.alt_key() {
+            if let Key::Character(c) = key {
+                if c.eq_ignore_ascii_case("e") && !modifiers.shift_key() {
+                    let on = !self.edit_mode;
+                    self.set_edit_mode(on);
+                    return KeyAction::Redraw;
+                }
+            }
+        }
+        // The edit cell owns every key while it is open (Ctrl+E above is the
+        // one exception: it leaves edit mode and commits the cell).
+        if self.cell.is_some() {
+            let action = self.cell_key(key, physical, modifiers);
+            if action != KeyAction::Ignored {
+                return action;
+            }
+        }
+        // Document-level undo/redo of committed edits, outside a cell.
+        if ctrl && !modifiers.alt_key() && self.edit_mode && self.cell.is_none() {
+            if let Key::Character(c) = key {
+                if c.eq_ignore_ascii_case("z") && !modifiers.shift_key() {
+                    self.doc_undo();
+                    return KeyAction::Redraw;
+                }
+                if c.eq_ignore_ascii_case("y")
+                    || (modifiers.shift_key() && c.eq_ignore_ascii_case("z"))
+                {
+                    self.doc_redo();
+                    return KeyAction::Redraw;
+                }
+            }
+        }
         if ctrl {
             match key {
                 Key::Character(c) if c.eq_ignore_ascii_case("a") && modifiers.shift_key() => {
@@ -8792,8 +9759,11 @@ impl Tabs {
             KeyCode::Home => self.scroll_top(),
             KeyCode::End => self.scroll_bottom(),
             KeyCode::Escape => {
-                // Escape clears a selection first, then exits.
-                if self.selection.is_some() {
+                // Edit mode exits first; then Escape clears a selection,
+                // then exits.
+                if self.edit_mode {
+                    self.set_edit_mode(false);
+                } else if self.selection.is_some() {
                     self.clear_selection();
                 } else {
                     return KeyAction::Exit;
@@ -9197,6 +10167,12 @@ fn spawn_remote_opens(
 /// The page's paste rule: an empty tab takes the text, a rendered document
 /// gets a new tab (a paste never replaces what is being read).
 fn apply_pasted_text(view: &mut Tabs, text: &str) {
+    // A paste inside an edit cell inserts at the caret: it never replaces
+    // the tab.
+    if view.cell.is_some() {
+        view.cell_insert(text);
+        return;
+    }
     if view.document.blocks.is_empty() {
         view.set_document(text, "pasted".to_string());
     } else {
@@ -9209,6 +10185,16 @@ fn apply_pasted_text(view: &mut Tabs, text: &str) {
 /// empty tab or opens a new one - the page's paste rule is that a paste never
 /// replaces a rendered document.
 fn paste_from_clipboard(view: &mut Tabs, window: &tao::window::Window) {
+    // Inside a cell a paste is text at the caret, never a new document.
+    if view.cell.is_some() {
+        if let Ok(text) = crate::clipboard_text() {
+            if !text.is_empty() {
+                view.cell_insert(&text);
+            }
+        }
+        window.request_redraw();
+        return;
+    }
     let mut opened = false;
     if let Ok(paths) = crate::clipboard_file_paths() {
         for doc in crate::docs_from_paths(&paths) {
@@ -9434,6 +10420,17 @@ pub fn run(
                                     }
                                     AnnChromeHit::None => {}
                                 }
+                                // Edit mode is modal: a click edits a block
+                                // (or places the cell caret) and nothing
+                                // else. Chrome above is already handled.
+                                if view.edit_mode {
+                                    view.edit_click(cursor.0 as f32, cursor.1 as f32);
+                                    last_click = None;
+                                    click_count = 1;
+                                    word_anchor = None;
+                                    window.request_redraw();
+                                    return;
+                                }
                                 // The home screen has its own targets: the
                                 // search field, Browse, and each saved row.
                                 if view.home_active() {
@@ -9522,6 +10519,7 @@ pub fn run(
                                 if dragged {
                                     last_click = None;
                                 } else if click_count == 1
+                                    && !view.edit_mode
                                     && view.open_annotation_at(cursor.0 as f32, cursor.1 as f32)
                                 {
                                     // A click (not a drag) on a highlight
