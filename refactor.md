@@ -937,16 +937,16 @@ working set, 8.5 MB private**, against 306-334 MB private for the WebView2 path.
 `tao` is not deletable together with `wry`: the native window itself is a tao window. What goes is
 the WebView2 path's use of wry and its page. Still open before the exit: the 156 behaviour checks
 run against the page, not a native driver, and the native UI does not yet have the page's settings
-or the whole-document source view; `wry` and the CM6/JS assets stay until the remaining checks are
-ported and the suite runs natively.
+or TOC controls; `wry` and the CM6/JS assets stay until the remaining checks are ported and the
+suite runs natively.
 
 The native driver now exists (`src/native/driver.rs`, `bd06828`): the window's keyboard handling is
-one shared `Tabs::key` resolver, and nineteen behaviour checks from `tools/test-ui.js` run against
+one shared `Tabs::key` resolver, and twenty behaviour checks from `tools/test-ui.js` run against
 the driver headlessly - boot, Ctrl+T/Ctrl+W, closing the last tab (resets to a fresh empty tab,
 matching the page), Tab cycling, tab-strip hit-testing, find open/type/close, the paste rule,
 export/open requests, Escape, Ctrl+S, double-click rename, home search, the annotation palette,
-propose/badge/panel, and block-cell edit mode (`432d890`, `7ca463f`, `7c8c356`, `d434768`,
-`699a613`). Saved-document identity is wired
+propose/badge/panel, block-cell edit mode, and the whole-document source view (`432d890`,
+`7ca463f`, `7c8c356`, `d434768`, `699a613`, `1141a98`). Saved-document identity is wired
 through the same commits: each tab keeps its markdown source, origin and store row id; Ctrl+S saves
 the active document (source kind/ref mirror the page's `sourceInfo`); the inline tab-title editor
 commits with Enter/Tab and renames the store row. An empty tab paints the page's home panel -
@@ -958,8 +958,9 @@ deselects; a count badge toggles a panel listing every highlight with its note, 
 and reveals its annotation (Ctrl+Shift+A toggles it too). Edit mode (Ctrl+E) opens a top-level
 block's raw source in an in-flow cell on click: typing with wrapped painting and a caret, Shift+Enter
 advance, Alt+Enter insert-below, Ctrl+Enter apply, plus document-level patch undo/redo (Ctrl+Z/Ctrl+Y)
-and CRLF-preserving commits. The remaining checks need the page
-features listed above before they can be ported - settings is next.
+and CRLF-preserving commits. The whole-document source view (Ctrl+Shift+E) shares that editing core
+and applies as one undo patch. The remaining checks need the page
+features listed above before they can be ported - settings and the TOC controls are next.
 
 ### Envelope (estimates, after Phase 1 / Phase 8)
 
