@@ -7404,12 +7404,19 @@ impl NativeView {
         if ctrl {
             match key {
                 Key::Enter => {
-                    self.apply_source_view();
-                    return KeyAction::Redraw;
+                    return if self.apply_source_view() {
+                        KeyAction::Save
+                    } else {
+                        KeyAction::Redraw
+                    };
                 }
                 Key::Character(c) if c.eq_ignore_ascii_case("e") => {
                     if modifiers.shift_key() {
-                        self.apply_source_view();
+                        return if self.apply_source_view() {
+                            KeyAction::Save
+                        } else {
+                            KeyAction::Redraw
+                        };
                     }
                     return KeyAction::Redraw;
                 }
@@ -10833,6 +10840,14 @@ impl Tabs {
         self.tabs[self.active].open_path(path)
     }
 
+    /// Drop a deleted document's row from every tab's home list: the page
+    /// purges all views, so a stale home page cannot resurrect the entry.
+    pub fn purge_home_row(&mut self, id: i64) {
+        for tab in &mut self.tabs {
+            tab.home.rows.retain(|r| r.id != id);
+        }
+    }
+
     pub fn active(&self) -> usize {
         self.active
     }
@@ -12243,7 +12258,11 @@ pub fn run(
                                             if view.home.arm_or_delete(i) {
                                                 with_store(|store| {
                                                     if let Some(row) = view.home.rows.get(i) {
-                                                        let _ = store.delete(row.id);
+                                                        let id = row.id;
+                                                        let _ = store.delete(id);
+                                                        // Every view forgets it,
+                                                        // not only this one.
+                                                        view.purge_home_row(id);
                                                     }
                                                     let _ = view.home.load(store);
                                                 });

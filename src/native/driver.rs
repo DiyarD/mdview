@@ -197,7 +197,9 @@ impl Driver {
                 if self.tabs.home.arm_or_delete(i) {
                     if let Some(store) = &self.store {
                         if let Some(row) = self.tabs.home.rows.get(i) {
-                            let _ = store.delete(row.id);
+                            let id = row.id;
+                            let _ = store.delete(id);
+                            self.tabs.purge_home_row(id);
                         }
                     }
                     self.reload_home();
@@ -668,6 +670,12 @@ mod checks {
         d.tabs.home.caret = 0;
         d.reload_home();
         assert_eq!(d.tabs.home.rows.len(), 2);
+        // A second view carries its own loaded home list.
+        d.shortcut('t');
+        d.reload_home();
+        assert_eq!(d.tabs.home.rows.len(), 2);
+        d.tabs.activate(0);
+        d.reload_home();
         let doomed = d.tabs.home.rows[0].id;
         // Two steps: the first click arms ("Delete?"), the second deletes.
         assert_eq!(d.click_home_target(HomeHit::Delete(0)), HomeHit::Delete(0));
@@ -677,6 +685,9 @@ mod checks {
         assert_eq!(d.click_home_target(HomeHit::Delete(0)), HomeHit::Delete(0));
         assert!(d.store.as_ref().unwrap().open_document(doomed).unwrap().is_none());
         assert_eq!(d.tabs.home.rows.len(), 1);
+        // The other view forgot it too: no stale row can resurrect it.
+        d.tabs.activate(2);
+        assert!(!d.tabs.home.rows.iter().any(|r| r.id == doomed));
         // Any other click disarms the box.
         assert_eq!(d.click_home_target(HomeHit::Delete(0)), HomeHit::Delete(0));
         assert!(d.tabs.home.armed(0));
@@ -772,6 +783,15 @@ mod checks {
         let shift_ctrl = ModifiersState::CONTROL | ModifiersState::SHIFT;
         d.press(KeyCode::KeyA, Key::Character("A"), shift_ctrl);
         assert!(!d.tabs.annotation_panel);
+        // Annotation creation is inert in edit mode: the cell owns the
+        // interaction, so a selection shows no propose button.
+        d.shortcut('e');
+        d.shortcut('a');
+        d.paint();
+        assert!(d.tabs.propose_rect.is_none());
+        d.shortcut('e');
+        d.paint();
+        assert!(d.tabs.propose_rect.is_some());
     }
 
     #[test]
@@ -1198,6 +1218,11 @@ mod checks {
         assert_eq!(d.tabs.text, "# Title!\n\nbody\n");
         // The apply is one patch: Ctrl+Z outside the view restores the
         // document (edit mode first, as the page requires), Ctrl+Y redoes.
+        // It also reaches the store (auto-save) and never changes the tab
+        // count.
+        let row = d.store.as_ref().unwrap().open_document(doc_id).unwrap().unwrap();
+        assert_eq!(row.text, "# Title!\n\nbody\n");
+        assert_eq!(d.tabs.len(), 1);
         d.shortcut('e');
         d.shortcut('z');
         assert_eq!(d.tabs.text, "# Title\n\nbody\n");
