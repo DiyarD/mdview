@@ -940,14 +940,14 @@ still run against the page as well as the native driver; `wry` and the CM6/JS as
 every remaining check is ported and the suite runs natively.
 
 The native driver now exists (`src/native/driver.rs`, `bd06828`): the window's keyboard handling is
-one shared `Tabs::key` resolver, and twenty-five behaviour checks from `tools/test-ui.js` run
+one shared `Tabs::key` resolver, and twenty-six behaviour checks from `tools/test-ui.js` run
 against the driver headlessly - boot, Ctrl+T/Ctrl+W, closing the last tab (resets to a fresh empty
 tab, matching the page), Tab cycling, tab-strip hit-testing, find open/type/close, the paste rule,
 export/open requests, Escape, Ctrl+S, double-click rename, home search, the annotation palette,
-propose/badge/panel, block-cell edit mode, the whole-document source view, the reading settings,
-the contents pill, the close-confirmation prompt, and the similarity offer with annotation
-restore (`432d890`, `7ca463f`, `7c8c356`, `d434768`, `699a613`, `1141a98`, `b227e5a`, `4dd0bb7`,
-`e6b5fb7`, `62cd004`). Saved-document identity is wired
+propose/badge/panel, block-cell edit mode, the Ctrl+S cell contract, the whole-document source
+view, the reading settings, the contents pill, the close-confirmation prompt, and the similarity
+offer with annotation restore (`432d890`, `7ca463f`, `7c8c356`, `d434768`, `699a613`, `1141a98`,
+`b227e5a`, `4dd0bb7`, `e6b5fb7`, `62cd004`, `66d6da4`). Saved-document identity is wired
 through the same commits: each tab keeps its markdown source, origin and store row id; Ctrl+S saves
 the active document (source kind/ref mirror the page's `sourceInfo`); the inline tab-title editor
 commits with Enter/Tab and renames the store row. An empty tab paints the page's home panel -
@@ -966,8 +966,10 @@ heading, jumps to it on click and draws the scroll-progress ring. Closing a tab 
 mid-edit (and Escape with unsaved text, whose answer is remembered) goes through the page's
 Cancel / Discard / Save & close prompt. A pasted or opened document that matches a saved one shows
 the page's similarity banner (Open saved / Dismiss, never a silent swap), and every path that
-adopts a saved row restores its annotations. The remaining page checks - the anchor-resolver edge
-cases, the editing-surface contracts and the export flows - are the next ports.
+adopts a saved row restores its annotations, and Ctrl+S in a cell saves and keeps the editor open
+(a second save never duplicates a new paragraph). The remaining page checks - the annotation
+editor details, the page-specific async and bridge contracts, and the rest of the 156 - are the
+next ports; the PDF output is gated separately by `tools/compare-pdf-parity.js`.
 
 ### Envelope (estimates, after Phase 1 / Phase 8)
 
