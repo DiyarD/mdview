@@ -952,14 +952,16 @@ through the same commits: each tab keeps its markdown source, origin and store r
 the active document (source kind/ref mirror the page's `sourceInfo`); the inline tab-title editor
 commits with Enter/Tab and renames the store row. An empty tab paints the page's home panel -
 welcome copy, Browse, a search field and the saved-document list (recents for an empty query, FTS
-hits otherwise) - and clicking a row opens it in a new tab. Clicking a painted highlight opens the
+hits otherwise) - and clicking a row opens it in a new tab, while its delete box arms
+("Delete?") before a second click within three seconds deletes. Clicking a painted highlight opens the
 annotation palette: colour swatches update the row, a note field auto-saves as it is typed (a
 highlight that already has a note reopens with it expanded), and delete arms then deletes. A
 selection shows a Highlight button that saves the document first, stores it as an annotation and
 deselects; a count badge toggles a panel listing every highlight with its note, and a row selects
 and reveals its annotation (Ctrl+Shift+A toggles it too). Edit mode (Ctrl+E) opens a top-level
 block's raw source in an in-flow cell on click: typing with wrapped painting and a caret, Shift+Enter
-advance, Alt+Enter insert-below, Ctrl+Enter apply, plus document-level patch undo/redo (Ctrl+Z/Ctrl+Y)
+advance, Alt+Enter insert-below (a paragraph appended at EOF gets its own blank line), Ctrl+Enter
+apply, plus document-level patch undo/redo (Ctrl+Z/Ctrl+Y)
 and CRLF-preserving commits. The whole-document source view (Ctrl+Shift+E) shares that editing core
 and applies as one undo patch. The reading settings (zoom, width, theme, fullscreen) are native too
 and persist to the same prefs.json keys, as does the contents pill's docking: the pill lists every
