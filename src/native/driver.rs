@@ -626,6 +626,7 @@ mod checks {
             KeyAction::RenameCommit
         );
         assert_eq!(d.tabs.name, "new");
+        assert_eq!(d.tabs.title(d.tabs.active()), "new");
         assert!(d.tabs.renaming.is_none());
         let hits = d.store.as_ref().unwrap().search("new", 10).expect("search");
         assert!(hits.iter().any(|h| h.id == id), "{hits:?}");
@@ -716,9 +717,11 @@ mod checks {
             .expect("annotation");
         d.load_annotations(false);
         assert_eq!(d.tabs.annotations().len(), 1);
-        // Clicking the highlight opens its palette.
+        // Clicking the highlight opens its palette, collapsed while it has
+        // no note.
         assert!(d.click_first_annotation());
         assert!(d.tabs.annotation_editor.is_some());
+        assert!(!d.tabs.annotation_editor.as_ref().unwrap().note_focused);
         // Picking a colour updates the store row and the palette's own state
         // together (the native equivalent of the optimistic paint).
         assert!(d.click_palette(AnnAction::Color("green")));
@@ -794,6 +797,8 @@ mod checks {
         // highlight on the row.
         d.shortcut('a');
         assert_eq!(d.click_propose(), AnnChromeHit::Propose);
+        // Storing the highlight opens no editor.
+        assert!(d.tabs.annotation_editor.is_none());
         let rows = d.store.as_ref().unwrap().annotation_list(doc_id).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].color, "yellow");
@@ -901,6 +906,18 @@ mod checks {
         assert!(!d.tabs.text.contains("inserted para"));
         d.shortcut('z');
         assert_eq!(d.tabs.document.spans.len(), 4);
+        // A press inside the cell keeps it; a click outside every block
+        // commits it (the page's click-away).
+        assert!(d.click_block(0));
+        let rect = d.tabs.cell_rect().unwrap();
+        let scroll = d.tabs.scroll;
+        assert!(d.tabs.edit_click(rect.x() + 4.0, rect.y() + 4.0 - scroll));
+        assert!(d.tabs.cell.is_some());
+        let below = d.tabs.laid.as_ref().unwrap().blocks.last().map(|b| b.y1).unwrap_or(0.0) + 20.0;
+        assert!(d.tabs.edit_click(5.0, below - scroll));
+        // The first cell was committed by the click; the click then opened
+        // the nearest block.
+        assert_ne!(d.tabs.cell.as_ref().map(|c| c.span), Some(0));
         // A paragraph appended at EOF after a block with no trailing newline
         // needs its own blank line: one separator would be a soft break.
         let mut tail = Driver::new("# Tail doc\n\nlast block");
@@ -1025,7 +1042,23 @@ mod checks {
         d.type_text("Y");
         d.press(KeyCode::Escape, Key::Escape, ModifiersState::empty());
         assert!(d.tabs.confirm.is_some());
-        // Keep & apply (focus 2).
+        {
+            let prompt = d.tabs.confirm.as_ref().unwrap();
+            assert_eq!(prompt.cancel, "Cancel");
+            assert_eq!(prompt.discard, "Discard changes");
+            assert_eq!(prompt.apply, "Keep & apply");
+            assert_eq!(prompt.focus, 0);
+        }
+        // Cancel keeps the cell and saves no preference.
+        assert_eq!(
+            d.press(KeyCode::Enter, Key::Enter, ModifiersState::empty()),
+            KeyAction::Redraw
+        );
+        assert!(d.tabs.confirm.is_none());
+        assert!(d.tabs.cell.is_some());
+        assert!(d.tabs.esc_action.is_none());
+        // Ask again and Keep & apply (focus 2).
+        d.press(KeyCode::Escape, Key::Escape, ModifiersState::empty());
         d.press(KeyCode::Tab, Key::Tab, ModifiersState::empty());
         d.press(KeyCode::Tab, Key::Tab, ModifiersState::empty());
         d.press(KeyCode::Enter, Key::Enter, ModifiersState::empty());
