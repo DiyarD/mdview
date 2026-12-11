@@ -936,18 +936,18 @@ working set, 8.5 MB private**, against 306-334 MB private for the WebView2 path.
 
 `tao` is not deletable together with `wry`: the native window itself is a tao window. What goes is
 the WebView2 path's use of wry and its page. Still open before the exit: the 156 behaviour checks
-run against the page, not a native driver, and the native UI does not yet have the page's
-similarity offer or the annotation-panel persistence; `wry` and the CM6/JS assets stay until the
-remaining checks are ported and the suite runs natively.
+still run against the page as well as the native driver; `wry` and the CM6/JS assets stay until
+every remaining check is ported and the suite runs natively.
 
 The native driver now exists (`src/native/driver.rs`, `bd06828`): the window's keyboard handling is
-one shared `Tabs::key` resolver, and twenty-three behaviour checks from `tools/test-ui.js` run
+one shared `Tabs::key` resolver, and twenty-five behaviour checks from `tools/test-ui.js` run
 against the driver headlessly - boot, Ctrl+T/Ctrl+W, closing the last tab (resets to a fresh empty
 tab, matching the page), Tab cycling, tab-strip hit-testing, find open/type/close, the paste rule,
 export/open requests, Escape, Ctrl+S, double-click rename, home search, the annotation palette,
 propose/badge/panel, block-cell edit mode, the whole-document source view, the reading settings,
-the contents pill, and the close-confirmation prompt (`432d890`, `7ca463f`, `7c8c356`, `d434768`,
-`699a613`, `1141a98`, `b227e5a`, `4dd0bb7`, `e6b5fb7`). Saved-document identity is wired
+the contents pill, the close-confirmation prompt, and the similarity offer with annotation
+restore (`432d890`, `7ca463f`, `7c8c356`, `d434768`, `699a613`, `1141a98`, `b227e5a`, `4dd0bb7`,
+`e6b5fb7`, `62cd004`). Saved-document identity is wired
 through the same commits: each tab keeps its markdown source, origin and store row id; Ctrl+S saves
 the active document (source kind/ref mirror the page's `sourceInfo`); the inline tab-title editor
 commits with Enter/Tab and renames the store row. An empty tab paints the page's home panel -
@@ -964,9 +964,10 @@ and applies as one undo patch. The reading settings (zoom, width, theme, fullscr
 and persist to the same prefs.json keys, as does the contents pill's docking: the pill lists every
 heading, jumps to it on click and draws the scroll-progress ring. Closing a tab or the window
 mid-edit (and Escape with unsaved text, whose answer is remembered) goes through the page's
-Cancel / Discard / Save & close prompt. The remaining checks need the
-page features listed above before they can be ported - the similarity offer and the
-annotation panel's persistence are next.
+Cancel / Discard / Save & close prompt. A pasted or opened document that matches a saved one shows
+the page's similarity banner (Open saved / Dismiss, never a silent swap), and every path that
+adopts a saved row restores its annotations. The remaining page checks - the anchor-resolver edge
+cases, the editing-surface contracts and the export flows - are the next ports.
 
 ### Envelope (estimates, after Phase 1 / Phase 8)
 
