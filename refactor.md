@@ -986,7 +986,10 @@ behind `--webview`, as the plan sequences it (confirmed 2026-12-11). GitHub Acti
 macOS. The Win32 clipboard, file-dialog and window-owner code is split per platform
 (`clipboard_text` / `clipboard_file_paths` / `pick_file_dialog`, `windows-sys` target-gated), and
 the Linux x64 build was verified locally in WSL Ubuntu 24.04 (`cargo build` green, 2026-12-11);
-macOS relies on CI.
+macOS relies on CI. The Linux test suite runs green in WSL too (295 passed, 7 ignored,
+`open_external` skipped: it needs a desktop browser), after fixing the local-media path plumbing
+that assumed Windows separators and drive letters: on Unix a relative document base is made
+absolute before resolution, so media URLs decode to paths the open-root confinement can match.
 
 **Page-only checks and their native equivalents.** Some of the page's checks assert the web
 architecture itself (the IPC bridge, CM6's DOM, async re-render races). Those cannot be ported

@@ -731,6 +731,7 @@ fn is_launchable_path(path: &str) -> bool {
 /// Unambiguous Windows-local: drive-letter path or backslash UNC.
 /// (A lone leading `/` is NOT included: against an http base it is a
 /// root-absolute URL; `//x` is protocol-relative on the web.)
+#[cfg(windows)]
 fn is_windows_abs(path: &str) -> bool {
     let b = path.as_bytes();
     (b.len() > 2 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
@@ -795,8 +796,18 @@ fn hex_digit(b: u8) -> Option<u8> {
 /// `http://mdview.localhost/...` (its documented workaround) and intercepts
 /// that host — emitting plain `mdview://` URLs meant images never loaded.
 fn to_local_url(abs_path: &str) -> String {
+    // URL paths are always '/'-separated. Windows accepts both separators, so
+    // translate there; on Unix '\' is an ordinary filename byte.
+    #[cfg(windows)]
     let norm = abs_path.replace('\\', "/");
-    format!("http://mdview.localhost/local/{}", percent_encode_path(&norm))
+    #[cfg(windows)]
+    let norm = norm.as_str();
+    // The prefix ends in '/', and a Unix absolute path starts with '/': drop
+    // exactly one so the URL keeps a single separator. The decoder restores
+    // it. Windows paths (drive or UNC) keep their existing shape.
+    #[cfg(not(windows))]
+    let norm = abs_path.strip_prefix('/').unwrap_or(abs_path);
+    format!("http://mdview.localhost/local/{}", percent_encode_path(norm))
 }
 
 /// Extract the filesystem path from an mdview://local/... URL in ANY wrapping
@@ -808,11 +819,25 @@ pub(crate) fn decode_local_media_url(url: &str) -> Option<String> {
     if enc.is_empty() {
         return None;
     }
-    let mut path = percent_decode(enc).replace('/', "\\");
-    // file:///C:/x style leftovers: strip a single leading slash before drive.
-    if path.len() > 3 && path.as_bytes()[0] == b'\\' && path.as_bytes()[2] == b':' {
-        path.remove(0);
-    }
+    let decoded = percent_decode(enc);
+    #[cfg(windows)]
+    let path = {
+        let mut path = decoded.replace('/', "\\");
+        // file:///C:/x style leftovers: strip a single leading slash before drive.
+        if path.len() > 3 && path.as_bytes()[0] == b'\\' && path.as_bytes()[2] == b':' {
+            path.remove(0);
+        }
+        path
+    };
+    // On Unix '/' already is the separator. `to_local_url` dropped one leading
+    // slash from an absolute path, so restore it (legacy double-slash URLs
+    // already carry it and are left alone).
+    #[cfg(not(windows))]
+    let path = if decoded.starts_with('/') {
+        decoded
+    } else {
+        format!("/{decoded}")
+    };
     // Safety: never serve anything with directory traversal.
     if Path::new(&path)
         .components()
@@ -839,17 +864,41 @@ pub(crate) fn resolve_media_ref(raw: &str, base: Option<&str>) -> String {
     // undo that first so we resolve (and re-encode) exactly once.
     let r = percent_decode(raw_t);
     if low.starts_with("file:///") {
-        let mut p = r[8..].replace('/', "\\");
-        if p.len() > 2 && p.as_bytes()[0] == b'\\' && p.as_bytes()[2] == b':' {
-            p.remove(0);
-        }
+        // The remainder is root-relative for a proper file URL, but callers
+        // often append an already-absolute path (file:////home/x), so keep a
+        // leading slash when it is there.
+        #[cfg(windows)]
+        let p = {
+            let mut p = r[8..].replace('/', "\\");
+            if p.len() > 2 && p.as_bytes()[0] == b'\\' && p.as_bytes()[2] == b':' {
+                p.remove(0);
+            }
+            p
+        };
+        #[cfg(not(windows))]
+        let p = {
+            let rest = &r[8..];
+            if rest.starts_with('/') {
+                rest.to_string()
+            } else {
+                format!("/{rest}")
+            }
+        };
         return to_local_url(&p);
     }
+    #[cfg(windows)]
     if is_windows_abs(r.as_str()) {
         return to_local_url(&r.replace('/', "\\"));
     }
     // Relative ref (incl. `/root-abs` and `//proto-relative`): needs a base.
     let Some(b) = base.map(str::trim).filter(|s| !s.is_empty()) else {
+        // Without a base, a single leading '/' is unambiguously an absolute
+        // filesystem path on Unix (`//x` stays protocol-relative). Windows
+        // keeps the raw value: there `/x` is also a URL-root reference.
+        #[cfg(not(windows))]
+        if r.starts_with('/') && !r.starts_with("//") {
+            return to_local_url(&normalize_path(Path::new(&r)).to_string_lossy());
+        }
         return raw.to_string();
     };
     if b.starts_with("http://") || b.starts_with("https://") {
@@ -861,10 +910,33 @@ pub(crate) fn resolve_media_ref(raw: &str, base: Option<&str>) -> String {
         }
         return raw.to_string();
     }
-    // Filesystem base dir.
+    // Filesystem base dir. On Unix the decoded ref already uses the native
+    // separator, so only Windows needs the '\' translation and leading-slash
+    // trim (that trim would turn an absolute Unix ref into a relative one).
+    #[cfg(windows)]
     let rel = r.replace('/', "\\");
+    #[cfg(windows)]
     let rel = rel.trim_start_matches('\\');
-    to_local_url(&resolve_file_ref(Path::new(b), &rel))
+    #[cfg(not(windows))]
+    let rel = r.as_str();
+    // A relative base ("." for a bare filename) must become absolute first on
+    // Unix: media URLs there carry absolute paths, so `local/pic.png` would
+    // decode to `/pic.png` at the filesystem root and escape the cwd grant.
+    // Windows keeps its existing relative URL shape.
+    #[cfg(windows)]
+    let base_dir = PathBuf::from(b);
+    #[cfg(not(windows))]
+    let base_dir = {
+        let p = Path::new(b);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        }
+    };
+    to_local_url(&resolve_file_ref(&base_dir, rel))
 }
 
 /// Resolve a relative ref against a document's directory, falling back to a
@@ -2113,7 +2185,13 @@ fn grant_open_root(path_or_dir: &str) {
 /// both separators; other platforms compare exactly. `canonicalize` supplies a
 /// `\\?\` prefix on Windows, which both sides of the comparison share.
 fn path_key(p: &Path) -> String {
+    // Only Windows has two separators. On Unix '\' is an ordinary filename
+    // byte, and translating it here would alias distinct paths (`/a\b` vs
+    // `/a/b`) inside the confinement check.
+    #[cfg(windows)]
     let s = p.to_string_lossy().replace('\\', "/");
+    #[cfg(not(windows))]
+    let s = p.to_string_lossy();
     let s = s.trim_end_matches('/').to_string();
     if cfg!(windows) {
         s.to_lowercase()
@@ -3399,8 +3477,21 @@ mod tests {
     fn media_urls_resolve_against_file_base() {
         let html = render_markdown_to_html("![a](img\\a.png)\n\n![b](C:\\pics\\b.jpg)\n\n![c](data:image/png;base64,xx)", Some("C:\\docs"));
         // WebView2-fetchable workaround host, not the bare custom scheme.
-        assert!(html.contains("http://mdview.localhost/local/C:/docs/img/a.png"), "{}", html);
-        assert!(html.contains("http://mdview.localhost/local/C:/pics/b.jpg"), "{}", html);
+        // On Windows these are real paths: '\' is a separator and `C:` a drive.
+        #[cfg(windows)]
+        {
+            assert!(html.contains("http://mdview.localhost/local/C:/docs/img/a.png"), "{}", html);
+            assert!(html.contains("http://mdview.localhost/local/C:/pics/b.jpg"), "{}", html);
+        }
+        // On Unix `C:\docs` is an ordinary relative directory name and '\' is
+        // a filename byte: neither may be translated into '/' or a drive. The
+        // base is made absolute, so only the path suffix is pinned here.
+        #[cfg(not(windows))]
+        {
+            assert!(html.contains("/C:%5Cdocs/img%5Ca.png"), "{}", html);
+            assert!(html.contains("/C:%5Cdocs/C:%5Cpics%5Cb.jpg"), "{}", html);
+            assert!(!html.contains("C:/docs"), "{}", html);
+        }
         assert!(html.contains("data:image/png;base64,xx"), "{}", html);
     }
 
@@ -3932,6 +4023,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         // Percent roundtrip incl. spaces.
         assert_eq!(percent_decode(&percent_encode_path("C:\\my dir\\a b.png")), "C:\\my dir\\a b.png");
+    }
+
+    #[test]
+    fn local_media_url_roundtrips_absolute_paths() {
+        // The URL is slash-separated on every platform and must decode back to
+        // the exact filesystem path: no doubled separator after /local/, and
+        // no cross-platform separator translation.
+        let p = std::env::temp_dir().join("mdview roundtrip").join("a b.png");
+        let p = p.to_string_lossy().to_string();
+        let uri = to_local_url(&p);
+        assert!(uri.starts_with("http://mdview.localhost/local/"), "{uri}");
+        assert!(!uri.contains("/local//"), "doubled separator: {uri}");
+        assert_eq!(decode_local_media_url(&uri).as_deref(), Some(p.as_str()), "{uri}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn dot_base_media_resolves_inside_the_cwd_grant() {
+        // A bare filename arrives with base "." (parent_dir_of). The media
+        // URL must still carry an absolute path so the confinement check can
+        // match it against the canonicalized cwd grant. chdir is process-wide
+        // and tests run in parallel, so the scenario runs in a child process
+        // whose cwd is the scratch dir instead of changing ours.
+        if std::env::var_os("MDVIEW_DOT_BASE_CHILD").is_some() {
+            grant_open_root(".");
+            let uri = resolve_media_ref("pic.png", Some("."));
+            assert_eq!(serve_local_media(&uri).status(), http::StatusCode::OK, "{uri}");
+            // A sibling outside the grant stays closed.
+            let outside = PathBuf::from(std::env::var_os("MDVIEW_DOT_BASE_OUTSIDE").unwrap());
+            let escape = outside.join("secret.png");
+            let uri = resolve_media_ref(&escape.to_string_lossy(), Some("."));
+            assert_eq!(serve_local_media(&uri).status(), http::StatusCode::NOT_FOUND, "{uri}");
+            return;
+        }
+        let root = test_scratch("dotbase");
+        std::fs::write(root.join("pic.png"), b"png").unwrap();
+        let outside = root.with_file_name(format!(
+            "{}-outside",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.png"), b"png").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::dot_base_media_resolves_inside_the_cwd_grant",
+                "--test-threads=1",
+            ])
+            .env("MDVIEW_DOT_BASE_CHILD", "1")
+            .env("MDVIEW_DOT_BASE_OUTSIDE", &outside)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        assert!(
+            output.status.success(),
+            "dot-base media child failed:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
