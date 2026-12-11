@@ -948,7 +948,7 @@ export/open requests, Escape, Ctrl+S, double-click rename, home search, the anno
 propose/badge/panel, block-cell edit mode, the Ctrl+S cell contract, the whole-document source
 view, the reading settings, the contents pill, the close-confirmation prompt, and the similarity
 offer with annotation restore (`432d890`, `7ca463f`, `7c8c356`, `d434768`, `699a613`, `1141a98`,
-`b227e5a`, `4dd0bb7`, `e6b5fb7`, `62cd004`, `66d6da4`, `4ea05a9`, `9da1ee8`). Saved-document identity is wired
+`b227e5a`, `4dd0bb7`, `e6b5fb7`, `62cd004`, `66d6da4`, `4ea05a9`, `9da1ee8`, `21e7415`). Saved-document identity is wired
 through the same commits: each tab keeps its markdown source, origin and store row id; Ctrl+S saves
 the active document (source kind/ref mirror the page's `sourceInfo`); the inline tab-title editor
 commits with Enter/Tab and renames the store row. An empty tab paints the page's home panel -
@@ -963,8 +963,8 @@ and reveals its annotation (Ctrl+Shift+A toggles it too). Edit mode (Ctrl+E) ope
 block's raw source in an in-flow cell on click: typing with wrapped painting and a caret, Shift+Enter
 advance, Alt+Enter insert-below (a paragraph appended at EOF gets its own blank line), Ctrl+Enter
 apply, plus document-level patch undo/redo (Ctrl+Z/Ctrl+Y)
-and CRLF-preserving commits. The whole-document source view (Ctrl+Shift+E) shares that editing core
-and applies as one undo patch. The reading settings (zoom, width, theme, fullscreen) are native too
+and CRLF-preserving commits. The whole-document source view (Ctrl+Shift+E) shares that editing core,
+applies as one undo patch and saves on apply. The reading settings (zoom, width, theme, fullscreen) are native too
 and persist to the same prefs.json keys, as does the contents pill's docking: the pill lists every
 heading, jumps to it on click and draws the scroll-progress ring. Closing a tab or the window
 mid-edit (and Escape with unsaved text, whose answer is remembered) goes through the page's
