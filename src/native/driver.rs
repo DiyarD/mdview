@@ -85,14 +85,6 @@ impl Driver {
                     open_saved(&mut self.tabs, store, i);
                 }
             }
-            KeyAction::HomeDelete(i) => {
-                if let Some(store) = &self.store {
-                    if let Some(row) = self.tabs.home.rows.get(i) {
-                        let _ = store.delete(row.id);
-                    }
-                }
-                self.reload_home();
-            }
             KeyAction::AnnotationSave => {
                 if let Some(store) = &self.store {
                     save_editor_note(&mut self.tabs, store);
@@ -269,6 +261,11 @@ impl Driver {
     /// The open cell's draft, if any.
     pub fn cell_text(&self) -> Option<String> {
         self.tabs.cell.as_ref().map(|c| c.draft.clone())
+    }
+
+    /// The source view's draft, if open.
+    pub fn source_text(&self) -> Option<String> {
+        self.tabs.source_view.as_ref().map(|s| s.cell.draft.clone())
     }
 
     /// Click the propose button under the selection (painting first for its
@@ -690,8 +687,73 @@ mod checks {
     }
 
     #[test]
-    fn opening_a_cell_pushes_later_blocks_down_and_closing_restores_them() {
-        let mut d = Driver::new("# one\n\nbody two\n");
+    fn source_view_round_trips_and_owns_its_toggle() {
+        let mut d = Driver::new("# Title\n\nbody\n");
+        d.store = Some(crate::db::Store::open_in_memory().expect("store"));
+        let doc_id = d
+            .store
+            .as_ref()
+            .unwrap()
+            .save(None, "doc", "# Title\n\nbody\n", "", "paste", "")
+            .expect("save")
+            .id;
+        d.tabs.saved_id = Some(doc_id);
+        let shift_ctrl = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        // Ctrl+Shift+E opens the whole-document source view with the source.
+        d.press(KeyCode::KeyE, Key::Character("E"), shift_ctrl);
+        assert_eq!(d.source_text().as_deref(), Some("# Title\n\nbody\n"));
+        // Ctrl+E cannot toggle edit mode underneath it.
+        d.shortcut('e');
+        assert!(!d.tabs.edit_mode);
+        assert!(d.tabs.source_view.is_some());
+        // Typing lands at the caret; Ctrl+Enter applies and closes.
+        d.press(KeyCode::End, Key::End, ModifiersState::empty());
+        d.type_text("!");
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::CONTROL);
+        assert!(d.tabs.source_view.is_none());
+        assert_eq!(d.tabs.text, "# Title!\n\nbody\n");
+        // The apply is one patch: Ctrl+Z outside the view restores the
+        // document (edit mode first, as the page requires), Ctrl+Y redoes.
+        d.shortcut('e');
+        d.shortcut('z');
+        assert_eq!(d.tabs.text, "# Title\n\nbody\n");
+        d.shortcut('y');
+        assert_eq!(d.tabs.text, "# Title!\n\nbody\n");
+        // Ctrl+Shift+E inside the view applies it and never re-opens it.
+        d.press(KeyCode::KeyE, Key::Character("E"), shift_ctrl);
+        assert!(d.tabs.source_view.is_some());
+        d.type_text("X");
+        d.press(KeyCode::KeyE, Key::Character("E"), shift_ctrl);
+        assert!(d.tabs.source_view.is_none());
+        assert_eq!(d.tabs.text, "X# Title!\n\nbody\n");
+        // Ctrl+S applies what is on screen and leaves the view open.
+        d.press(KeyCode::KeyE, Key::Character("E"), shift_ctrl);
+        d.press(KeyCode::End, Key::End, ModifiersState::empty());
+        d.type_text("\nsaved marker");
+        assert_eq!(d.shortcut('s'), KeyAction::Save);
+        assert!(d.tabs.source_view.is_some());
+        let row = d.store.as_ref().unwrap().open_document(doc_id).unwrap().unwrap();
+        assert!(row.text.contains("saved marker"));
+        // Paste inserts at the caret and never replaces the tab.
+        let before = d.tabs.text.clone();
+        d.clipboard = "SRCPASTE".into();
+        assert_eq!(d.shortcut('v'), KeyAction::Paste);
+        assert!(d.source_text().unwrap().contains("SRCPASTE"));
+        assert_eq!(d.tabs.text, before);
+        // A clean Escape closes it.
+        d.press(KeyCode::Escape, Key::Escape, ModifiersState::empty());
+        assert!(d.tabs.source_view.is_none());
+        // Emptying the source view empties the document.
+        d.press(KeyCode::KeyE, Key::Character("E"), shift_ctrl);
+        d.shortcut('a');
+        d.press(KeyCode::Backspace, Key::Backspace, ModifiersState::empty());
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::CONTROL);
+        assert!(d.tabs.source_view.is_none());
+        assert_eq!(d.tabs.text, "");
+    }
+
+    #[test]
+    fn opening_a_cell_pushes_later_blocks_down_and_closing_restores_them() {        let mut d = Driver::new("# one\n\nbody two\n");
         d.shortcut('e');
         d.tabs.layout();
         let tops = |d: &Driver| -> Vec<(usize, f32)> {

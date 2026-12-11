@@ -5863,6 +5863,8 @@ pub struct NativeView {
     /// Edit mode (Ctrl+E) and the open block cell, if any.
     pub edit_mode: bool,
     pub cell: Option<EditCell>,
+    /// The whole-document source editor, when open (Ctrl+Shift+E).
+    pub source_view: Option<SourceView>,
     /// Source patches for document-level undo/redo of committed edits.
     undo: Vec<Patch>,
     redo: Vec<Patch>,
@@ -5927,6 +5929,14 @@ pub struct Patch {
     pub offset: usize,
     pub removed: String,
     pub inserted: String,
+}
+
+/// The whole-document source editor (Ctrl+Shift+E): the shared text-editing
+/// state (its `span`/`is_insert` fields are unused) and its own scroll, so
+/// the document keeps its scroll position underneath.
+pub struct SourceView {
+    pub cell: EditCell,
+    pub scroll: f32,
 }
 
 /// Why a cell is being committed.
@@ -6047,9 +6057,35 @@ impl NativeView {
         self.span_range(after).map_or(self.text.len(), |r| r.end)
     }
 
-    /// Keep the cell's undo history: one snapshot per edit.
+    /// The open text-editing surface: the block cell or the source view.
+    fn edit_target(&mut self) -> Option<&mut EditCell> {
+        if self.cell.is_some() {
+            return self.cell.as_mut();
+        }
+        self.source_view.as_mut().map(|s| &mut s.cell)
+    }
+
+    /// After an edit: the block cell re-measures its layout space, the
+    /// source view keeps its caret in sight.
+    fn after_edit(&mut self) {
+        if self.cell.is_some() {
+            self.refresh_cell_shift();
+        } else if self.source_view.is_some() {
+            self.reveal_source_caret();
+        }
+    }
+
+    /// A caret move only scrolls the source view (the cell's height is
+    /// unchanged by it).
+    fn after_caret_move(&mut self) {
+        if self.source_view.is_some() {
+            self.reveal_source_caret();
+        }
+    }
+
+    /// Keep the editor's undo history: one snapshot per edit.
     fn cell_push_history(&mut self) {
-        let Some(c) = &mut self.cell else { return };
+        let Some(c) = self.edit_target() else { return };
         c.history.push((c.draft.clone(), c.caret));
         if c.history.len() > CELL_UNDO_MAX {
             c.history.remove(0);
@@ -6059,12 +6095,12 @@ impl NativeView {
 
     /// Insert `text` at the caret (replacing a select-all first).
     pub fn cell_insert(&mut self, text: &str) {
-        if self.cell.is_none() {
+        if self.edit_target().is_none() {
             return;
         }
         self.cell_push_history();
         {
-            let c = self.cell.as_mut().unwrap();
+            let c = self.edit_target().unwrap();
             if c.select_all {
                 c.draft.clear();
                 c.caret = 0;
@@ -6074,17 +6110,17 @@ impl NativeView {
             c.draft.insert_str(at, text);
             c.caret += text.chars().count();
         }
-        self.refresh_cell_shift();
+        self.after_edit();
     }
 
     fn cell_backspace(&mut self) {
-        let Some(c) = &self.cell else { return };
+        let Some(c) = self.edit_target() else { return };
         if !c.select_all && c.caret == 0 {
             return;
         }
         self.cell_push_history();
         {
-            let c = self.cell.as_mut().unwrap();
+            let c = self.edit_target().unwrap();
             if c.select_all {
                 c.draft.clear();
                 c.caret = 0;
@@ -6096,11 +6132,11 @@ impl NativeView {
                 c.caret -= 1;
             }
         }
-        self.refresh_cell_shift();
+        self.after_edit();
     }
 
     fn cell_delete(&mut self) {
-        let Some(c) = &self.cell else { return };
+        let Some(c) = self.edit_target() else { return };
         if c.select_all {
             self.cell_backspace();
             return;
@@ -6111,25 +6147,26 @@ impl NativeView {
         }
         self.cell_push_history();
         {
-            let c = self.cell.as_mut().unwrap();
+            let c = self.edit_target().unwrap();
             let start = Self::byte_of_char(&c.draft, c.caret);
             let end = Self::byte_of_char(&c.draft, c.caret + 1);
             c.draft.replace_range(start..end, "");
         }
-        self.refresh_cell_shift();
+        self.after_edit();
     }
 
     fn cell_caret(&mut self, delta: i32) {
-        let Some(c) = &mut self.cell else { return };
+        let Some(c) = self.edit_target() else { return };
         let len = c.draft.chars().count();
         let next = (c.caret as i32 + delta).clamp(0, len as i32) as usize;
         c.caret = next;
         c.select_all = false;
+        self.after_caret_move();
     }
 
     /// Up/down: move to the same column on the previous/next logical line.
     fn cell_line(&mut self, dir: i32) {
-        let Some(c) = &self.cell else { return };
+        let Some(c) = self.edit_target() else { return };
         let chars: Vec<char> = c.draft.chars().collect();
         let caret = c.caret.min(chars.len());
         let line_start = chars[..caret]
@@ -6158,14 +6195,15 @@ impl NativeView {
                 .map_or(chars.len(), |i| next_start + i);
             next_start + col.min(next_end - next_start)
         };
-        let c = self.cell.as_mut().unwrap();
+        let c = self.edit_target().unwrap();
         c.caret = target;
         c.select_all = false;
+        self.after_caret_move();
     }
 
     /// Home/end: the logical line's bounds (Ctrl: the whole draft's).
     fn cell_home_end(&mut self, end: bool, whole: bool) {
-        let Some(c) = &self.cell else { return };
+        let Some(c) = self.edit_target() else { return };
         let chars: Vec<char> = c.draft.chars().collect();
         let caret = c.caret.min(chars.len());
         let target = if whole {
@@ -6188,34 +6226,299 @@ impl NativeView {
                 .rposition(|&ch| ch == '\n')
                 .map_or(0, |i| i + 1)
         };
-        let c = self.cell.as_mut().unwrap();
+        let c = self.edit_target().unwrap();
         c.caret = target;
         c.select_all = false;
+        self.after_caret_move();
     }
 
     fn cell_undo(&mut self) {
-        let Some(c) = &mut self.cell else { return };
+        let Some(c) = self.edit_target() else { return };
         let Some((draft, caret)) = c.history.pop() else { return };
         c.future.push((c.draft.clone(), c.caret));
         c.draft = draft;
         c.caret = caret;
         c.select_all = false;
-        self.refresh_cell_shift();
+        self.after_edit();
     }
 
     fn cell_redo(&mut self) {
-        let Some(c) = &mut self.cell else { return };
+        let Some(c) = self.edit_target() else { return };
         let Some((draft, caret)) = c.future.pop() else { return };
         c.history.push((c.draft.clone(), c.caret));
         c.draft = draft;
         c.caret = caret;
         c.select_all = false;
-        self.refresh_cell_shift();
+        self.after_edit();
+    }
+
+    /* ------------------------- source view ------------------------- */
+
+    /// Open the whole-document source editor (Ctrl+Shift+E). It works from
+    /// reading view too; edit mode and the annotation palette close.
+    pub fn open_source_view(&mut self) -> bool {
+        if self.source_view.is_some() || self.home_active() {
+            return false;
+        }
+        self.commit_cell(CellReason::Apply);
+        self.edit_mode = false;
+        self.annotation_editor = None;
+        self.find = None;
+        self.source_view = Some(SourceView {
+            cell: EditCell {
+                span: 0,
+                draft: self.text.clone(),
+                caret: 0,
+                is_insert: false,
+                select_all: false,
+                history: Vec::new(),
+                future: Vec::new(),
+            },
+            scroll: 0.0,
+        });
+        true
+    }
+
+    /// Apply the source view's draft as one whole-document patch and close
+    /// it. Returns whether the document changed.
+    pub fn apply_source_view(&mut self) -> bool {
+        let Some(sv) = self.source_view.take() else { return false };
+        let src = sv.cell.draft;
+        if src == self.text {
+            return false;
+        }
+        self.push_patch(Patch {
+            offset: 0,
+            removed: self.text.clone(),
+            inserted: src.clone(),
+        });
+        self.replace_source(&src);
+        true
+    }
+
+    /// Ctrl+S in the source view: apply the draft but keep editing (the same
+    /// "stay" rule the block cell has).
+    pub fn save_source_view(&mut self) -> bool {
+        if self.source_view.is_none() {
+            return false;
+        }
+        if let Some(sv) = &self.source_view {
+            let src = sv.cell.draft.clone();
+            if src != self.text {
+                self.push_patch(Patch {
+                    offset: 0,
+                    removed: self.text.clone(),
+                    inserted: src.clone(),
+                });
+                self.replace_source(&src);
+            }
+        }
+        true
+    }
+
+    /// Scroll the source view by about a page (clamped to its content).
+    fn source_scroll(&mut self, dir: i32) {
+        let page = self.height as f32 * 0.9;
+        let (_, lh) = self.cell_metrics();
+        let lines = self.source_visual_lines().len().max(1) as f32;
+        let max = (lines * lh - (self.height as f32 - self.top_inset)).max(0.0);
+        if let Some(sv) = &mut self.source_view {
+            sv.scroll = (sv.scroll + dir as f32 * page).clamp(0.0, max);
+        }
+    }
+
+    /// Keep the source view's caret in sight (called after every edit).
+    fn reveal_source_caret(&mut self) {
+        let Some(caret) = self.source_view.as_ref().map(|s| s.cell.caret) else { return };
+        let (_, lh) = self.cell_metrics();
+        let lines = self.source_visual_lines();
+        let mut i = lines.len().saturating_sub(1);
+        for (n, (range, _)) in lines.iter().enumerate() {
+            if caret >= range.start && caret <= range.end {
+                i = n;
+                break;
+            }
+        }
+        let y = i as f32 * lh;
+        let view_h = (self.height as f32 - self.top_inset - CELL_BAR * self.scale - 2.0 * CELL_PAD * self.scale)
+            .max(lh);
+        let Some(sv) = &mut self.source_view else { return };
+        if y < sv.scroll {
+            sv.scroll = y;
+        } else if y + lh > sv.scroll + view_h {
+            sv.scroll = y + lh - view_h;
+        }
+    }
+
+    /// Click in the source view: place the caret.
+    pub fn source_click(&mut self, x: f32, y: f32) {
+        if self.source_view.is_none() {
+            return;
+        }
+        let (size, lh) = self.cell_metrics();
+        let lines = self.source_visual_lines();
+        let s = self.scale;
+        let text_x = (CELL_PAD + 8.0) * s;
+        let sv_scroll = self.source_view.as_ref().map(|s| s.scroll).unwrap_or(0.0);
+        let text_top = self.top_inset + CELL_BAR * s + CELL_PAD * s - sv_scroll;
+        let Some(caret) =
+            self.caret_from_point(&lines, text_x, text_top, lh, size, x, y)
+        else {
+            return;
+        };
+        if let Some(sv) = &mut self.source_view {
+            sv.cell.caret = caret;
+            sv.cell.select_all = false;
+        }
+        self.reveal_source_caret();
+    }
+
+    /// One key for the open source view. Ctrl+Shift+E is the single owner of
+    /// the toggle (plain Ctrl+E does nothing underneath it).
+    fn source_key(
+        &mut self,
+        key: &tao::keyboard::Key<'_>,
+        physical: tao::keyboard::KeyCode,
+        modifiers: tao::keyboard::ModifiersState,
+    ) -> KeyAction {
+        use tao::keyboard::{Key, KeyCode};
+        let ctrl = (modifiers.control_key() || modifiers.super_key()) && !modifiers.alt_key();
+        if ctrl {
+            match key {
+                Key::Enter => {
+                    self.apply_source_view();
+                    return KeyAction::Redraw;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("e") => {
+                    if modifiers.shift_key() {
+                        self.apply_source_view();
+                    }
+                    return KeyAction::Redraw;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("s") => {
+                    self.save_source_view();
+                    return KeyAction::Save;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("a") => {
+                    if let Some(sv) = &mut self.source_view {
+                        sv.cell.select_all = true;
+                    }
+                    return KeyAction::Redraw;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("v") => return KeyAction::Paste,
+                Key::Character(c) if c.eq_ignore_ascii_case("z") && !modifiers.shift_key() => {
+                    self.cell_undo();
+                    return KeyAction::Redraw;
+                }
+                Key::Character(c)
+                    if c.eq_ignore_ascii_case("y")
+                        || (modifiers.shift_key() && c.eq_ignore_ascii_case("z")) =>
+                {
+                    self.cell_redo();
+                    return KeyAction::Redraw;
+                }
+                _ => return KeyAction::Ignored,
+            }
+        }
+        match physical {
+            KeyCode::Escape => {
+                self.apply_source_view();
+            }
+            KeyCode::Backspace => self.cell_backspace(),
+            KeyCode::Delete => self.cell_delete(),
+            KeyCode::ArrowLeft => self.cell_caret(-1),
+            KeyCode::ArrowRight => self.cell_caret(1),
+            KeyCode::ArrowUp => self.cell_line(-1),
+            KeyCode::ArrowDown => self.cell_line(1),
+            KeyCode::Home => self.cell_home_end(false, ctrl),
+            KeyCode::End => self.cell_home_end(true, ctrl),
+            KeyCode::Enter => self.cell_insert("\n"),
+            KeyCode::Tab => self.cell_insert("    "),
+            KeyCode::PageUp => self.source_scroll(-1),
+            KeyCode::PageDown => self.source_scroll(1),
+            _ => {
+                if let Key::Character(c) = key {
+                    self.cell_insert(c);
+                }
+            }
+        }
+        KeyAction::Redraw
+    }
+
+    /// The whole-document source editor: a card under the tab strip with a
+    /// bar and the wrapped source, scrolled to the caret.
+    fn paint_source_view(&mut self, out: &mut Pixmap) {
+        if self.source_view.is_none() {
+            return;
+        }
+        let s = self.scale;
+        let theme = self.theme;
+        let (w, h) = (self.width as f32, self.height as f32);
+        let top = self.top_inset;
+        let mut fill = Paint::default();
+        fill.set_color_rgba8(theme.bg[0], theme.bg[1], theme.bg[2], 255);
+        if let Some(rect) = tiny_skia::Rect::from_xywh(0.0, top, w, h - top) {
+            out.fill_rect(rect, &fill, Transform::identity(), None);
+        }
+        let bar_h = CELL_BAR * s;
+        let mut rule = Paint::default();
+        rule.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+        if let Some(rect) = tiny_skia::Rect::from_xywh(0.0, top, w, s) {
+            out.fill_rect(rect, &rule, Transform::identity(), None);
+        }
+        let fg = color(theme.fg);
+        let quote = color(theme.quote);
+        let small = BODY * 0.65 * s;
+        let name = self.name.clone();
+        let label = format!("Editing {name} as raw markdown");
+        let _ = self.paint_line(out, &label, small, SANS, fg, 16.0 * s, top + 6.0 * s, w - 32.0 * s);
+        let hint = "Ctrl+Enter or Ctrl+Shift+E to apply";
+        let hint_w = self.engine.text_layout(hint, 1.0e6, small, SANS, quote, &[], 1.4).width();
+        if hint_w + 32.0 * s < w {
+            let _ = self.paint_line(
+                out,
+                hint,
+                small,
+                SANS,
+                quote,
+                w - hint_w - 16.0 * s,
+                top + 6.0 * s,
+                hint_w + 2.0,
+            );
+        }
+        let (size, lh) = self.cell_metrics();
+        let lines = self.source_visual_lines();
+        let text_x = (CELL_PAD + 8.0) * s;
+        let text_top = top + bar_h + CELL_PAD * s;
+        let sv_scroll = self.source_view.as_ref().map(|sv| sv.scroll).unwrap_or(0.0);
+        for (i, (_, text)) in lines.iter().enumerate() {
+            let y = text_top + i as f32 * lh - sv_scroll;
+            if y + lh < top + bar_h || y > h {
+                continue;
+            }
+            let _ = self.paint_line(out, text, size, MONO, fg, text_x, y, w - 2.0 * text_x);
+        }
+        let caret = self.source_view.as_ref().map(|sv| sv.cell.caret).unwrap_or(0);
+        if let Some((x, y)) = self.caret_point(
+            caret,
+            &lines,
+            text_x,
+            text_top - sv_scroll,
+            lh,
+            size,
+            w - text_x,
+        ) {
+            if let Some(rect) = tiny_skia::Rect::from_xywh(x, y, 1.5 * s, lh) {
+                let mut paint = Paint::default();
+                let accent = accent(theme);
+                paint.set_color_rgba8(accent[0], accent[1], accent[2], 255);
+                out.fill_rect(rect, &paint, Transform::identity(), None);
+            }
+        }
     }
 
     /// One patch step: push it (capped) and drop the redo branch.
-    fn push_patch(&mut self, p: Patch) {
-        self.undo.push(p);
+    fn push_patch(&mut self, p: Patch) {        self.undo.push(p);
         if self.undo.len() > DOC_UNDO_MAX {
             self.undo.remove(0);
         }
@@ -6440,15 +6743,15 @@ impl NativeView {
         (self.page_column().1 - 2.0 * CELL_PAD * self.scale).max(40.0)
     }
 
-    /// The draft's visual (wrapped) lines: char range in the draft and the
+    /// The wrapped visual lines of `draft`: char range in the draft and the
     /// segment text, one entry per painted line.
-    fn cell_visual_lines(&mut self) -> Vec<(std::ops::Range<usize>, String)> {
-        let wrap = self.cell_text_width();
-        let size = CELL_FONT * self.scale;
+    fn visual_lines_of(
+        &mut self,
+        draft: &str,
+        wrap: f32,
+        size: f32,
+    ) -> Vec<(std::ops::Range<usize>, String)> {
         let brush = color(self.theme.fg);
-        let Some(draft) = self.cell.as_ref().map(|c| c.draft.clone()) else {
-            return Vec::new();
-        };
         let mut out = Vec::new();
         let mut base = 0usize;
         for line in draft.split('\n') {
@@ -6470,6 +6773,31 @@ impl NativeView {
             base += line.chars().count() + 1;
         }
         out
+    }
+
+    /// The cell draft's visual lines.
+    fn cell_visual_lines(&mut self) -> Vec<(std::ops::Range<usize>, String)> {
+        let wrap = self.cell_text_width();
+        let size = CELL_FONT * self.scale;
+        let Some(draft) = self.cell.as_ref().map(|c| c.draft.clone()) else {
+            return Vec::new();
+        };
+        self.visual_lines_of(&draft, wrap, size)
+    }
+
+    /// The source view's wrap width: the window minus its padding.
+    fn source_text_width(&self) -> f32 {
+        (self.width as f32 - 2.0 * (CELL_PAD + 8.0) * self.scale).max(120.0)
+    }
+
+    /// The source view draft's visual lines.
+    fn source_visual_lines(&mut self) -> Vec<(std::ops::Range<usize>, String)> {
+        let wrap = self.source_text_width();
+        let size = CELL_FONT * self.scale;
+        let Some(draft) = self.source_view.as_ref().map(|s| s.cell.draft.clone()) else {
+            return Vec::new();
+        };
+        self.visual_lines_of(&draft, wrap, size)
     }
 
     fn cell_height(&mut self) -> f32 {
@@ -6623,21 +6951,24 @@ impl NativeView {
         }
     }
 
-    /// Put the caret at the nearest character boundary to (x, y).
-    fn cell_place_caret(&mut self, x: f32, y: f32) {
-        let Some(rect) = self.cell_rect() else { return };
-        let (col_x, _) = self.page_column();
-        let pad = CELL_PAD * self.scale;
-        let size = CELL_FONT * self.scale;
-        let (_, lh) = self.cell_metrics();
-        let lines = self.cell_visual_lines();
+    /// The nearest char offset to (x, y) within wrapped `lines`, whose first
+    /// painted line starts at `text_top` and whose text starts at `text_x`.
+    fn caret_from_point(
+        &mut self,
+        lines: &[(std::ops::Range<usize>, String)],
+        text_x: f32,
+        text_top: f32,
+        lh: f32,
+        size: f32,
+        x: f32,
+        y: f32,
+    ) -> Option<usize> {
         if lines.is_empty() {
-            return;
+            return None;
         }
-        let text_top = rect.top() + CELL_BAR * self.scale + pad;
         let i = (((y - text_top) / lh).floor().max(0.0) as usize).min(lines.len() - 1);
         let (range, text) = lines[i].clone();
-        let target = x - (col_x + pad);
+        let target = x - text_x;
         let brush = color(self.theme.fg);
         let mut width = |n: usize| {
             let prefix = &text[..Self::byte_of_char(&text, n)];
@@ -6660,22 +6991,24 @@ impl NativeView {
         } else {
             lo
         };
-        if let Some(c) = &mut self.cell {
-            c.caret = range.start + best;
-            c.select_all = false;
-        }
+        Some(range.start + best)
     }
 
-    /// The caret's (x, y) in paint coordinates.
-    fn cell_caret_point(
+    /// The caret's (x, y) in paint coordinates for wrapped `lines`.
+    fn caret_point(
         &mut self,
+        caret: usize,
         lines: &[(std::ops::Range<usize>, String)],
-        card: tiny_skia::Rect,
+        text_x: f32,
+        text_top: f32,
+        lh: f32,
+        size: f32,
+        right: f32,
     ) -> Option<(f32, f32)> {
-        let caret = self.cell.as_ref()?.caret;
-        let s = self.scale;
-        let (size, lh) = self.cell_metrics();
-        let mut i = lines.len().saturating_sub(1);
+        if lines.is_empty() {
+            return None;
+        }
+        let mut i = lines.len() - 1;
         for (n, (range, _)) in lines.iter().enumerate() {
             if caret >= range.start && caret <= range.end {
                 i = n;
@@ -6687,9 +7020,48 @@ impl NativeView {
         let prefix = &text[..Self::byte_of_char(text, local)];
         let brush = color(self.theme.fg);
         let w = self.engine.text_layout(prefix, 1.0e6, size, MONO, brush, &[], 1.4).width();
-        let x = (card.x() + CELL_PAD * s + w).min(card.right() - 2.0 * s);
-        let y = card.y() + CELL_BAR * s + CELL_PAD * s + i as f32 * lh;
-        Some((x, y))
+        let x = (text_x + w).min(right - 2.0 * self.scale);
+        Some((x, text_top + i as f32 * lh))
+    }
+
+    /// Put the cell caret at the nearest character boundary to (x, y).
+    fn cell_place_caret(&mut self, x: f32, y: f32) {
+        let Some(rect) = self.cell_rect() else { return };
+        let (col_x, _) = self.page_column();
+        let pad = CELL_PAD * self.scale;
+        let size = CELL_FONT * self.scale;
+        let (_, lh) = self.cell_metrics();
+        let lines = self.cell_visual_lines();
+        let text_top = rect.top() + CELL_BAR * self.scale + pad;
+        let Some(caret) =
+            self.caret_from_point(&lines, col_x + pad, text_top, lh, size, x, y)
+        else {
+            return;
+        };
+        if let Some(c) = &mut self.cell {
+            c.caret = caret;
+            c.select_all = false;
+        }
+    }
+
+    /// The cell caret's (x, y) in paint coordinates.
+    fn cell_caret_point(
+        &mut self,
+        lines: &[(std::ops::Range<usize>, String)],
+        card: tiny_skia::Rect,
+    ) -> Option<(f32, f32)> {
+        let caret = self.cell.as_ref()?.caret;
+        let s = self.scale;
+        let (size, lh) = self.cell_metrics();
+        self.caret_point(
+            caret,
+            lines,
+            card.x() + CELL_PAD * s,
+            card.y() + CELL_BAR * s + CELL_PAD * s,
+            lh,
+            size,
+            card.right(),
+        )
     }
 
     /// The block cell: bar, source text (wrapped) and caret, painted over
@@ -7472,6 +7844,7 @@ impl NativeView {
             panel_hits: Vec::new(),
             edit_mode: false,
             cell: None,
+            source_view: None,
             undo: Vec::new(),
             redo: Vec::new(),
             cell_shift: 0.0,
@@ -8451,6 +8824,11 @@ impl NativeView {
     }
 
     pub fn paint(&mut self, pixmap: &mut Pixmap) {
+        // The source view covers the document entirely.
+        if self.source_view.is_some() {
+            self.paint_source_view(pixmap);
+            return;
+        }
         if self.home_active() {
             self.paint_home(pixmap);
             self.paint_scrollbar(pixmap);
@@ -9571,8 +9949,6 @@ pub enum KeyAction {
     RenameCommit,
     /// Open the home list's row at this index.
     HomeOpen(usize),
-    /// Delete the home list's row at this index.
-    HomeDelete(usize),
     /// The home search query changed: reload the list.
     HomeSearch,
     /// Nothing left to clear: close the window.
@@ -9620,6 +9996,24 @@ impl Tabs {
         // Ctrl on Windows/Linux, Cmd on macOS. Match the logical key: on
         // AZERTY/Dvorak Ctrl+A is not the key labelled A physically.
         let ctrl = modifiers.control_key() || modifiers.super_key();
+        // The whole-document source view owns the screen while it is open
+        // (including Ctrl+E, which must not toggle edit mode underneath it).
+        if self.source_view.is_some() {
+            let action = self.source_key(key, physical, modifiers);
+            if action != KeyAction::Ignored {
+                return action;
+            }
+        }
+        // Ctrl+Shift+E opens the whole-document source view (while it is
+        // open, source_key above owns the chord).
+        if ctrl && modifiers.shift_key() && !modifiers.alt_key() {
+            if let Key::Character(c) = key {
+                if c.eq_ignore_ascii_case("e") {
+                    self.open_source_view();
+                    return KeyAction::Redraw;
+                }
+            }
+        }
         // Edit mode: Ctrl+E toggles it; a cell commits first. Ctrl+Shift+E
         // is the page's whole-document source view (not ported): it does
         // nothing rather than silently toggling edit mode underneath.
@@ -10167,9 +10561,9 @@ fn spawn_remote_opens(
 /// The page's paste rule: an empty tab takes the text, a rendered document
 /// gets a new tab (a paste never replaces what is being read).
 fn apply_pasted_text(view: &mut Tabs, text: &str) {
-    // A paste inside an edit cell inserts at the caret: it never replaces
-    // the tab.
-    if view.cell.is_some() {
+    // A paste inside an editor surface inserts at the caret: it never
+    // replaces the tab.
+    if view.cell.is_some() || view.source_view.is_some() {
         view.cell_insert(text);
         return;
     }
@@ -10185,8 +10579,9 @@ fn apply_pasted_text(view: &mut Tabs, text: &str) {
 /// empty tab or opens a new one - the page's paste rule is that a paste never
 /// replaces a rendered document.
 fn paste_from_clipboard(view: &mut Tabs, window: &tao::window::Window) {
-    // Inside a cell a paste is text at the caret, never a new document.
-    if view.cell.is_some() {
+    // Inside an editor surface a paste is text at the caret, never a new
+    // document.
+    if view.cell.is_some() || view.source_view.is_some() {
         if let Ok(text) = crate::clipboard_text() {
             if !text.is_empty() {
                 view.cell_insert(&text);
@@ -10420,6 +10815,16 @@ pub fn run(
                                     }
                                     AnnChromeHit::None => {}
                                 }
+                                // The source view covers the document: a
+                                // click places its caret.
+                                if view.source_view.is_some() {
+                                    view.source_click(cursor.0 as f32, cursor.1 as f32);
+                                    last_click = None;
+                                    click_count = 1;
+                                    word_anchor = None;
+                                    window.request_redraw();
+                                    return;
+                                }
                                 // Edit mode is modal: a click edits a block
                                 // (or places the cell caret) and nothing
                                 // else. Chrome above is already handled.
@@ -10631,15 +11036,6 @@ pub fn run(
                                     "mdview — {}",
                                     view.title(view.active())
                                 ));
-                                window.request_redraw();
-                            }
-                            KeyAction::HomeDelete(i) => {
-                                with_store(|store| {
-                                    if let Some(row) = view.home.rows.get(i) {
-                                        let _ = store.delete(row.id);
-                                    }
-                                    let _ = view.home.load(store);
-                                });
                                 window.request_redraw();
                             }
                             KeyAction::AnnotationSave => {
