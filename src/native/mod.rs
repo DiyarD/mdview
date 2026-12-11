@@ -5854,6 +5854,12 @@ pub struct NativeView {
     pub home: Home,
     /// The open annotation palette, if any.
     pub annotation_editor: Option<AnnotationEditor>,
+    /// The "Highlight" button under a selection, the count badge, and
+    /// whether the annotations panel is open (hit rects from the last paint).
+    pub propose_rect: Option<tiny_skia::Rect>,
+    pub badge_rect: Option<tiny_skia::Rect>,
+    pub annotation_panel: bool,
+    pub panel_hits: Vec<(tiny_skia::Rect, usize)>,
     cache: GlyphCache,
 }
 
@@ -6001,6 +6007,18 @@ pub struct AnnotationEditor {
     pub y: f32,
     /// Painted hit rects from the last paint.
     pub hits: Vec<(tiny_skia::Rect, AnnAction)>,
+}
+
+/// What a click on the annotation chrome hit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AnnChromeHit {
+    /// The "Highlight" button under the selection.
+    Propose,
+    /// The count badge (the panel toggles).
+    Badge,
+    /// A panel row: the annotation at this painted index was selected.
+    Row(usize),
+    None,
 }
 
 /// The palette's colour names, in the page's order.
@@ -6532,6 +6550,10 @@ impl NativeView {
             annotation_gen: 0,
             home: Home::default(),
             annotation_editor: None,
+            propose_rect: None,
+            badge_rect: None,
+            annotation_panel: false,
+            panel_hits: Vec::new(),
             cache: GlyphCache::new(),
         }
     }
@@ -6823,6 +6845,48 @@ impl NativeView {
             .iter()
             .find(|(r, _)| x >= r.left() && x <= r.right() && y >= r.top() && y <= r.bottom())
             .map(|(_, a)| *a)
+    }
+
+    /// A click on the annotation chrome at (x, y): the propose button, the
+    /// count badge (toggles the panel) or a panel row (selects and reveals the
+    /// annotation). Rects come from the last paint.
+    pub fn annotation_chrome_click(&mut self, x: f32, y: f32) -> AnnChromeHit {
+        let inside = |r: Option<tiny_skia::Rect>| {
+            r.is_some_and(|r| x >= r.left() && x <= r.right() && y >= r.top() && y <= r.bottom())
+        };
+        if inside(self.propose_rect) {
+            return AnnChromeHit::Propose;
+        }
+        if inside(self.badge_rect) {
+            self.annotation_panel = !self.annotation_panel;
+            return AnnChromeHit::Badge;
+        }
+        if self.annotation_panel {
+            let row = self
+                .panel_hits
+                .iter()
+                .find(|(r, _)| x >= r.left() && x <= r.right() && y >= r.top() && y <= r.bottom())
+                .map(|(_, i)| *i);
+            if let Some(i) = row {
+                if let Some(a) = self.annotations.get(i) {
+                    let range = a.range.clone();
+                    self.set_selection(range.start, range.end);
+                    self.reveal_offset(range.start);
+                }
+                return AnnChromeHit::Row(i);
+            }
+        }
+        AnnChromeHit::None
+    }
+
+    /// Scroll so a text offset is visible, a third of the way down (the
+    /// same placement find uses for its current match).
+    pub fn reveal_offset(&mut self, offset: usize) {
+        let Some((_, y, _)) = self.point_at_offset(offset) else { return };
+        let window = self.height as f32;
+        let target = y - window / 3.0;
+        let max = (self.content_height - window).max(0.0);
+        self.scroll = target.clamp(0.0, max);
     }
 
     /// Resolve every stored anchor against the current text.
@@ -7491,6 +7555,7 @@ impl NativeView {
             &self.annotations,
         );
         self.paint_scrollbar(pixmap);
+        self.paint_annotation_chrome(pixmap);
         self.paint_annotation_editor(pixmap);
         self.paint_find_bar(pixmap);
     }
@@ -7672,6 +7737,180 @@ impl NativeView {
         }
         if let Some(editor) = self.annotation_editor.as_mut() {
             editor.hits = hits;
+        }
+    }
+
+    /// The annotation chrome over the document: the propose button under a
+    /// selection, the count badge and the annotations panel. Fills their hit
+    /// rects for the click handler.
+    fn paint_annotation_chrome(&mut self, out: &mut Pixmap) {
+        let s = self.scale;
+        let theme = self.theme;
+        let accent = accent(theme);
+        let (w, h) = (self.width as f32, self.height as f32);
+        let fg = color(theme.fg);
+        let quote = color(theme.quote);
+        let label_size = BODY * 0.72 * s;
+
+        // Propose: a small button under the end of a non-empty selection.
+        self.propose_rect = None;
+        let selection = self.selection_range().filter(|r| r.end > r.start);
+        if let (Some(range), None) = (selection, self.annotation_editor.as_ref()) {
+            let point = match self.point_at_offset(range.end) {
+                Some(p) => Some(p),
+                None => self.point_at_offset(range.start),
+            };
+            if let Some((x, y, lh)) = point {
+                let text = "Highlight";
+                let lw =
+                    self.engine.text_layout(text, 1.0e6, label_size, SANS, fg, &[], 1.2).width();
+                let th =
+                    self.engine.text_layout(text, 1.0e6, label_size, SANS, fg, &[], 1.2).height();
+                let bw = lw + 14.0 * s;
+                let bh = 20.0 * s;
+                let bx = (x + 6.0 * s).min(w - bw - 8.0 * s).max(8.0 * s);
+                let by = (y + lh + 3.0 * s).min(h - bh - 8.0 * s).max(8.0 * s);
+                if let Some(rect) = tiny_skia::Rect::from_xywh(bx, by, bw, bh) {
+                    if let Some(path) = rounded_rect_path(rect, 5.0 * s) {
+                        let mut fill = Paint::default();
+                        fill.set_color_rgba8(theme.card[0], theme.card[1], theme.card[2], 255);
+                        out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+                        let mut stroke = Paint::default();
+                        stroke.set_color_rgba8(accent[0], accent[1], accent[2], 255);
+                        let line = tiny_skia::Stroke { width: s, ..Default::default() };
+                        out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+                    }
+                    let _ = self.paint_line(
+                        out,
+                        text,
+                        label_size,
+                        SANS,
+                        fg,
+                        bx + (bw - lw) / 2.0,
+                        by + (bh - th) / 2.0,
+                        bw - 4.0 * s,
+                    );
+                    self.propose_rect = Some(rect);
+                }
+            }
+        }
+
+        // Badge: the highlight count at the bottom-right; toggles the panel.
+        self.badge_rect = None;
+        let count = self.annotations.len();
+        let mut badge_top = h;
+        if count > 0 {
+            let text = format!("{count} highlight{}", if count == 1 { "" } else { "s" });
+            let tw =
+                self.engine.text_layout(&text, 1.0e6, label_size, SANS, quote, &[], 1.2).width();
+            let th =
+                self.engine.text_layout(&text, 1.0e6, label_size, SANS, quote, &[], 1.2).height();
+            let bw = tw + 20.0 * s;
+            let bh = 20.0 * s;
+            let bx = w - bw - 16.0 * s;
+            let by = h - bh - 16.0 * s;
+            if let Some(rect) = tiny_skia::Rect::from_xywh(bx, by, bw, bh) {
+                if let Some(path) = rounded_rect_path(rect, 10.0 * s) {
+                    let mut fill = Paint::default();
+                    fill.set_color_rgba8(theme.card[0], theme.card[1], theme.card[2], 255);
+                    out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+                    let mut stroke = Paint::default();
+                    let edge: [u8; 4] = if self.annotation_panel {
+                        accent
+                    } else {
+                        [theme.border[0], theme.border[1], theme.border[2], 255]
+                    };
+                    stroke.set_color_rgba8(edge[0], edge[1], edge[2], 255);
+                    let line = tiny_skia::Stroke { width: s, ..Default::default() };
+                    out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+                }
+                let _ = self.paint_line(
+                    out,
+                    &text,
+                    label_size,
+                    SANS,
+                    quote,
+                    bx + 10.0 * s,
+                    by + (bh - th) / 2.0,
+                    bw - 4.0 * s,
+                );
+                self.badge_rect = Some(rect);
+                badge_top = by;
+            }
+        }
+
+        // Panel: the highlights and notes, above the badge.
+        self.panel_hits.clear();
+        if !self.annotation_panel || count == 0 {
+            return;
+        }
+        let pw = 300.0 * s;
+        let row_h = 34.0 * s;
+        let max_rows = (((h * 0.5) - 16.0 * s) / row_h).floor().max(1.0) as usize;
+        let rows = count.min(max_rows);
+        let ph = rows as f32 * row_h + 16.0 * s;
+        let px = w - pw - 16.0 * s;
+        let py = badge_top - 8.0 * s - ph;
+        let Some(card) = tiny_skia::Rect::from_xywh(px, py, pw, ph) else { return };
+        if let Some(path) = rounded_rect_path(card, 8.0 * s) {
+            let mut fill = Paint::default();
+            fill.set_color_rgba8(theme.card[0], theme.card[1], theme.card[2], 255);
+            out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+            let mut stroke = Paint::default();
+            stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+            let line = tiny_skia::Stroke { width: s, ..Default::default() };
+            out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+        }
+        let entries: Vec<(String, String, [u8; 4])> = (0..rows)
+            .map(|i| {
+                let painted = &self.annotations[i];
+                let loaded = self.anchors.iter().find(|a| a.id == painted.id);
+                (
+                    loaded.map(|a| a.anchor.exact.clone()).unwrap_or_default(),
+                    loaded.map(|a| a.note.clone()).unwrap_or_default(),
+                    painted.color,
+                )
+            })
+            .collect();
+        let one_line = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        for (i, (exact, note, color)) in entries.iter().enumerate() {
+            let ry = py + 8.0 * s + i as f32 * row_h;
+            let Some(rect) = tiny_skia::Rect::from_xywh(px + 2.0 * s, ry, pw - 4.0 * s, row_h)
+            else {
+                continue;
+            };
+            let mut dot = Paint::default();
+            dot.set_color_rgba8(color[0], color[1], color[2], 255);
+            if let Some(d) =
+                tiny_skia::Rect::from_xywh(px + 12.0 * s, ry + row_h / 2.0 - 4.0 * s, 8.0 * s, 8.0 * s)
+            {
+                out.fill_rect(d, &dot, Transform::identity(), None);
+            }
+            let exact = one_line(exact);
+            let note = one_line(note);
+            let _ = self.paint_line(
+                out,
+                &exact,
+                BODY * 0.8 * s,
+                SANS,
+                fg,
+                px + 26.0 * s,
+                ry + 4.0 * s,
+                pw - 36.0 * s,
+            );
+            if !note.is_empty() {
+                let _ = self.paint_line(
+                    out,
+                    &note,
+                    BODY * 0.7 * s,
+                    SANS,
+                    quote,
+                    px + 26.0 * s,
+                    ry + 18.0 * s,
+                    pw - 36.0 * s,
+                );
+            }
+            self.panel_hits.push((rect, i));
         }
     }
 
@@ -8451,6 +8690,11 @@ impl Tabs {
         let ctrl = modifiers.control_key() || modifiers.super_key();
         if ctrl {
             match key {
+                Key::Character(c) if c.eq_ignore_ascii_case("a") && modifiers.shift_key() => {
+                    // Ctrl+Shift+A toggles the annotations panel.
+                    self.annotation_panel = !self.annotation_panel;
+                    return KeyAction::Redraw;
+                }
                 Key::Character(c) if c.eq_ignore_ascii_case("a") => {
                     self.select_all();
                     return KeyAction::Redraw;
@@ -8515,6 +8759,11 @@ impl Tabs {
             if action != KeyAction::Ignored {
                 return action;
             }
+        }
+        // The annotations panel closes on Escape before the document sees it.
+        if self.annotation_panel && matches!(key, Key::Escape) {
+            self.annotation_panel = false;
+            return KeyAction::Redraw;
         }
         let step = SCROLL_STEP * self.scale;
         let page = self.height as f32 * 0.9;
@@ -8839,6 +9088,31 @@ fn apply_palette_change(view: &Tabs, change: PaletteChange, store: Option<&crate
     }
 }
 
+/// Store the current selection as a yellow annotation and repaint it. Does
+/// nothing without a selection; an unsaved document has no row to attach to.
+fn add_selection_annotation(view: &mut Tabs, dark: bool) {
+    let Some(anchor) = view.anchor_selection() else { return };
+    let doc = view.saved_id;
+    if let Some(id) = doc {
+        with_store(|store| {
+            let _ = store.annotation_add(
+                id,
+                &anchor.exact,
+                &anchor.prefix,
+                &anchor.suffix,
+                anchor.start as i64,
+                anchor.end as i64,
+                "yellow",
+                "",
+            );
+        });
+    }
+    load_annotations(view, doc, dark);
+    // The page deselects after proposing: the new highlight must be visible,
+    // and the propose button hides with the selection.
+    view.clear_selection();
+}
+
 /// Write the open palette's colour and note to the store, and keep the view's
 /// copy of the anchor's note in sync (it feeds the next palette open).
 fn save_editor_note(view: &mut Tabs, store: &crate::db::Store) {
@@ -9146,6 +9420,20 @@ pub fn run(
                                     window.request_redraw();
                                     return;
                                 }
+                                // The propose button, badge and panel sit over
+                                // the document too.
+                                match view.annotation_chrome_click(cursor.0 as f32, cursor.1 as f32) {
+                                    AnnChromeHit::Propose => {
+                                        add_selection_annotation(&mut view, dark);
+                                        window.request_redraw();
+                                        return;
+                                    }
+                                    AnnChromeHit::Badge | AnnChromeHit::Row(_) => {
+                                        window.request_redraw();
+                                        return;
+                                    }
+                                    AnnChromeHit::None => {}
+                                }
                                 // The home screen has its own targets: the
                                 // search field, Browse, and each saved row.
                                 if view.home_active() {
@@ -9280,27 +9568,8 @@ pub fn run(
                             }
                             KeyAction::AnnotateAdd => {
                                 // Ctrl+Alt+H: highlight the selection.
-                                if let Some(anchor) = view.anchor_selection() {
-                                    let doc = view.saved_id;
-                                    if let Some(id) = doc {
-                                        if let Ok(store) = crate::db::store() {
-                                            if let Ok(store) = store.lock() {
-                                                let _ = store.annotation_add(
-                                                    id,
-                                                    &anchor.exact,
-                                                    &anchor.prefix,
-                                                    &anchor.suffix,
-                                                    anchor.start as i64,
-                                                    anchor.end as i64,
-                                                    "yellow",
-                                                    "",
-                                                );
-                                            }
-                                        }
-                                    }
-                                    load_annotations(&mut view, doc, dark);
-                                    window.request_redraw();
-                                }
+                                add_selection_annotation(&mut view, dark);
+                                window.request_redraw();
                             }
                             KeyAction::AnnotateRemove => {
                                 // Ctrl+Alt+D: remove the annotations the
@@ -11184,9 +11453,9 @@ mod tests {
         assert!(moved > start);
         assert_eq!(view.annotations()[0].range, moved..moved + 14);
         // Painting the annotation changes pixels where no other layer is.
-        let mut plain = Pixmap::new(1100, 750).unwrap();
-        view.set_annotations(&[]);
-        view.paint(&mut plain);
+        // Compare only the highlight layer (paint_highlights): the window
+        // chrome added around it (badge, propose button) is a different
+        // layer and must not leak into the masks.
         view.set_annotations(&[LoadedAnnotation {
             id: None,
             anchor: anchor("marked passage", "", "", moved, moved + 14),
@@ -11205,15 +11474,46 @@ mod tests {
                 .map(|(i, _)| i)
                 .collect()
         };
-        let ann_mask = changed(&plain, &painted);
+        let mut blank = Pixmap::new(1100, 750).unwrap();
+        let mut ann_layer = Pixmap::new(1100, 750).unwrap();
+        let mut sel_layer = Pixmap::new(1100, 750).unwrap();
+        {
+            let laid = view.laid.as_ref().unwrap();
+            let theme = view.theme;
+            let scroll = view.scroll;
+            let mut cache = GlyphCache::new();
+            paint_highlights(&mut blank, laid, &theme, scroll, &mut cache, None, &[], None, &[]);
+            let mut cache = GlyphCache::new();
+            paint_highlights(
+                &mut ann_layer,
+                laid,
+                &theme,
+                scroll,
+                &mut cache,
+                None,
+                &[],
+                None,
+                &view.annotations,
+            );
+            let sel = moved..moved + 14;
+            let mut cache = GlyphCache::new();
+            paint_highlights(
+                &mut sel_layer,
+                laid,
+                &theme,
+                scroll,
+                &mut cache,
+                Some(&sel),
+                &[],
+                None,
+                &[],
+            );
+        }
+        let ann_mask = changed(&blank, &ann_layer);
         assert!(!ann_mask.is_empty(), "annotation not painted");
         // The same range selected paints the same cells: the annotation is
         // confined to its own range, not just painted somewhere.
-        view.set_annotations(&[]);
-        view.selection = Some(Selection { anchor: moved, focus: moved + 14 });
-        let mut selected = Pixmap::new(1100, 750).unwrap();
-        view.paint(&mut selected);
-        assert_eq!(ann_mask, changed(&plain, &selected), "annotation mask is not its range");
+        assert_eq!(ann_mask, changed(&blank, &sel_layer), "annotation mask is not its range");
     }
 
     #[test]

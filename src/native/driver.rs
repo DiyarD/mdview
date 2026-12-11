@@ -248,6 +248,57 @@ impl Driver {
         true
     }
 
+    /// Click the propose button under the selection (painting first for its
+    /// rect). The chrome click handler mirrors the window's.
+    pub fn click_propose(&mut self) -> AnnChromeHit {
+        let mut pixmap = Pixmap::new(self.width, self.height).expect("pixmap");
+        self.tabs.paint(&mut pixmap);
+        let Some(r) = self.tabs.propose_rect else { return AnnChromeHit::None };
+        self.chrome_click(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0)
+    }
+
+    /// Click the count badge (toggles the panel).
+    pub fn click_badge(&mut self) -> AnnChromeHit {
+        let mut pixmap = Pixmap::new(self.width, self.height).expect("pixmap");
+        self.tabs.paint(&mut pixmap);
+        let Some(r) = self.tabs.badge_rect else { return AnnChromeHit::None };
+        self.chrome_click(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0)
+    }
+
+    /// Click panel row `i`.
+    pub fn click_panel_row(&mut self, i: usize) -> AnnChromeHit {
+        let mut pixmap = Pixmap::new(self.width, self.height).expect("pixmap");
+        self.tabs.paint(&mut pixmap);
+        let Some(r) = self.tabs.panel_hits.iter().find(|(_, n)| *n == i).map(|(r, _)| *r) else {
+            return AnnChromeHit::None;
+        };
+        self.chrome_click(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0)
+    }
+
+    /// The event loop's annotation-chrome work.
+    fn chrome_click(&mut self, x: f32, y: f32) -> AnnChromeHit {
+        let hit = self.tabs.annotation_chrome_click(x, y);
+        if hit == AnnChromeHit::Propose {
+            let anchor = self.tabs.anchor_selection();
+            if let (Some(store), Some(id), Some(a)) =
+                (self.store.as_ref(), self.tabs.saved_id, anchor)
+            {
+                let _ = store.annotation_add(
+                    id,
+                    &a.exact,
+                    &a.prefix,
+                    &a.suffix,
+                    a.start as i64,
+                    a.end as i64,
+                    "yellow",
+                    "",
+                );
+            }
+            self.load_annotations(false);
+        }
+        hit
+    }
+
     /// The document's text index: what select-all plus copy would put on the
     /// clipboard (page chrome excluded).
     pub fn text(&mut self) -> String {
@@ -508,5 +559,37 @@ mod checks {
         assert!(d.click_palette(AnnAction::Delete));
         assert!(d.tabs.annotation_editor.is_none());
         assert!(d.store.as_ref().unwrap().annotation_list(doc_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn propose_badge_and_panel_follow_the_annotations() {
+        let mut d = Driver::new("alpha beta gamma\n");
+        d.store = Some(crate::db::Store::open_in_memory().expect("store"));
+        let doc_id = {
+            let store = d.store.as_ref().unwrap();
+            store
+                .save(None, "doc", "alpha beta gamma\n", "", "paste", "")
+                .expect("save")
+                .id
+        };
+        d.tabs.saved_id = Some(doc_id);
+        // A selection reveals the propose button; clicking it stores a
+        // highlight on the row.
+        d.shortcut('a');
+        assert_eq!(d.click_propose(), AnnChromeHit::Propose);
+        let rows = d.store.as_ref().unwrap().annotation_list(doc_id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].color, "yellow");
+        d.load_annotations(false);
+        assert_eq!(d.tabs.annotations().len(), 1);
+        // The badge opens the panel, and a row selects its annotation.
+        assert_eq!(d.click_badge(), AnnChromeHit::Badge);
+        assert!(d.tabs.annotation_panel);
+        assert_eq!(d.click_panel_row(0), AnnChromeHit::Row(0));
+        assert!(d.tabs.selection.is_some());
+        // Ctrl+Shift+A toggles the panel too.
+        let shift_ctrl = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        d.press(KeyCode::KeyA, Key::Character("A"), shift_ctrl);
+        assert!(!d.tabs.annotation_panel);
     }
 }
