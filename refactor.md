@@ -981,7 +981,9 @@ apply that did not save, an immediate home delete, no note marker - are fixed an
 handful of purely cosmetic page assertions (toolbar button geometry, empty-state copy) have no
 native counterpart because that chrome differs. The PDF output is gated separately by
 `tools/compare-pdf-parity.js`. Deleting `wry`, CM6 and the JS assets waits for the one release
-behind `--webview`, as the plan sequences it (confirmed 2026-12-11).
+behind `--webview`, as the plan sequences it (confirmed 2026-12-11). GitHub Actions CI
+(`.github/workflows/ci.yml`, `e0986b2`) runs the Windows build and suite and checks Linux and
+macOS, so the remaining ungated Win32 code surfaces as real compiler errors on those runners.
 
 **Page-only checks and their native equivalents.** Some of the page's checks assert the web
 architecture itself (the IPC bridge, CM6's DOM, async re-render races). Those cannot be ported
