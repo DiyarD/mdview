@@ -35,6 +35,10 @@ use crate::doc::{
 /// Phase 6: pagination for printing, and the PDF backend that follows.
 pub mod print;
 
+/// Headless driver for the native window's behaviour checks (tests only).
+#[cfg(test)]
+mod driver;
+
 /// Phase 7: math and diagrams (RaTeX, Merman, resvg).
 pub mod media;
 
@@ -7382,11 +7386,17 @@ impl Tabs {
         self.active = self.tabs.len() - 1;
     }
 
-    /// Close tab `i`. The last tab never closes: the window keeps one.
-    /// Returns whether anything closed.
+    /// Close tab `i`. The last tab never leaves the window: closing it resets
+    /// it to a fresh empty tab, as the page does. Returns whether anything
+    /// changed.
     pub fn close(&mut self, i: usize) -> bool {
-        if self.tabs.len() <= 1 || i >= self.tabs.len() {
+        if i >= self.tabs.len() {
             return false;
+        }
+        if self.tabs.len() == 1 {
+            self.tabs[0].set_document("", String::new());
+            self.tabs[0].base = None;
+            return true;
         }
         self.tabs.remove(i);
         if self.active >= self.tabs.len() {
@@ -7418,6 +7428,136 @@ impl std::ops::Deref for Tabs {
 impl std::ops::DerefMut for Tabs {
     fn deref_mut(&mut self) -> &mut NativeView {
         &mut self.tabs[self.active]
+    }
+}
+
+/// What one key event asked for. The view resolves everything it can itself;
+/// the event loop (or a test driver) performs the external side effects.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyAction {
+    /// The key did nothing here.
+    Ignored,
+    /// The view changed: redraw.
+    Redraw,
+    /// Paste the clipboard into the view.
+    Paste,
+    /// Export the active document as a PDF.
+    ExportPdf,
+    /// Open the file dialog.
+    OpenFile,
+    /// Store the selection as an annotation.
+    AnnotateAdd,
+    /// Delete the annotations the selection touches.
+    AnnotateRemove,
+    /// Nothing left to clear: close the window.
+    Exit,
+}
+
+impl Tabs {
+    /// One key press, resolved against the view: shortcuts, the find bar's
+    /// typing, caret movement and scrolling. This is the single source of
+    /// truth for keyboard behavior - the event loop only performs the
+    /// returned external action, and the test driver calls the same method.
+    pub fn key(
+        &mut self,
+        key: &tao::keyboard::Key<'_>,
+        physical: tao::keyboard::KeyCode,
+        modifiers: tao::keyboard::ModifiersState,
+    ) -> KeyAction {
+        use tao::keyboard::{Key, KeyCode};
+        // Ctrl on Windows/Linux, Cmd on macOS. Match the logical key: on
+        // AZERTY/Dvorak Ctrl+A is not the key labelled A physically.
+        let ctrl = modifiers.control_key() || modifiers.super_key();
+        if ctrl {
+            match key {
+                Key::Character(c) if c.eq_ignore_ascii_case("a") => {
+                    self.select_all();
+                    return KeyAction::Redraw;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("c") => {
+                    if let Some(Err(err)) = self.copy_selection() {
+                        eprintln!("mdview: copy failed: {err}");
+                    }
+                    return KeyAction::Redraw;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("v") && !modifiers.alt_key() => {
+                    return KeyAction::Paste;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("o") && !modifiers.alt_key() => {
+                    return KeyAction::OpenFile;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("p") => {
+                    // Print: paginate and write a PDF beside the document
+                    // (there is no native print dialog yet).
+                    return KeyAction::ExportPdf;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("h") && modifiers.alt_key() => {
+                    return KeyAction::AnnotateAdd;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("d") && modifiers.alt_key() => {
+                    return KeyAction::AnnotateRemove;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("w") => {
+                    self.close(self.active());
+                    return KeyAction::Redraw;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("t") => {
+                    self.open("", String::new());
+                    return KeyAction::Redraw;
+                }
+                Key::Character(c) if c.eq_ignore_ascii_case("f") => {
+                    self.open_find();
+                    return KeyAction::Redraw;
+                }
+                _ => {}
+            }
+        }
+        // While the find bar is open it owns typing: every printable key
+        // edits the query, Enter navigates, Escape closes. Other shortcuts
+        // (arrows, scrolling) stay out of the way.
+        if self.find_is_open() {
+            if !ctrl {
+                self.find_key(key, modifiers.shift_key());
+            }
+            return KeyAction::Redraw;
+        }
+        let step = SCROLL_STEP * self.scale;
+        let page = self.height as f32 * 0.9;
+        // With a caret, arrows and home/end move it (Shift extends); without
+        // one they keep scrolling, as in a browser's reading mode.
+        let shift = modifiers.shift_key();
+        let caret = self.selection.is_some();
+        match physical {
+            KeyCode::ArrowLeft if caret => self.caret_step(-1, shift),
+            KeyCode::ArrowRight if caret => self.caret_step(1, shift),
+            KeyCode::ArrowUp if caret => self.caret_line(-1, shift),
+            KeyCode::ArrowDown if caret => self.caret_line(1, shift),
+            KeyCode::Home if caret => self.caret_home_end(false, shift, ctrl),
+            KeyCode::End if caret => self.caret_home_end(true, shift, ctrl),
+            KeyCode::Tab => {
+                let n = self.len();
+                if n > 1 {
+                    let a = self.active();
+                    self.activate(if shift { (a + n - 1) % n } else { (a + 1) % n });
+                }
+            }
+            KeyCode::ArrowDown => self.scroll_by(-step),
+            KeyCode::ArrowUp => self.scroll_by(step),
+            KeyCode::PageDown | KeyCode::Space => self.scroll_by(-page),
+            KeyCode::PageUp => self.scroll_by(page),
+            KeyCode::Home => self.scroll_top(),
+            KeyCode::End => self.scroll_bottom(),
+            KeyCode::Escape => {
+                // Escape clears a selection first, then exits.
+                if self.selection.is_some() {
+                    self.clear_selection();
+                } else {
+                    return KeyAction::Exit;
+                }
+            }
+            _ => return KeyAction::Ignored,
+        }
+        KeyAction::Redraw
     }
 }
 
@@ -7933,152 +8073,62 @@ pub fn run(
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
                     use tao::event::ElementState;
-                    use tao::keyboard::{Key, KeyCode};
                     if event.state == ElementState::Pressed {
-                        // Ctrl on Windows/Linux, Cmd on macOS. Match the
-                        // logical key: on AZERTY/Dvorak Ctrl+A is not the key
-                        // labelled A physically.
-                        let ctrl = modifiers.control_key() || modifiers.super_key();
-                        if ctrl {
-                            match &event.logical_key {
-                                Key::Character(c) if c.eq_ignore_ascii_case("a") => {
-                                    view.select_all();
-                                    window.request_redraw();
-                                    return;
-                                }
-                                Key::Character(c) if c.eq_ignore_ascii_case("c") => {
-                                    if let Some(Err(err)) = view.copy_selection() {
-                                        eprintln!("mdview: copy failed: {err}");
-                                    }
-                                    return;
-                                }
-                                Key::Character(c)
-                                    if c.eq_ignore_ascii_case("v") && !modifiers.alt_key() =>
-                                {
-                                    paste_from_clipboard(&mut view, &window);
-                                    return;
-                                }
+                        match view.key(&event.logical_key, event.physical_key, modifiers) {
+                            KeyAction::Ignored => {}
+                            KeyAction::Redraw => {
+                                // The title follows the active document, so
+                                // closing or switching tabs retitles at once.
+                                window.set_title(&format!("mdview — {}", view.title(view.active())));
+                                window.request_redraw();
+                            }
+                            KeyAction::Paste => paste_from_clipboard(&mut view, &window),
+                            KeyAction::ExportPdf => export_pdf(&view),
+                            KeyAction::OpenFile => {
                                 #[cfg(target_os = "windows")]
-                                Key::Character(c)
-                                    if c.eq_ignore_ascii_case("o") && !modifiers.alt_key() =>
-                                {
-                                    open_file_dialog(&mut view, &window);
-                                    return;
-                                }
-                                Key::Character(c) if c.eq_ignore_ascii_case("p") => {
-                                    // Print: paginate and write a PDF beside
-                                    // the document (there is no native print
-                                    // dialog yet).
-                                    export_pdf(&view);
-                                    return;
-                                }
-                                Key::Character(c) if c.eq_ignore_ascii_case("h") && modifiers.alt_key() => {
-                                    // Ctrl+Alt+H: highlight the selection.
-                                    if let Some(anchor) = view.anchor_selection() {
-                                        if let Some(id) = document_id {
-                                            if let Ok(store) = crate::db::store() {
-                                                if let Ok(store) = store.lock() {
-                                                    let _ = store.annotation_add(
-                                                        id,
-                                                        &anchor.exact,
-                                                        &anchor.prefix,
-                                                        &anchor.suffix,
-                                                        anchor.start as i64,
-                                                        anchor.end as i64,
-                                                        "yellow",
-                                                        "",
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        load_annotations(&mut view, document_id, dark);
-                                        window.request_redraw();
-                                    }
-                                    return;
-                                }
-                                Key::Character(c) if c.eq_ignore_ascii_case("d") && modifiers.alt_key() => {
-                                    // Ctrl+Alt+D: remove the annotations the
-                                    // selection touches.
-                                    let ids = view.annotation_ids_in_selection();
-                                    if !ids.is_empty() {
+                                open_file_dialog(&mut view, &window);
+                            }
+                            KeyAction::AnnotateAdd => {
+                                // Ctrl+Alt+H: highlight the selection.
+                                if let Some(anchor) = view.anchor_selection() {
+                                    if let Some(id) = document_id {
                                         if let Ok(store) = crate::db::store() {
                                             if let Ok(store) = store.lock() {
-                                                for id in ids {
-                                                    let _ = store.annotation_delete(id);
-                                                }
+                                                let _ = store.annotation_add(
+                                                    id,
+                                                    &anchor.exact,
+                                                    &anchor.prefix,
+                                                    &anchor.suffix,
+                                                    anchor.start as i64,
+                                                    anchor.end as i64,
+                                                    "yellow",
+                                                    "",
+                                                );
                                             }
                                         }
-                                        load_annotations(&mut view, document_id, dark);
-                                        window.request_redraw();
                                     }
-                                    return;
-                                }
-                                Key::Character(c) if c.eq_ignore_ascii_case("w") => {
-                                    view.close(view.active());
-                                    window.set_title(&format!(
-                                        "mdview — {}",
-                                        view.title(view.active())
-                                    ));
+                                    load_annotations(&mut view, document_id, dark);
                                     window.request_redraw();
-                                    return;
                                 }
-                                Key::Character(c) if c.eq_ignore_ascii_case("f") => {
-                                    view.open_find();
+                            }
+                            KeyAction::AnnotateRemove => {
+                                // Ctrl+Alt+D: remove the annotations the
+                                // selection touches.
+                                let ids = view.annotation_ids_in_selection();
+                                if !ids.is_empty() {
+                                    if let Ok(store) = crate::db::store() {
+                                        if let Ok(store) = store.lock() {
+                                            for id in ids {
+                                                let _ = store.annotation_delete(id);
+                                            }
+                                        }
+                                    }
+                                    load_annotations(&mut view, document_id, dark);
                                     window.request_redraw();
-                                    return;
-                                }
-                                _ => {}
-                            }
-                        }
-                        // While the find bar is open it owns typing: every
-                        // printable key edits the query, Enter navigates,
-                        // Escape closes. Other shortcuts (arrows, scrolling)
-                        // stay out of the way.
-                        if view.find_is_open() {
-                            if !ctrl {
-                                view.find_key(&event.logical_key, modifiers.shift_key());
-                            }
-                            window.request_redraw();
-                            return;
-                        }
-                        let step = SCROLL_STEP * view.scale;
-                        let page = view.height as f32 * 0.9;
-                        // With a caret, arrows and home/end move it (Shift
-                        // extends); without one they keep scrolling, as in a
-                        // browser's reading mode.
-                        let shift = modifiers.shift_key();
-                        let caret = view.selection.is_some();
-                        match event.physical_key {
-                            KeyCode::ArrowLeft if caret => view.caret_step(-1, shift),
-                            KeyCode::ArrowRight if caret => view.caret_step(1, shift),
-                            KeyCode::ArrowUp if caret => view.caret_line(-1, shift),
-                            KeyCode::ArrowDown if caret => view.caret_line(1, shift),
-                            KeyCode::Home if caret => view.caret_home_end(false, shift, ctrl),
-                            KeyCode::End if caret => view.caret_home_end(true, shift, ctrl),
-                            KeyCode::Tab => {
-                                let n = view.len();
-                                if n > 1 {
-                                    let a = view.active();
-                                    view.activate(if modifiers.shift_key() { (a + n - 1) % n } else { (a + 1) % n });
                                 }
                             }
-                            KeyCode::ArrowDown => view.scroll_by(-step),
-                            KeyCode::ArrowUp => view.scroll_by(step),
-                            KeyCode::PageDown | KeyCode::Space => view.scroll_by(-page),
-                            KeyCode::PageUp => view.scroll_by(page),
-                            KeyCode::Home => view.scroll_top(),
-                            KeyCode::End => view.scroll_bottom(),
-                            KeyCode::Escape => {
-                                // Escape clears a selection first, then exits.
-                                if view.selection.is_some() {
-                                    view.clear_selection();
-                                } else {
-                                    *control_flow = ControlFlow::Exit;
-                                }
-                            }
-                            _ => return,
+                            KeyAction::Exit => *control_flow = ControlFlow::Exit,
                         }
-                        window.request_redraw();
                     }
                 }
                 WindowEvent::DroppedFile(path) => match view.open_path(&path) {
@@ -10578,11 +10628,15 @@ mod tests {
         // Switching back restores the first tab's state.
         tabs.activate(0);
         assert_eq!(tabs.selection_text().unwrap(), "alpha");
-        // Closing the active tab focuses a neighbour; the last one stays.
+        // Closing the active tab focuses a neighbour; the last one resets to
+        // a fresh empty tab instead of leaving the window (the page's rule).
         assert!(tabs.close(0));
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs.active(), 0);
-        assert!(!tabs.close(0), "the last tab must not close");
+        assert!(tabs.close(0), "the last tab resets, it does not leave");
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs.title(0), "mdview");
+        assert!(tabs.document.blocks.is_empty());
         // An unnamed document titles itself mdview.
         tabs.open("x\n", String::new());
         assert_eq!(tabs.title(1), "mdview");
