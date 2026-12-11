@@ -79,6 +79,20 @@ impl Driver {
                     self.tabs.rename(Some(store), &name).expect("rename in the driver store");
                 }
             }
+            KeyAction::HomeSearch => self.reload_home(),
+            KeyAction::HomeOpen(i) => {
+                if let Some(store) = &self.store {
+                    open_saved(&mut self.tabs, store, i);
+                }
+            }
+            KeyAction::HomeDelete(i) => {
+                if let Some(store) = &self.store {
+                    if let Some(row) = self.tabs.home.rows.get(i) {
+                        let _ = store.delete(row.id);
+                    }
+                }
+                self.reload_home();
+            }
             _ => {}
         }
         action
@@ -134,6 +148,56 @@ impl Driver {
         match what {
             Visible::FindBar => self.tabs.find_is_open(),
             Visible::Tabs(n) => self.tabs.len() == n,
+        }
+    }
+
+    /// Load the home tab's rows from the driver store, if any (the window
+    /// does this when the list changes).
+    pub fn reload_home(&mut self) {
+        if let Some(store) = &self.store {
+            let _ = self.tabs.home.load(store);
+        }
+    }
+
+    /// A click on the home screen at (x, y): the screen is painted first so
+    /// the hit rects are the ones the window would use.
+    pub fn click_home(&mut self, x: f32, y: f32) -> HomeHit {
+        let mut pixmap = Pixmap::new(self.width, self.height).expect("pixmap");
+        self.tabs.paint(&mut pixmap);
+        let hit = self.tabs.home_click(x, y);
+        match hit {
+            HomeHit::Open(i) => {
+                if let Some(store) = &self.store {
+                    open_saved(&mut self.tabs, store, i);
+                }
+            }
+            HomeHit::Delete(i) => {
+                if let Some(store) = &self.store {
+                    if let Some(row) = self.tabs.home.rows.get(i) {
+                        let _ = store.delete(row.id);
+                    }
+                }
+                self.reload_home();
+            }
+            _ => {}
+        }
+        hit
+    }
+
+    /// Click the center of a named home target (painting first for its rect).
+    pub fn click_home_target(&mut self, target: HomeHit) -> HomeHit {
+        let mut pixmap = Pixmap::new(self.width, self.height).expect("pixmap");
+        self.tabs.paint(&mut pixmap);
+        let rect = match target {
+            HomeHit::Search => self.tabs.home.search_rect,
+            HomeHit::Browse => self.tabs.home.browse_rect,
+            HomeHit::Open(i) => self.tabs.home.rows.get(i).and_then(|r| r.rect),
+            HomeHit::Delete(i) => self.tabs.home.rows.get(i).and_then(|r| r.delete_rect),
+            HomeHit::Blur => None,
+        };
+        match rect {
+            Some(r) => self.click_home(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0),
+            None => HomeHit::Blur,
         }
     }
 
@@ -317,5 +381,44 @@ mod checks {
         d.press(KeyCode::Escape, Key::Escape, ModifiersState::empty());
         assert!(d.tabs.renaming.is_none());
         assert_eq!(d.tabs.name, "new");
+    }
+
+    #[test]
+    fn home_lists_searches_and_opens_saved_documents() {
+        let mut d = Driver::new("");
+        d.store = Some(crate::db::Store::open_in_memory().expect("store"));
+        let alpha = {
+            let store = d.store.as_ref().unwrap();
+            store.save(None, "Alpha notes", "# Alpha\n\nalpha body", "", "paste", "").unwrap().id
+        };
+        d.store
+            .as_ref()
+            .unwrap()
+            .save(None, "Beta notes", "# Beta\n\nbeta body", "", "paste", "")
+            .unwrap();
+        d.reload_home();
+        assert_eq!(d.tabs.home.rows.len(), 2, "empty query lists recents");
+        // Clicking the search field focuses it; typing filters the list.
+        assert_eq!(d.click_home_target(HomeHit::Search), HomeHit::Search);
+        assert!(d.tabs.home.focused);
+        d.type_text("alpha");
+        assert_eq!(d.tabs.home.query, "alpha");
+        assert_eq!(d.tabs.home.rows.len(), 1);
+        assert_eq!(d.tabs.home.rows[0].id, alpha);
+        // Enter opens the first result in a new tab, with its row id.
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::empty());
+        assert!(d.visible(Visible::Tabs(2)));
+        assert_eq!(d.tabs.name, "Alpha notes");
+        assert_eq!(d.tabs.saved_id, Some(alpha));
+        // Back on the home tab, deleting a row removes it from the store.
+        d.tabs.activate(0);
+        d.tabs.home.focused = false;
+        d.tabs.home.query.clear();
+        d.tabs.home.caret = 0;
+        d.reload_home();
+        assert_eq!(d.tabs.home.rows.len(), 2);
+        let doomed = d.tabs.home.rows[0].id;
+        assert_eq!(d.click_home_target(HomeHit::Delete(0)), HomeHit::Delete(0));
+        assert!(d.store.as_ref().unwrap().open_document(doomed).unwrap().is_none());
     }
 }

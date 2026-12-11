@@ -5847,6 +5847,8 @@ pub struct NativeView {
     anchors: Vec<LoadedAnnotation>,
     pub annotations: Vec<PaintedAnnotation>,
     annotation_gen: u64,
+    /// The empty tab's home screen (welcome text, saved-document search).
+    pub home: Home,
     cache: GlyphCache,
 }
 
@@ -5861,6 +5863,156 @@ pub struct Find {
     /// The layout generation the matches belong to: after a document or
     /// window-size change they are recomputed before anything is painted.
     gen: u64,
+}
+
+/// One row of the home screen's saved-document list.
+#[derive(Clone, Debug)]
+pub struct HomeRow {
+    pub id: i64,
+    pub title: String,
+    /// Relative time ("3m ago"), the page's `relTime`.
+    pub meta: String,
+    pub snippet: String,
+    /// Painted hit rects from the last paint (the row and its delete ×).
+    pub rect: Option<tiny_skia::Rect>,
+    pub delete_rect: Option<tiny_skia::Rect>,
+}
+
+/// The empty tab's home screen: the welcome text, saved-document search and
+/// its results (the page's `.empty` panel). Rows load from the store; the
+/// painting fills the hit rects the click handler reads.
+#[derive(Default)]
+pub struct Home {
+    pub query: String,
+    /// Caret in the query, in chars.
+    pub caret: usize,
+    /// The search field has keyboard focus.
+    pub focused: bool,
+    pub rows: Vec<HomeRow>,
+    /// The last load's error, if the store failed.
+    pub error: Option<String>,
+    pub search_rect: Option<tiny_skia::Rect>,
+    pub browse_rect: Option<tiny_skia::Rect>,
+}
+
+impl Home {
+    /// Load the rows for the current query: the most recent documents when it
+    /// is empty, search hits otherwise (the page's limits: 8 and 20).
+    pub fn load(&mut self, store: &crate::db::Store) -> Result<(), String> {
+        let query = self.query.trim().to_string();
+        let row = |id, title: String, meta, snippet| HomeRow {
+            id,
+            title: if title.is_empty() { "untitled".to_string() } else { title },
+            meta,
+            snippet,
+            rect: None,
+            delete_rect: None,
+        };
+        let loaded = if query.is_empty() {
+            store.recent(8).map(|docs| {
+                docs.into_iter()
+                    .map(|d| row(d.id, d.title, rel_time(d.updated_at), d.preview))
+                    .collect()
+            })
+        } else {
+            store.search(&query, 20).map(|hits| {
+                hits.into_iter()
+                    .map(|h| row(h.id, h.title, rel_time(h.updated_at), h.snippet))
+                    .collect()
+            })
+        };
+        match loaded {
+            Ok(rows) => {
+                self.rows = rows;
+                self.error = None;
+                Ok(())
+            }
+            Err(e) => {
+                let e = e.to_string();
+                self.rows.clear();
+                self.error = Some(e.clone());
+                Err(e)
+            }
+        }
+    }
+
+    /// Apply an editing key to the query. Returns whether the query changed
+    /// (the caller then reloads the list).
+    fn edit(&mut self, key: &tao::keyboard::Key<'_>, ctrl: bool) -> bool {
+        use tao::keyboard::Key;
+        let chars = self.query.chars().count();
+        match key {
+            Key::Backspace if !ctrl && self.caret > 0 => {
+                let start = char_to_byte(&self.query, self.caret - 1);
+                let end = char_to_byte(&self.query, self.caret);
+                self.query.replace_range(start..end, "");
+                self.caret -= 1;
+                true
+            }
+            Key::Delete if !ctrl && self.caret < chars => {
+                let start = char_to_byte(&self.query, self.caret);
+                let end = char_to_byte(&self.query, self.caret + 1);
+                self.query.replace_range(start..end, "");
+                true
+            }
+            Key::ArrowLeft if !ctrl => {
+                self.caret = self.caret.saturating_sub(1);
+                false
+            }
+            Key::ArrowRight if !ctrl => {
+                self.caret = (self.caret + 1).min(chars);
+                false
+            }
+            Key::Home if !ctrl => {
+                self.caret = 0;
+                false
+            }
+            Key::End if !ctrl => {
+                self.caret = chars;
+                false
+            }
+            Key::Character(text) if !ctrl => {
+                let mut changed = false;
+                for ch in text.chars().filter(|c| !c.is_control()) {
+                    let at = char_to_byte(&self.query, self.caret);
+                    self.query.insert(at, ch);
+                    self.caret += 1;
+                    changed = true;
+                }
+                changed
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The page's `relTime`: coarse relative time from a unix timestamp.
+fn rel_time(secs: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let s = (now - secs).max(0);
+    if s < 60 {
+        return "just now".into();
+    }
+    let m = s / 60;
+    if m < 60 {
+        return format!("{m}m ago");
+    }
+    let h = m / 60;
+    if h < 24 {
+        return format!("{h}h ago");
+    }
+    let d = h / 24;
+    if d < 30 {
+        return format!("{d}d ago");
+    }
+    let mo = d / 30;
+    if mo < 12 {
+        return format!("{mo}mo ago");
+    }
+    format!("{}y ago", mo / 12)
 }
 
 /// Upper bound on highlighted matches: a one-letter query in a huge document
@@ -6387,6 +6539,7 @@ impl NativeView {
             anchors: Vec::new(),
             annotations: Vec::new(),
             annotation_gen: 0,
+            home: Home::default(),
             cache: GlyphCache::new(),
         }
     }
@@ -7186,7 +7339,18 @@ impl NativeView {
         self.graphemes = None;
     }
 
+    /// The tab is the home screen: an empty document.
+    pub fn home_active(&self) -> bool {
+        self.document.blocks.is_empty()
+    }
+
     pub fn paint(&mut self, pixmap: &mut Pixmap) {
+        if self.home_active() {
+            self.paint_home(pixmap);
+            self.paint_scrollbar(pixmap);
+            self.paint_find_bar(pixmap);
+            return;
+        }
         self.layout();
         // A document or size change rebuilt the layout: recompute find
         // matches against the new text before painting any old range.
@@ -7212,27 +7376,228 @@ impl NativeView {
             current,
             &self.annotations,
         );
-        // Scrollbar
-        if self.content_height > self.height as f32 {
-            let s = self.scale;
-            let track_h = (self.height as f32 - self.top_inset).max(1.0);
-            let thumb_h = (track_h * track_h / self.content_height).max(32.0 * s);
-            let thumb_y = self.top_inset
-                + (track_h - thumb_h) * self.scroll / (self.content_height - track_h).max(1.0);
-            let mut paint = Paint::default();
-            paint.set_color_rgba8(
-                self.theme.quote_bar[0],
-                self.theme.quote_bar[1],
-                self.theme.quote_bar[2],
-                200,
+        self.paint_scrollbar(pixmap);
+        self.paint_find_bar(pixmap);
+    }
+
+    /// The scrollbar: a thumb for the current scroll offset, drawn whenever
+    /// the content exceeds the window (documents and the home screen alike).
+    fn paint_scrollbar(&self, pixmap: &mut Pixmap) {
+        if self.content_height <= self.height as f32 {
+            return;
+        }
+        let s = self.scale;
+        let track_h = (self.height as f32 - self.top_inset).max(1.0);
+        let thumb_h = (track_h * track_h / self.content_height).max(32.0 * s);
+        let thumb_y = self.top_inset
+            + (track_h - thumb_h) * self.scroll / (self.content_height - track_h).max(1.0);
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(
+            self.theme.quote_bar[0],
+            self.theme.quote_bar[1],
+            self.theme.quote_bar[2],
+            200,
+        );
+        if let Some(rect) =
+            tiny_skia::Rect::from_xywh(self.width as f32 - 8.0 * s, thumb_y, 4.0 * s, thumb_h)
+        {
+            pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+    }
+
+    /// Lay out and paint one line of home-screen text, clipped to `max_w`;
+    /// returns the line height.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_line(
+        &mut self,
+        out: &mut Pixmap,
+        text: &str,
+        size: f32,
+        family: &str,
+        brush: Brush,
+        x: f32,
+        y: f32,
+        max_w: f32,
+    ) -> f32 {
+        let layout = self.engine.text_layout(text, max_w, size, family, brush, &[], 1.4);
+        let h = layout.height();
+        let placed = PlacedText {
+            x,
+            y,
+            layout,
+            range: 0..0,
+            extent: (0.0, 0.0),
+            pad_top: 0.0,
+            pad_bottom: 0.0,
+            suffix_len: 0,
+            paint_text: None,
+            math: Vec::new(),
+        };
+        paint_text(out, &placed, 0.0, &mut self.cache, Some((x, x + max_w)));
+        h
+    }
+
+    /// The home screen of an empty tab: the welcome copy, the saved-document
+    /// search field and the recent/search rows (the page's `.empty` panel).
+    /// Fills the hit rects the click handler reads, and the content height
+    /// the scroll keys clamp to.
+    fn paint_home(&mut self, out: &mut Pixmap) {
+        let s = self.scale;
+        let theme = self.theme;
+        let w = self.width as f32;
+        let left = PAGE_PAD_X * s;
+        let max_w = (w - 2.0 * left).max(120.0);
+        let top = self.top_inset;
+        let scroll = self.scroll;
+        let fg = color(theme.fg);
+        let quote = color(theme.quote);
+        let mut y = top + PAGE_PAD_TOP * s - scroll;
+
+        // Welcome copy (the page's `.drop`).
+        y += self.paint_line(out, "Paste anything — Ctrl+V", BODY * 1.7 * s, SERIF, fg, left, y, max_w);
+        y += 6.0 * s;
+        y += self.paint_line(
+            out,
+            "markdown text  •  a copied .md file  •  a file path  •  a URL",
+            BODY * 0.86 * s,
+            SANS,
+            quote,
+            left,
+            y,
+            max_w,
+        );
+        y += 14.0 * s;
+
+        // Browse files button.
+        let browse_w = 150.0 * s;
+        let browse_h = 30.0 * s;
+        self.home.browse_rect = tiny_skia::Rect::from_xywh(left, y, browse_w, browse_h);
+        if let Some(rect) = self.home.browse_rect {
+            if let Some(path) = rounded_rect_path(rect, 6.0 * s) {
+                let mut fill = Paint::default();
+                fill.set_color_rgba8(theme.card[0], theme.card[1], theme.card[2], 255);
+                out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+                let mut stroke = Paint::default();
+                stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+                let line = tiny_skia::Stroke { width: s, ..Default::default() };
+                out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+            }
+            let label = BODY * 0.85 * s;
+            let h = self.engine.text_layout("Browse files…", browse_w - 24.0 * s, label, SANS, fg, &[], 1.4).height();
+            let _ = self.paint_line(
+                out,
+                "Browse files…",
+                label,
+                SANS,
+                fg,
+                left + 12.0 * s,
+                y + (browse_h - h) / 2.0,
+                browse_w - 24.0 * s,
             );
-            if let Some(rect) =
-                tiny_skia::Rect::from_xywh(self.width as f32 - 8.0 * s, thumb_y, 4.0 * s, thumb_h)
-            {
-                pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+        y += browse_h + 22.0 * s;
+
+        // Saved documents heading and search field.
+        y += self.paint_line(out, "Saved documents", BODY * 1.05 * s, SERIF, fg, left, y, max_w);
+        y += 10.0 * s;
+        let field_h = 30.0 * s;
+        let field_w = max_w.min(520.0 * s);
+        self.home.search_rect = tiny_skia::Rect::from_xywh(left, y, field_w, field_h);
+        if let Some(rect) = self.home.search_rect {
+            if let Some(path) = rounded_rect_path(rect, 6.0 * s) {
+                let mut fill = Paint::default();
+                fill.set_color_rgba8(theme.card[0], theme.card[1], theme.card[2], 255);
+                out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+                let mut stroke = Paint::default();
+                let edge = if self.home.focused { theme.fg } else { theme.border };
+                stroke.set_color_rgba8(edge[0], edge[1], edge[2], 255);
+                let line = tiny_skia::Stroke { width: s, ..Default::default() };
+                out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+            }
+            let query = self.home.query.clone();
+            let caret = self.home.caret;
+            let focused = self.home.focused;
+            let (text, brush) = if query.is_empty() {
+                ("Search title or content…", quote)
+            } else {
+                (query.as_str(), fg)
+            };
+            let size = BODY * 0.85 * s;
+            let h = self.engine.text_layout(text, field_w - 20.0 * s, size, SANS, brush, &[], 1.4).height();
+            let ty = y + (field_h - h) / 2.0;
+            let _ = self.paint_line(out, text, size, SANS, brush, left + 10.0 * s, ty, field_w - 20.0 * s);
+            if focused {
+                let prefix = &query[..char_to_byte(&query, caret)];
+                let caret_x = left
+                    + 10.0 * s
+                    + self.engine.text_layout(prefix, field_w, size, SANS, fg, &[], 1.4).width();
+                let mut paint = Paint::default();
+                paint.set_color_rgba8(theme.fg[0], theme.fg[1], theme.fg[2], 255);
+                if let Some(r) = tiny_skia::Rect::from_xywh(caret_x, ty, s.max(1.0), h) {
+                    out.fill_rect(r, &paint, Transform::identity(), None);
+                }
             }
         }
-        self.paint_find_bar(pixmap);
+        y += field_h + 14.0 * s;
+
+        // Result rows, or the empty/error message.
+        let rows = self.home.rows.clone();
+        let error = self.home.error.clone();
+        let query = self.home.query.trim().to_string();
+        if let Some(err) = error {
+            y += self.paint_line(out, &err, BODY * 0.85 * s, SANS, quote, left, y, max_w);
+        } else if rows.is_empty() {
+            let msg = if query.is_empty() {
+                "No saved documents yet. Save one with Ctrl+S.".to_string()
+            } else {
+                format!("No saved documents match “{query}”.")
+            };
+            y += self.paint_line(out, &msg, BODY * 0.85 * s, SANS, quote, left, y, max_w);
+        }
+        for (i, row) in rows.iter().enumerate() {
+            let title_size = BODY * 0.95 * s;
+            let small = BODY * 0.78 * s;
+            let row_top = y;
+            y += self.paint_line(out, &row.title, title_size, SANS, fg, left, y, max_w - 30.0 * s);
+            // Right-aligned relative time on the title line.
+            let meta_w = self.engine.text_layout(&row.meta, 1.0e6, small, SANS, quote, &[], 1.4).width();
+            let _ = self.paint_line(
+                out,
+                &row.meta,
+                small,
+                SANS,
+                quote,
+                left + max_w - meta_w - 24.0 * s,
+                row_top + (title_size - small) * 0.7,
+                meta_w + 1.0,
+            );
+            let snippet: String = row.snippet.chars().take(120).collect();
+            y += self.paint_line(out, &snippet, small, SANS, quote, left, y, max_w - 24.0 * s);
+            y += 6.0 * s;
+            let mut rule = Paint::default();
+            rule.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+            if let Some(r) = tiny_skia::Rect::from_xywh(left, y, max_w, s) {
+                out.fill_rect(r, &rule, Transform::identity(), None);
+            }
+            y += 8.0 * s;
+            self.home.rows[i].rect = tiny_skia::Rect::from_xywh(left, row_top, max_w, y - row_top);
+            self.home.rows[i].delete_rect =
+                tiny_skia::Rect::from_xywh(left + max_w - 18.0 * s, row_top, 18.0 * s, 18.0 * s);
+            if let Some(r) = self.home.rows[i].delete_rect {
+                let _ = self.paint_line(
+                    out,
+                    "×",
+                    BODY * s,
+                    SANS,
+                    quote,
+                    r.x() + 4.0 * s,
+                    r.y(),
+                    r.width() - 4.0 * s,
+                );
+            }
+        }
+        // The scrollable extent: everything painted plus the page bottom pad.
+        self.content_height = (y - top + scroll) + PAGE_PAD_BOTTOM * s;
     }
 
     /// The find bar: a card at the top-right with the query, a caret, and
@@ -7579,6 +7944,73 @@ impl Tabs {
         }
         KeyAction::Redraw
     }
+
+    /// Load the home list lazily: an empty tab with no rows yet loads the
+    /// recent documents once (the page loads it when the tab is created).
+    pub fn ensure_home_loaded(&mut self, store: &crate::db::Store) {
+        if self.home_active()
+            && self.home.rows.is_empty()
+            && self.home.query.is_empty()
+            && self.home.error.is_none()
+        {
+            let _ = self.home.load(store);
+        }
+    }
+
+    /// Keys while the home search field is focused: editing reloads the
+    /// list, Enter opens the first result, Escape leaves the field.
+    fn home_key(
+        &mut self,
+        key: &tao::keyboard::Key<'_>,
+        modifiers: tao::keyboard::ModifiersState,
+    ) -> KeyAction {
+        use tao::keyboard::Key;
+        match key {
+            Key::Escape => {
+                self.home.focused = false;
+                KeyAction::Redraw
+            }
+            Key::Enter => {
+                if self.home.rows.is_empty() {
+                    KeyAction::Redraw
+                } else {
+                    KeyAction::HomeOpen(0)
+                }
+            }
+            _ => {
+                let ctrl = modifiers.control_key() || modifiers.super_key();
+                if self.home.edit(key, ctrl) {
+                    KeyAction::HomeSearch
+                } else {
+                    KeyAction::Redraw
+                }
+            }
+        }
+    }
+
+    /// A click on the home screen at (x, y). Rects come from the last paint.
+    pub fn home_click(&mut self, x: f32, y: f32) -> HomeHit {
+        let inside = |r: Option<tiny_skia::Rect>| {
+            r.is_some_and(|r| x >= r.left() && x <= r.right() && y >= r.top() && y <= r.bottom())
+        };
+        if inside(self.home.search_rect) {
+            self.home.focused = true;
+            return HomeHit::Search;
+        }
+        if inside(self.home.browse_rect) {
+            return HomeHit::Browse;
+        }
+        for (i, row) in self.home.rows.iter().enumerate() {
+            if inside(row.delete_rect) {
+                return HomeHit::Delete(i);
+            }
+            if inside(row.rect) {
+                return HomeHit::Open(i);
+            }
+        }
+        self.home.focused = false;
+        HomeHit::Blur
+    }
 }
 
 impl std::ops::Deref for Tabs {
@@ -7632,8 +8064,25 @@ pub enum KeyAction {
     Save,
     /// The renamed tab's title must be written to the store.
     RenameCommit,
+    /// Open the home list's row at this index.
+    HomeOpen(usize),
+    /// Delete the home list's row at this index.
+    HomeDelete(usize),
+    /// The home search query changed: reload the list.
+    HomeSearch,
     /// Nothing left to clear: close the window.
     Exit,
+}
+
+/// What a click on the home screen hit (rects from the last paint).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HomeHit {
+    Search,
+    Browse,
+    Open(usize),
+    Delete(usize),
+    /// Nothing: the search field lost focus.
+    Blur,
 }
 
 impl Tabs {
@@ -7710,6 +8159,10 @@ impl Tabs {
                 self.find_key(key, modifiers.shift_key());
             }
             return KeyAction::Redraw;
+        }
+        // An empty tab is the home screen; a focused search field owns typing.
+        if self.home_active() && self.home.focused {
+            return self.home_key(key, modifiers);
         }
         let step = SCROLL_STEP * self.scale;
         let page = self.height as f32 * 0.9;
@@ -7986,6 +8439,29 @@ fn load_annotations(view: &mut NativeView, document_id: Option<i64>, dark: bool)
 /// Save/export the active document as a PDF beside it (or in the temp
 /// directory), then hand it to the system PDF viewer: there is no native
 /// print dialog. Ctrl+P and the tab strip's PDF button both run this.
+/// Run `f` with the document store, logging a failure instead of panicking.
+fn with_store<T>(f: impl FnOnce(&crate::db::Store) -> T) -> Option<T> {
+    match crate::db::store()
+        .and_then(|m| m.lock().map_err(|_| "document database lock poisoned".to_string()))
+    {
+        Ok(store) => Some(f(&store)),
+        Err(e) => {
+            eprintln!("mdview: {e}");
+            None
+        }
+    }
+}
+
+/// Open a home-list row as a new tab (the page's saved-document open).
+fn open_saved(view: &mut Tabs, store: &crate::db::Store, index: usize) {
+    let Some(row) = view.home.rows.get(index) else { return };
+    let Ok(Some(doc)) = store.open_document(row.id) else { return };
+    view.open(&doc.text, doc.title.clone());
+    view.base = if doc.base.is_empty() { None } else { Some(doc.base.clone()) };
+    view.source = doc.source_ref.clone();
+    view.saved_id = Some(doc.id);
+}
+
 /// Write a committed tab rename to the store row: the tab already holds the
 /// new name, and a tab that was never saved has no row to rename.
 fn commit_rename(view: &mut Tabs) {
@@ -8146,6 +8622,11 @@ pub fn run(
     // they paint at the passage even when offsets have drifted.
     let dark = Theme::is_dark([background.0, background.1, background.2]);
     load_annotations(&mut view, document_id, dark);
+    if view.home_active() {
+        with_store(|store| {
+            let _ = view.home.load(store);
+        });
+    }
 
     let mut cursor = (0.0f64, 0.0f64);
     let mut dragging = false;
@@ -8249,6 +8730,34 @@ pub fn run(
                                     word_anchor = None;
                                     return;
                                 }
+                                // The home screen has its own targets: the
+                                // search field, Browse, and each saved row.
+                                if view.home_active() {
+                                    match view.home_click(cursor.0 as f32, cursor.1 as f32) {
+                                        HomeHit::Search | HomeHit::Blur => {}
+                                        HomeHit::Browse => {
+                                            #[cfg(target_os = "windows")]
+                                            open_file_dialog(&mut view, &window);
+                                        }
+                                        HomeHit::Open(i) => {
+                                            with_store(|store| open_saved(&mut view, store, i));
+                                            window.set_title(&format!(
+                                                "mdview — {}",
+                                                view.title(view.active())
+                                            ));
+                                        }
+                                        HomeHit::Delete(i) => {
+                                            with_store(|store| {
+                                                if let Some(row) = view.home.rows.get(i) {
+                                                    let _ = store.delete(row.id);
+                                                }
+                                                let _ = view.home.load(store);
+                                            });
+                                        }
+                                    }
+                                    window.request_redraw();
+                                    return;
+                                }
                                 let now = std::time::Instant::now();
                                 let repeat = is_double_click(
                                     last_click,
@@ -8335,6 +8844,8 @@ pub fn run(
                                 // The title follows the active document, so
                                 // closing or switching tabs retitles at once.
                                 window.set_title(&format!("mdview — {}", view.title(view.active())));
+                                // A newly shown empty tab loads its recent list.
+                                with_store(|store| view.ensure_home_loaded(store));
                                 window.request_redraw();
                             }
                             KeyAction::Paste => paste_from_clipboard(&mut view, &window),
@@ -8414,6 +8925,30 @@ pub fn run(
                                     "mdview — {}",
                                     view.title(view.active())
                                 ));
+                                window.request_redraw();
+                            }
+                            KeyAction::HomeSearch => {
+                                with_store(|store| {
+                                    let _ = view.home.load(store);
+                                });
+                                view.scroll = 0.0;
+                                window.request_redraw();
+                            }
+                            KeyAction::HomeOpen(i) => {
+                                with_store(|store| open_saved(&mut view, store, i));
+                                window.set_title(&format!(
+                                    "mdview — {}",
+                                    view.title(view.active())
+                                ));
+                                window.request_redraw();
+                            }
+                            KeyAction::HomeDelete(i) => {
+                                with_store(|store| {
+                                    if let Some(row) = view.home.rows.get(i) {
+                                        let _ = store.delete(row.id);
+                                    }
+                                    let _ = view.home.load(store);
+                                });
                                 window.request_redraw();
                             }
                             KeyAction::Exit => *control_flow = ControlFlow::Exit,
