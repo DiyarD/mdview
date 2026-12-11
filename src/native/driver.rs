@@ -717,8 +717,10 @@ mod checks {
         // Clicking the highlight opens its palette.
         assert!(d.click_first_annotation());
         assert!(d.tabs.annotation_editor.is_some());
-        // Picking a colour updates the store row.
+        // Picking a colour updates the store row and the palette's own state
+        // together (the native equivalent of the optimistic paint).
         assert!(d.click_palette(AnnAction::Color("green")));
+        assert_eq!(d.tabs.annotation_editor.as_ref().unwrap().color, "green");
         let rows = d.store.as_ref().unwrap().annotation_list(doc_id).unwrap();
         assert_eq!(rows[0].color, "green");
         // The note button expands the field; typing auto-saves the note.
@@ -742,6 +744,26 @@ mod checks {
         assert!(d.click_palette(AnnAction::Delete));
         assert!(d.tabs.annotation_editor.is_none());
         assert!(d.store.as_ref().unwrap().annotation_list(doc_id).unwrap().is_empty());
+        // Layering: clicking an overlap opens the INNER (most specific)
+        // annotation, and the palette shows its stored colour.
+        let _outer = d
+            .store
+            .as_ref()
+            .unwrap()
+            .annotation_add(doc_id, "alpha beta gamma", "", "", 0, 16, "yellow", "")
+            .unwrap();
+        let inner = d
+            .store
+            .as_ref()
+            .unwrap()
+            .annotation_add(doc_id, "beta", "alpha ", " gamma", 6, 10, "blue", "")
+            .unwrap();
+        d.load_annotations(false);
+        let (x, y, h) = d.tabs.point_at_offset(7).unwrap();
+        assert!(d.tabs.open_annotation_at(x + 1.0, y + h / 2.0));
+        let editor = d.tabs.annotation_editor.as_ref().unwrap();
+        assert_eq!(editor.id, inner.id);
+        assert_eq!(editor.color, "blue");
     }
 
     #[test]
