@@ -975,6 +975,20 @@ adopts a saved row restores its annotations, and Ctrl+S in a cell saves and keep
 async and bridge contracts, and the rest of the 156 - are the next ports; the PDF output is gated
 separately by `tools/compare-pdf-parity.js`.
 
+**Page-only checks and their native equivalents.** Some of the page's checks assert the web
+architecture itself (the IPC bridge, CM6's DOM, async re-render races). Those cannot be ported
+literally; the native side must satisfy the same user-visible contract by construction:
+
+| page check | native equivalent |
+|---|---|
+| every request id is the bridge's own (`rN`); `save_document` carries `doc_id`, never the bridge id | No bridge exists: one typed `Tabs::key` resolver returns `KeyAction`s and store calls go through the typed `Store` API. A document's identity is its `saved_id`, and repeated saves/renames hit the same row (`ctrl_s_saves_and_rename_hits_the_same_row`). |
+| optimistic highlight/recolor paints before the store write lands, then settles | The in-process store is synchronous: `palette_click` and `propose_selection` update the view state and the row in one action, asserted together by the driver. |
+| a recolor click does not leak through to the underlying highlight | The palette hit-test consumes the click before the document sees it, and the editor stays on the clicked annotation. |
+| same-color layers stack in one paint group; the innermost highlight wins a click | Per-annotation paint layers (`annotation_layers_and_bounds`) and min-by-range-length hit-testing (`open_annotation_at`, driver-checked). |
+| a click during a re-render still opens its block; a late render does not tear the live cell out; typing still reaches it; the frozen edit repaints | There is no in-flight async render: paint, layout and input are one synchronous thread, so a cell cannot be replaced by a late reply. |
+| the edit button is visible/disabled, and the rendered block is hidden while its cell is open | There is no page toolbar (Ctrl+E cannot toggle under the source view, driver-checked); the cell card replaces the block in flow and later items shift, restored exactly on close (`opening_a_cell_pushes_later_blocks_down_and_closing_restores_them`). |
+| key events go through CM6 (`.cm-content`, `keyInSrc`, `keyInCell`) | The driver's `cell_text()` / `source_text()` read the native edit core, which the window drives through the same `Tabs::key` resolver. |
+
 ### Envelope (estimates, after Phase 1 / Phase 8)
 
 | | today | Phase 1 | Phase 8 (target) |
