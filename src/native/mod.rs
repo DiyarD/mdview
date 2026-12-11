@@ -2053,6 +2053,9 @@ pub struct LoadedAnnotation {
     pub id: Option<i64>,
     pub anchor: AnnotationAnchor,
     pub color: [u8; 4],
+    /// The store's colour name, which the palette applies, and its note.
+    pub color_name: String,
+    pub note: String,
 }
 
 /// The annotation store keeps JS string positions: UTF-16 code units, not
@@ -5849,6 +5852,8 @@ pub struct NativeView {
     annotation_gen: u64,
     /// The empty tab's home screen (welcome text, saved-document search).
     pub home: Home,
+    /// The open annotation palette, if any.
+    pub annotation_editor: Option<AnnotationEditor>,
     cache: GlyphCache,
 }
 
@@ -5939,50 +5944,7 @@ impl Home {
     /// Apply an editing key to the query. Returns whether the query changed
     /// (the caller then reloads the list).
     fn edit(&mut self, key: &tao::keyboard::Key<'_>, ctrl: bool) -> bool {
-        use tao::keyboard::Key;
-        let chars = self.query.chars().count();
-        match key {
-            Key::Backspace if !ctrl && self.caret > 0 => {
-                let start = char_to_byte(&self.query, self.caret - 1);
-                let end = char_to_byte(&self.query, self.caret);
-                self.query.replace_range(start..end, "");
-                self.caret -= 1;
-                true
-            }
-            Key::Delete if !ctrl && self.caret < chars => {
-                let start = char_to_byte(&self.query, self.caret);
-                let end = char_to_byte(&self.query, self.caret + 1);
-                self.query.replace_range(start..end, "");
-                true
-            }
-            Key::ArrowLeft if !ctrl => {
-                self.caret = self.caret.saturating_sub(1);
-                false
-            }
-            Key::ArrowRight if !ctrl => {
-                self.caret = (self.caret + 1).min(chars);
-                false
-            }
-            Key::Home if !ctrl => {
-                self.caret = 0;
-                false
-            }
-            Key::End if !ctrl => {
-                self.caret = chars;
-                false
-            }
-            Key::Character(text) if !ctrl => {
-                let mut changed = false;
-                for ch in text.chars().filter(|c| !c.is_control()) {
-                    let at = char_to_byte(&self.query, self.caret);
-                    self.query.insert(at, ch);
-                    self.caret += 1;
-                    changed = true;
-                }
-                changed
-            }
-            _ => false,
-        }
+        field_edit(&mut self.query, &mut self.caret, key, ctrl)
     }
 }
 
@@ -6014,6 +5976,35 @@ fn rel_time(secs: i64) -> String {
     }
     format!("{}y ago", mo / 12)
 }
+
+/// What a click on the annotation palette does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AnnAction {
+    Color(&'static str),
+    Note,
+    Delete,
+}
+
+/// The page's annotation palette: the store row being edited, its note draft
+/// and the delete arm, anchored at the click that opened it.
+pub struct AnnotationEditor {
+    pub id: i64,
+    pub color: &'static str,
+    /// The note field is expanded and owns typing.
+    pub note_focused: bool,
+    pub draft: String,
+    pub caret: usize,
+    /// The delete icon was clicked once.
+    pub armed: bool,
+    /// Anchor: the document click that opened the palette, in physical px.
+    pub x: f32,
+    pub y: f32,
+    /// Painted hit rects from the last paint.
+    pub hits: Vec<(tiny_skia::Rect, AnnAction)>,
+}
+
+/// The palette's colour names, in the page's order.
+pub const ANNOTATION_COLORS: &[&str] = &["yellow", "green", "blue", "pink", "purple"];
 
 /// Upper bound on highlighted matches: a one-letter query in a huge document
 /// must not allocate a range per character occurrence forever.
@@ -6540,6 +6531,7 @@ impl NativeView {
             annotations: Vec::new(),
             annotation_gen: 0,
             home: Home::default(),
+            annotation_editor: None,
             cache: GlyphCache::new(),
         }
     }
@@ -6753,6 +6745,86 @@ impl NativeView {
             .collect()
     }
 
+    /// Open the annotation palette for the stored annotation under (x, y):
+    /// the innermost (smallest) one containing the position wins, as in the
+    /// page. Returns whether one opened.
+    pub fn open_annotation_at(&mut self, x: f32, y: f32) -> bool {
+        let Some(pos) = self.position_at_cursor(x as f64, y as f64) else { return false };
+        let Some(painted) = self
+            .annotations
+            .iter()
+            .filter(|a| a.range.contains(&pos))
+            .min_by_key(|a| a.range.end - a.range.start)
+        else {
+            return false;
+        };
+        let Some(id) = painted.id else { return false };
+        let Some(loaded) = self.anchors.iter().find(|a| a.id == Some(id)) else {
+            return false;
+        };
+        let color = ANNOTATION_COLORS
+            .iter()
+            .copied()
+            .find(|c| *c == loaded.color_name)
+            .unwrap_or("yellow");
+        let draft = loaded.note.clone();
+        let caret = draft.chars().count();
+        self.annotation_editor = Some(AnnotationEditor {
+            id,
+            color,
+            note_focused: false,
+            draft,
+            caret,
+            armed: false,
+            x,
+            y,
+            hits: Vec::new(),
+        });
+        true
+    }
+
+    /// The palette's keys: the note field (when expanded) edits its draft and
+    /// Escape closes it; otherwise Escape dismisses the palette. Returns
+    /// `AnnotationSave` when the draft changed and the store needs the write.
+    fn annotation_editor_key(
+        &mut self,
+        key: &tao::keyboard::Key<'_>,
+        modifiers: tao::keyboard::ModifiersState,
+    ) -> KeyAction {
+        use tao::keyboard::Key;
+        if self.annotation_editor.is_none() {
+            return KeyAction::Ignored;
+        }
+        let ctrl = modifiers.control_key() || modifiers.super_key();
+        if matches!(key, Key::Escape) {
+            self.annotation_editor = None;
+            return KeyAction::Redraw;
+        }
+        let editor = self.annotation_editor.as_mut().expect("checked above");
+        if !editor.note_focused {
+            return KeyAction::Ignored;
+        }
+        if matches!(key, Key::Enter) {
+            editor.note_focused = false;
+            return KeyAction::AnnotationSave;
+        }
+        if field_edit(&mut editor.draft, &mut editor.caret, key, ctrl) {
+            KeyAction::AnnotationSave
+        } else {
+            KeyAction::Redraw
+        }
+    }
+
+    /// The palette hit at (x, y), if any (rects from the last paint).
+    pub fn annotation_palette_hit(&self, x: f32, y: f32) -> Option<AnnAction> {
+        let editor = self.annotation_editor.as_ref()?;
+        editor
+            .hits
+            .iter()
+            .find(|(r, _)| x >= r.left() && x <= r.right() && y >= r.top() && y <= r.bottom())
+            .map(|(_, a)| *a)
+    }
+
     /// Resolve every stored anchor against the current text.
     fn reanchor(&mut self) {
         self.layout();
@@ -6864,6 +6936,48 @@ impl NativeView {
     /// so only the scroll offset is applied - never the DPI scale again.
     pub fn position_at_cursor(&mut self, x: f64, y: f64) -> Option<usize> {
         self.position_at(x as f32, y as f32 + self.scroll)
+    }
+
+    /// The painted point of a text offset (x, line top, line height): the run
+    /// containing it, its line, and the cluster's pen position. Anchors the
+    /// annotation palette and drives clicks in behaviour checks.
+    pub fn point_at_offset(&mut self, offset: usize) -> Option<(f32, f32, f32)> {
+        self.layout();
+        let laid = self.laid.as_ref()?;
+        for item in &laid.items {
+            let Placed::Text(t) = item else { continue };
+            if offset < t.range.start || offset > t.range.end {
+                continue;
+            }
+            let local = offset - t.range.start;
+            let mut y = t.y;
+            for line in t.layout.lines() {
+                let metrics = line.metrics();
+                let (start, end) = (line.text_range().start, line.text_range().end);
+                if local >= start && local <= end {
+                    let mut pen = metrics.offset + metrics.inline_min_coord;
+                    for run in line.runs() {
+                        for cluster in run.visual_clusters() {
+                            let range = cluster.text_range();
+                            if range.contains(&local) || range.start >= local {
+                                // The leading edge of an LTR cluster, the
+                                // trailing edge of an RTL one.
+                                let x = if cluster.is_rtl() {
+                                    pen + cluster.advance()
+                                } else {
+                                    pen
+                                };
+                                return Some((t.x + x, y, metrics.line_height));
+                            }
+                            pen += cluster.advance();
+                        }
+                    }
+                    return Some((t.x + pen, y, metrics.line_height));
+                }
+                y += metrics.line_height;
+            }
+        }
+        None
     }
 
     pub fn set_selection(&mut self, anchor: usize, focus: usize) {
@@ -7377,6 +7491,7 @@ impl NativeView {
             &self.annotations,
         );
         self.paint_scrollbar(pixmap);
+        self.paint_annotation_editor(pixmap);
         self.paint_find_bar(pixmap);
     }
 
@@ -7402,6 +7517,161 @@ impl NativeView {
             tiny_skia::Rect::from_xywh(self.width as f32 - 8.0 * s, thumb_y, 4.0 * s, thumb_h)
         {
             pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+    }
+
+    /// The annotation palette: colour swatches, a note button, a delete icon,
+    /// and the note field when expanded. Drawn over the document; fills the
+    /// hit rects the click handler reads.
+    fn paint_annotation_editor(&mut self, out: &mut Pixmap) {
+        let Some(editor) = &self.annotation_editor else { return };
+        let s = self.scale;
+        let theme = self.theme;
+        let dark = Theme::is_dark(theme.bg);
+        let (anchor_x, anchor_y) = (editor.x, editor.y);
+        let current = editor.color;
+        let armed = editor.armed;
+        let note_focused = editor.note_focused;
+        let draft = editor.draft.clone();
+        let caret = editor.caret;
+
+        let card_w = 258.0 * s;
+        let row_h = 24.0 * s;
+        let field_h = 24.0 * s;
+        let card_h = 20.0 * s + row_h + if note_focused { 8.0 * s + field_h } else { 0.0 };
+        let x = (anchor_x + 12.0 * s)
+            .min(self.width as f32 - card_w - 8.0 * s)
+            .max(8.0 * s);
+        let y = (anchor_y + 18.0 * s)
+            .min(self.height as f32 - card_h - 8.0 * s)
+            .max(8.0 * s);
+        let Some(card) = tiny_skia::Rect::from_xywh(x, y, card_w, card_h) else { return };
+        if let Some(path) = rounded_rect_path(card, 7.0 * s) {
+            let mut fill = Paint::default();
+            fill.set_color_rgba8(theme.card[0], theme.card[1], theme.card[2], 255);
+            out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+            let mut stroke = Paint::default();
+            stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+            let line = tiny_skia::Stroke { width: s, ..Default::default() };
+            out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+        }
+
+        let mut hits = Vec::new();
+        let mut cx = x + 10.0 * s;
+        let sw = 16.0 * s;
+        let cy = y + 10.0 * s + (row_h - sw) / 2.0;
+        for name in ANNOTATION_COLORS {
+            let [r, g, b, _] = annotation_color(name, dark);
+            let Some(rect) = tiny_skia::Rect::from_xywh(cx, cy, sw, sw) else { continue };
+            let mut fill = Paint::default();
+            fill.set_color_rgba8(r, g, b, 255);
+            if let Some(path) = rounded_rect_path(rect, 3.0 * s) {
+                out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+                if *name == current {
+                    let mut ring = Paint::default();
+                    ring.set_color_rgba8(theme.fg[0], theme.fg[1], theme.fg[2], 255);
+                    let line = tiny_skia::Stroke { width: 1.5 * s, ..Default::default() };
+                    out.stroke_path(&path, &ring, &line, Transform::identity(), None);
+                }
+            }
+            hits.push((rect, AnnAction::Color(name)));
+            cx += sw + 6.0 * s;
+        }
+
+        // The note button expands the note field.
+        let note_w = 42.0 * s;
+        let Some(note_rect) =
+            tiny_skia::Rect::from_xywh(cx + 4.0 * s, y + 10.0 * s + (row_h - 18.0 * s) / 2.0, note_w, 18.0 * s)
+        else {
+            return;
+        };
+        if let Some(path) = rounded_rect_path(note_rect, 4.0 * s) {
+            let mut stroke = Paint::default();
+            stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+            let line = tiny_skia::Stroke { width: s, ..Default::default() };
+            out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+        }
+        let label_size = BODY * 0.72 * s;
+        let label_h =
+            self.engine.text_layout("note", note_w, label_size, SANS, color(theme.fg), &[], 1.2).height();
+        let _ = self.paint_line(
+            out,
+            "note",
+            label_size,
+            SANS,
+            color(theme.fg),
+            note_rect.x() + 5.0 * s,
+            note_rect.y() + (note_rect.height() - label_h) / 2.0,
+            note_w - 8.0 * s,
+        );
+        hits.push((note_rect, AnnAction::Note));
+
+        // Delete: the first click arms it, the second confirms.
+        let del = 18.0 * s;
+        let Some(del_rect) =
+            tiny_skia::Rect::from_xywh(x + card_w - 10.0 * s - del, y + 10.0 * s + (row_h - del) / 2.0, del, del)
+        else {
+            return;
+        };
+        if let Some(path) = rounded_rect_path(del_rect, 4.0 * s) {
+            let mut fill = Paint::default();
+            let edge = if armed { [200, 40, 40] } else { theme.border };
+            fill.set_color_rgba8(edge[0], edge[1], edge[2], 255);
+            out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+        }
+        let x_size = BODY * 0.7 * s;
+        let ink = color([250, 247, 241]);
+        let x_h = self.engine.text_layout("×", del, x_size, SANS, ink, &[], 1.2).height();
+        let _ = self.paint_line(
+            out,
+            "×",
+            x_size,
+            SANS,
+            ink,
+            del_rect.x() + 4.0 * s,
+            del_rect.y() + (del_rect.height() - x_h) / 2.0,
+            del_rect.width() - 4.0 * s,
+        );
+        hits.push((del_rect, AnnAction::Delete));
+
+        if note_focused {
+            let fy = y + 10.0 * s + row_h + 8.0 * s;
+            let fw = card_w - 20.0 * s;
+            if let Some(field) = tiny_skia::Rect::from_xywh(x + 10.0 * s, fy, fw, field_h) {
+                if let Some(path) = rounded_rect_path(field, 4.0 * s) {
+                    let mut stroke = Paint::default();
+                    stroke.set_color_rgba8(theme.fg[0], theme.fg[1], theme.fg[2], 255);
+                    let line = tiny_skia::Stroke { width: s, ..Default::default() };
+                    out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+                }
+                let size = BODY * 0.78 * s;
+                let ty = fy + 3.0 * s;
+                let _ = self.paint_line(
+                    out,
+                    &draft,
+                    size,
+                    SANS,
+                    color(theme.fg),
+                    field.x() + 6.0 * s,
+                    ty,
+                    fw - 12.0 * s,
+                );
+                let prefix = &draft[..char_to_byte(&draft, caret)];
+                let caret_x = field.x()
+                    + 6.0 * s
+                    + self
+                        .engine
+                        .text_layout(prefix, fw, size, SANS, color(theme.fg), &[], 1.4)
+                        .width();
+                let mut paint = Paint::default();
+                paint.set_color_rgba8(theme.fg[0], theme.fg[1], theme.fg[2], 255);
+                if let Some(r) = tiny_skia::Rect::from_xywh(caret_x, ty, s.max(1.0), size * 1.4) {
+                    out.fill_rect(r, &paint, Transform::identity(), None);
+                }
+            }
+        }
+        if let Some(editor) = self.annotation_editor.as_mut() {
+            editor.hits = hits;
         }
     }
 
@@ -7915,32 +8185,8 @@ impl Tabs {
             }
             _ => {}
         }
-        let rename = self.renaming.as_mut().expect("checked above");
-        let chars = rename.draft.chars().count();
-        match key {
-            Key::Backspace if !ctrl && rename.caret > 0 => {
-                let start = char_to_byte(&rename.draft, rename.caret - 1);
-                let end = char_to_byte(&rename.draft, rename.caret);
-                rename.draft.replace_range(start..end, "");
-                rename.caret -= 1;
-            }
-            Key::Delete if !ctrl && rename.caret < chars => {
-                let start = char_to_byte(&rename.draft, rename.caret);
-                let end = char_to_byte(&rename.draft, rename.caret + 1);
-                rename.draft.replace_range(start..end, "");
-            }
-            Key::ArrowLeft if !ctrl => rename.caret = rename.caret.saturating_sub(1),
-            Key::ArrowRight if !ctrl => rename.caret = (rename.caret + 1).min(chars),
-            Key::Home if !ctrl => rename.caret = 0,
-            Key::End if !ctrl => rename.caret = chars,
-            Key::Character(text) if !ctrl => {
-                for ch in text.chars().filter(|c| !c.is_control()) {
-                    let at = char_to_byte(&rename.draft, rename.caret);
-                    rename.draft.insert(at, ch);
-                    rename.caret += 1;
-                }
-            }
-            _ => {}
+        if let Some(rename) = self.renaming.as_mut() {
+            field_edit(&mut rename.draft, &mut rename.caret, key, ctrl);
         }
         KeyAction::Redraw
     }
@@ -8011,6 +8257,37 @@ impl Tabs {
         self.home.focused = false;
         HomeHit::Blur
     }
+
+    /// Apply a palette click to the view state: recolour, expand the note
+    /// field, arm or confirm delete. The store change it implies is the
+    /// caller's to perform (`PaletteChange`).
+    pub fn palette_click(&mut self, action: AnnAction) -> PaletteChange {
+        match action {
+            AnnAction::Color(name) => {
+                if let Some(e) = &mut self.annotation_editor {
+                    e.color = name;
+                }
+                PaletteChange::Update
+            }
+            AnnAction::Note => {
+                if let Some(e) = &mut self.annotation_editor {
+                    e.note_focused = true;
+                }
+                PaletteChange::None
+            }
+            AnnAction::Delete => {
+                if self.annotation_editor.as_ref().is_some_and(|e| e.armed) {
+                    let id = self.annotation_editor.take().map(|e| e.id);
+                    id.map_or(PaletteChange::None, PaletteChange::Delete)
+                } else {
+                    if let Some(e) = &mut self.annotation_editor {
+                        e.armed = true;
+                    }
+                    PaletteChange::None
+                }
+            }
+        }
+    }
 }
 
 impl std::ops::Deref for Tabs {
@@ -8042,6 +8319,61 @@ fn char_to_byte(s: &str, n: usize) -> usize {
     s.char_indices().nth(n).map(|(i, _)| i).unwrap_or(s.len())
 }
 
+/// Apply one editing key to a text field (draft plus caret in chars):
+/// insert, backspace/delete, arrows and home/end. Ctrl-modified keys are left
+/// alone. Returns whether the text changed.
+fn field_edit(
+    draft: &mut String,
+    caret: &mut usize,
+    key: &tao::keyboard::Key<'_>,
+    ctrl: bool,
+) -> bool {
+    use tao::keyboard::Key;
+    let chars = draft.chars().count();
+    match key {
+        Key::Backspace if !ctrl && *caret > 0 => {
+            let start = char_to_byte(draft, *caret - 1);
+            let end = char_to_byte(draft, *caret);
+            draft.replace_range(start..end, "");
+            *caret -= 1;
+            true
+        }
+        Key::Delete if !ctrl && *caret < chars => {
+            let start = char_to_byte(draft, *caret);
+            let end = char_to_byte(draft, *caret + 1);
+            draft.replace_range(start..end, "");
+            true
+        }
+        Key::ArrowLeft if !ctrl => {
+            *caret = caret.saturating_sub(1);
+            false
+        }
+        Key::ArrowRight if !ctrl => {
+            *caret = (*caret + 1).min(chars);
+            false
+        }
+        Key::Home if !ctrl => {
+            *caret = 0;
+            false
+        }
+        Key::End if !ctrl => {
+            *caret = chars;
+            false
+        }
+        Key::Character(text) if !ctrl => {
+            let mut changed = false;
+            for ch in text.chars().filter(|c| !c.is_control()) {
+                let at = char_to_byte(draft, *caret);
+                draft.insert(at, ch);
+                *caret += 1;
+                changed = true;
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 /// What one key event asked for. The view resolves everything it can itself;
 /// the event loop (or a test driver) performs the external side effects.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -8062,6 +8394,8 @@ pub enum KeyAction {
     AnnotateRemove,
     /// Save the active document to the store.
     Save,
+    /// Write the open annotation palette's colour and note to the store.
+    AnnotationSave,
     /// The renamed tab's title must be written to the store.
     RenameCommit,
     /// Open the home list's row at this index.
@@ -8072,6 +8406,17 @@ pub enum KeyAction {
     HomeSearch,
     /// Nothing left to clear: close the window.
     Exit,
+}
+
+/// What a palette click implies for the store. The view state (armed delete,
+/// expanded note, applied colour) is already updated when this is returned.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PaletteChange {
+    None,
+    /// Write the open row's colour and note.
+    Update,
+    /// Delete this store row (the editor is already closed).
+    Delete(i64),
 }
 
 /// What a click on the home screen hit (rects from the last paint).
@@ -8163,6 +8508,13 @@ impl Tabs {
         // An empty tab is the home screen; a focused search field owns typing.
         if self.home_active() && self.home.focused {
             return self.home_key(key, modifiers);
+        }
+        // The annotation palette owns Escape; its note field owns typing.
+        if self.annotation_editor.is_some() {
+            let action = self.annotation_editor_key(key, modifiers);
+            if action != KeyAction::Ignored {
+                return action;
+            }
         }
         let step = SCROLL_STEP * self.scale;
         let page = self.height as f32 * 0.9;
@@ -8416,11 +8768,10 @@ fn stored_annotations(document_id: Option<i64>) -> Vec<crate::db::Annotation> {
     store.annotation_list(id).unwrap_or_default()
 }
 
-/// Reload the document's annotations into the view (after opening, saving or
-/// deleting): the store is the source of truth for their ids.
-fn load_annotations(view: &mut NativeView, document_id: Option<i64>, dark: bool) {
-    let items: Vec<LoadedAnnotation> = stored_annotations(document_id)
-        .iter()
+/// Map store rows to the view's annotation records (anchors, colour names and
+/// notes): the one place the store shape becomes the view shape.
+fn loaded_annotations(rows: &[crate::db::Annotation], dark: bool) -> Vec<LoadedAnnotation> {
+    rows.iter()
         .map(|a| LoadedAnnotation {
             id: Some(a.id),
             anchor: AnnotationAnchor {
@@ -8431,14 +8782,18 @@ fn load_annotations(view: &mut NativeView, document_id: Option<i64>, dark: bool)
                 end: a.end.max(0) as usize,
             },
             color: annotation_color(&a.color, dark),
+            color_name: a.color.clone(),
+            note: a.note.clone(),
         })
-        .collect();
-    view.set_annotations(&items);
+        .collect()
 }
 
-/// Save/export the active document as a PDF beside it (or in the temp
-/// directory), then hand it to the system PDF viewer: there is no native
-/// print dialog. Ctrl+P and the tab strip's PDF button both run this.
+/// Reload the document's annotations into the view (after opening, saving or
+/// deleting): the store is the source of truth for their ids.
+fn load_annotations(view: &mut NativeView, document_id: Option<i64>, dark: bool) {
+    view.set_annotations(&loaded_annotations(&stored_annotations(document_id), dark));
+}
+
 /// Run `f` with the document store, logging a failure instead of panicking.
 fn with_store<T>(f: impl FnOnce(&crate::db::Store) -> T) -> Option<T> {
     match crate::db::store()
@@ -8462,6 +8817,43 @@ fn open_saved(view: &mut Tabs, store: &crate::db::Store, index: usize) {
     view.saved_id = Some(doc.id);
 }
 
+/// Perform a palette click's store change; the caller refreshes the view
+/// (the window reloads from the global store, the driver from its own).
+fn apply_palette_change(view: &Tabs, change: PaletteChange, store: Option<&crate::db::Store>) {
+    match change {
+        PaletteChange::None => {}
+        PaletteChange::Update => {
+            let saved = view
+                .annotation_editor
+                .as_ref()
+                .map(|e| (e.id, e.color, e.draft.clone()));
+            if let (Some(store), Some((id, color, note))) = (store, saved) {
+                let _ = store.annotation_update(id, color, &note);
+            }
+        }
+        PaletteChange::Delete(id) => {
+            if let Some(store) = store {
+                let _ = store.annotation_delete(id);
+            }
+        }
+    }
+}
+
+/// Write the open palette's colour and note to the store, and keep the view's
+/// copy of the anchor's note in sync (it feeds the next palette open).
+fn save_editor_note(view: &mut Tabs, store: &crate::db::Store) {
+    let saved = view
+        .annotation_editor
+        .as_ref()
+        .map(|e| (e.id, e.color, e.draft.clone()));
+    if let Some((id, color, note)) = saved {
+        let _ = store.annotation_update(id, color, &note);
+        if let Some(a) = view.anchors.iter_mut().find(|a| a.id == Some(id)) {
+            a.note = note;
+        }
+    }
+}
+
 /// Write a committed tab rename to the store row: the tab already holds the
 /// new name, and a tab that was never saved has no row to rename.
 fn commit_rename(view: &mut Tabs) {
@@ -8481,6 +8873,9 @@ fn commit_rename(view: &mut Tabs) {
     }
 }
 
+/// Save/export the active document as a PDF beside it (or in the temp
+/// directory), then hand it to the system PDF viewer: there is no native
+/// print dialog. Ctrl+P and the tab strip's PDF button both run this.
 fn export_pdf(view: &NativeView) {
     let pdf = print::print_pdf(&view.document, print::PAPER_A4, view.base.as_deref(), &view.theme);
     let path = print::output_path(view.base.as_deref(), &view.name);
@@ -8730,6 +9125,27 @@ pub fn run(
                                     word_anchor = None;
                                     return;
                                 }
+                                // The annotation palette floats over the
+                                // document and takes its clicks first.
+                                if let Some(action) =
+                                    view.annotation_palette_hit(cursor.0 as f32, cursor.1 as f32)
+                                {
+                                    let change = view.palette_click(action);
+                                    // The store write is best effort: the
+                                    // palette's view state is already updated.
+                                    let guard = crate::db::store()
+                                        .and_then(|m| {
+                                            m.lock().map_err(|_| {
+                                                "document database lock poisoned".to_string()
+                                            })
+                                        })
+                                        .ok();
+                                    apply_palette_change(&view, change, guard.as_deref());
+                                    let doc = view.saved_id;
+                                    load_annotations(&mut view, doc, dark);
+                                    window.request_redraw();
+                                    return;
+                                }
                                 // The home screen has its own targets: the
                                 // search field, Browse, and each saved row.
                                 if view.home_active() {
@@ -8813,8 +9229,16 @@ pub fn run(
                                 // A real drag ends the click sequence: the
                                 // next press is a new single click.
                                 let slop = double_click_limits().1;
-                                if (cursor.0 - press.0).abs() > slop || (cursor.1 - press.1).abs() > slop {
+                                let dragged = (cursor.0 - press.0).abs() > slop
+                                    || (cursor.1 - press.1).abs() > slop;
+                                if dragged {
                                     last_click = None;
+                                } else if click_count == 1
+                                    && view.open_annotation_at(cursor.0 as f32, cursor.1 as f32)
+                                {
+                                    // A click (not a drag) on a highlight
+                                    // opens its palette.
+                                    window.request_redraw();
                                 }
                             }
                             _ => {}
@@ -8949,6 +9373,12 @@ pub fn run(
                                     }
                                     let _ = view.home.load(store);
                                 });
+                                window.request_redraw();
+                            }
+                            KeyAction::AnnotationSave => {
+                                // The palette's note auto-saves as it is
+                                // typed: one store write per change.
+                                with_store(|store| save_editor_note(&mut view, store));
                                 window.request_redraw();
                             }
                             KeyAction::Exit => *control_flow = ControlFlow::Exit,
@@ -10741,7 +11171,7 @@ mod tests {
         let text = view.laid.as_ref().unwrap().text.clone();
         let start = text.find("marked").unwrap();
         let a = anchor("marked passage", &text[..start], " here", start, start + 14);
-        view.set_annotations(&[LoadedAnnotation { id: None, anchor: a, color: [255, 200, 0, 120] }]);
+        view.set_annotations(&[LoadedAnnotation { id: None, anchor: a, color: [255, 200, 0, 120], color_name: "yellow".into(), note: String::new() }]);
         assert_eq!(view.annotations()[0].range, start..start + 14);
         // An edit before the passage moves it; the anchor follows on paint.
         view.set_document("a much longer introduction line\n\nthe marked passage here\n", String::new());
@@ -10761,6 +11191,8 @@ mod tests {
             id: None,
             anchor: anchor("marked passage", "", "", moved, moved + 14),
             color: [255, 200, 0, 120],
+            color_name: "yellow".into(),
+            note: String::new(),
         }]);
         let mut painted = Pixmap::new(1100, 750).unwrap();
         view.paint(&mut painted);
@@ -11561,11 +11993,15 @@ mod tests {
                 id: Some(7),
                 anchor: anchor("beta", "", "", 6, 10),
                 color: [1, 2, 3, 4],
+                color_name: "yellow".into(),
+                note: String::new(),
             },
             LoadedAnnotation {
                 id: Some(8),
                 anchor: anchor("gamma", "", "", 11, 16),
                 color: [1, 2, 3, 4],
+                color_name: "yellow".into(),
+                note: String::new(),
             },
         ]);
         view.set_selection(7, 8);

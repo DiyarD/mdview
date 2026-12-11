@@ -93,6 +93,11 @@ impl Driver {
                 }
                 self.reload_home();
             }
+            KeyAction::AnnotationSave => {
+                if let Some(store) = &self.store {
+                    save_editor_note(&mut self.tabs, store);
+                }
+            }
             _ => {}
         }
         action
@@ -199,6 +204,48 @@ impl Driver {
             Some(r) => self.click_home(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0),
             None => HomeHit::Blur,
         }
+    }
+
+    /// Load the active tab's stored annotations (the window does this after
+    /// opening or saving).
+    pub fn load_annotations(&mut self, dark: bool) {
+        if let (Some(store), Some(id)) = (&self.store, self.tabs.saved_id) {
+            if let Ok(rows) = store.annotation_list(id) {
+                self.tabs.set_annotations(&loaded_annotations(&rows, dark));
+            }
+        }
+    }
+
+    /// Click the first painted annotation: its palette opens.
+    pub fn click_first_annotation(&mut self) -> bool {
+        let Some(pos) = self.tabs.annotations().first().map(|a| a.range.start) else {
+            return false;
+        };
+        let Some((x, y, h)) = self.tabs.point_at_offset(pos) else { return false };
+        self.tabs.open_annotation_at(x + 1.0, y + h / 2.0)
+    }
+
+    /// Click a palette control: the palette is painted first so the hit rects
+    /// are real, then the shared view transition and store change run.
+    pub fn click_palette(&mut self, want: AnnAction) -> bool {
+        let mut pixmap = Pixmap::new(self.width, self.height).expect("pixmap");
+        self.tabs.paint(&mut pixmap);
+        let rect = self
+            .tabs
+            .annotation_editor
+            .as_ref()
+            .and_then(|e| e.hits.iter().find(|(_, a)| *a == want).map(|(r, _)| *r));
+        let Some(r) = rect else { return false };
+        let Some(action) = self
+            .tabs
+            .annotation_palette_hit(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0)
+        else {
+            return false;
+        };
+        let change = self.tabs.palette_click(action);
+        apply_palette_change(&self.tabs, change, self.store.as_ref());
+        self.load_annotations(false);
+        true
     }
 
     /// The document's text index: what select-all plus copy would put on the
@@ -420,5 +467,46 @@ mod checks {
         let doomed = d.tabs.home.rows[0].id;
         assert_eq!(d.click_home_target(HomeHit::Delete(0)), HomeHit::Delete(0));
         assert!(d.store.as_ref().unwrap().open_document(doomed).unwrap().is_none());
+    }
+
+    #[test]
+    fn annotation_palette_edits_color_note_and_deletes() {
+        let mut d = Driver::new("alpha beta gamma\n");
+        d.store = Some(crate::db::Store::open_in_memory().expect("store"));
+        let doc_id = {
+            let store = d.store.as_ref().unwrap();
+            store
+                .save(None, "doc", "alpha beta gamma\n", "", "paste", "")
+                .expect("save")
+                .id
+        };
+        d.tabs.saved_id = Some(doc_id);
+        d.store
+            .as_ref()
+            .unwrap()
+            .annotation_add(doc_id, "beta", "alpha ", " gamma", 6, 10, "yellow", "")
+            .expect("annotation");
+        d.load_annotations(false);
+        assert_eq!(d.tabs.annotations().len(), 1);
+        // Clicking the highlight opens its palette.
+        assert!(d.click_first_annotation());
+        assert!(d.tabs.annotation_editor.is_some());
+        // Picking a colour updates the store row.
+        assert!(d.click_palette(AnnAction::Color("green")));
+        let rows = d.store.as_ref().unwrap().annotation_list(doc_id).unwrap();
+        assert_eq!(rows[0].color, "green");
+        // The note button expands the field; typing auto-saves the note.
+        assert!(d.click_palette(AnnAction::Note));
+        assert!(d.tabs.annotation_editor.as_ref().unwrap().note_focused);
+        d.type_text("hello");
+        let rows = d.store.as_ref().unwrap().annotation_list(doc_id).unwrap();
+        assert_eq!(rows[0].note, "hello");
+        // Delete arms first, then deletes.
+        assert!(d.click_palette(AnnAction::Delete));
+        assert!(d.tabs.annotation_editor.as_ref().unwrap().armed);
+        assert_eq!(d.store.as_ref().unwrap().annotation_list(doc_id).unwrap().len(), 1);
+        assert!(d.click_palette(AnnAction::Delete));
+        assert!(d.tabs.annotation_editor.is_none());
+        assert!(d.store.as_ref().unwrap().annotation_list(doc_id).unwrap().is_empty());
     }
 }
