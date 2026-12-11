@@ -746,6 +746,9 @@ mod checks {
         assert!(d.click_palette(AnnAction::Delete));
         assert!(d.tabs.annotation_editor.is_none());
         assert!(d.store.as_ref().unwrap().annotation_list(doc_id).unwrap().is_empty());
+        // Deleting the last highlight clears the badge.
+        d.paint();
+        assert!(d.tabs.badge_rect.is_none());
         // Layering: clicking an overlap opens the INNER (most specific)
         // annotation, and the palette shows its stored colour.
         let _outer = d
@@ -889,10 +892,15 @@ mod checks {
         assert_eq!(d.cell_text().as_deref(), Some(""));
         d.press(KeyCode::Enter, Key::Enter, ModifiersState::CONTROL);
         assert_eq!(d.tabs.document.spans.len(), 3);
-        // Undo restores the deleted block.
+        // Undo restores the deleted block, redo deletes it again.
         d.shortcut('z');
         assert_eq!(d.tabs.document.spans.len(), 4);
         assert!(d.tabs.text.contains("inserted para"));
+        d.shortcut('y');
+        assert_eq!(d.tabs.document.spans.len(), 3);
+        assert!(!d.tabs.text.contains("inserted para"));
+        d.shortcut('z');
+        assert_eq!(d.tabs.document.spans.len(), 4);
         // A paragraph appended at EOF after a block with no trailing newline
         // needs its own blank line: one separator would be a soft break.
         let mut tail = Driver::new("# Tail doc\n\nlast block");
@@ -940,6 +948,8 @@ mod checks {
         assert!(d.tabs.cell.is_some(), "the cell stays open across Ctrl+S");
         let row = d.store.as_ref().unwrap().open_document(doc_id).unwrap().unwrap();
         assert_eq!(row.text.matches("once-only para").count(), 1);
+        // Repeated saves keep one document row.
+        assert_eq!(d.store.as_ref().unwrap().recent(8).unwrap().len(), 1);
         d.press(KeyCode::Enter, Key::Enter, ModifiersState::CONTROL);
         assert_eq!(d.tabs.text.matches("once-only para").count(), 1);
         // A remembered "discard" choice is honoured without asking.
