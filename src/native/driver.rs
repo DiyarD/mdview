@@ -19,6 +19,15 @@ pub enum Visible {
     Tabs(usize),
 }
 
+/// A contents-pill control a check can click.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TocTarget {
+    Pill,
+    Row(usize),
+    DockLeft,
+    DockRight,
+}
+
 /// One native window's state plus the external actions its keys requested.
 pub struct Driver {
     pub tabs: Tabs,
@@ -266,6 +275,39 @@ impl Driver {
     /// The source view's draft, if open.
     pub fn source_text(&self) -> Option<String> {
         self.tabs.source_view.as_ref().map(|s| s.cell.draft.clone())
+    }
+
+    /// Resize the headless window (the contents pill needs a scrollable
+    /// document, like the page).
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+        self.tabs.resize(width, height);
+    }
+
+    /// Paint once so chrome hit rects are populated.
+    pub fn paint(&mut self) {
+        let mut pixmap = Pixmap::new(self.width, self.height).expect("pixmap");
+        self.tabs.paint(&mut pixmap);
+    }
+
+    /// Click a contents-pill control (painted first so its rect is real).
+    pub fn click_toc(&mut self, target: TocTarget) -> TocHit {
+        self.paint();
+        let rect = match target {
+            TocTarget::Pill => self.tabs.toc.pill_rect,
+            TocTarget::Row(i) => self
+                .tabs
+                .toc
+                .row_hits
+                .iter()
+                .find(|(_, n)| *n == i)
+                .map(|(r, _)| *r),
+            TocTarget::DockLeft => self.tabs.toc.dock_left,
+            TocTarget::DockRight => self.tabs.toc.dock_right,
+        };
+        let Some(r) = rect else { return TocHit::None };
+        self.tabs.toc_click(r.x() + r.width() / 2.0, r.y() + r.height() / 2.0)
     }
 
     /// Click the propose button under the selection (painting first for its
@@ -684,6 +726,61 @@ mod checks {
         d.shortcut('z');
         assert_eq!(d.tabs.document.spans.len(), 4);
         assert!(d.tabs.text.contains("inserted para"));
+    }
+
+    #[test]
+    fn toc_lists_headings_jumps_and_docks() {
+        // A long tail so the last heading can reach the top of the viewport.
+        let tail = "filler line\n\n".repeat(40);
+        let mut d = Driver::new(&format!(
+            "# One\n\nintro\n\n## Two\n\nmiddle\n\n### Three\n\n{tail}"
+        ));
+        // The pill needs a scrollable document: shrink the window.
+        d.resize(1100, 220);
+        d.paint();
+        assert_eq!(d.tabs.toc.items.len(), 3);
+        assert!(d.tabs.toc.pill_rect.is_some());
+        // Clicking the pill opens the menu with one row per heading.
+        assert_eq!(d.click_toc(TocTarget::Pill), TocHit::Toggled);
+        assert!(d.tabs.toc.open);
+        d.paint();
+        assert_eq!(d.tabs.toc.row_hits.len(), 3);
+        // Clicking the third row jumps to its block and closes the menu.
+        assert_eq!(d.click_toc(TocTarget::Row(2)), TocHit::Jump(2));
+        assert!(!d.tabs.toc.open);
+        assert!(d.tabs.scroll > 0.0);
+        let span = d.tabs.toc.items[2].span;
+        let block_y = d
+            .tabs
+            .laid
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .find(|b| b.index == span)
+            .unwrap()
+            .y0;
+        assert!((block_y - d.tabs.scroll - d.tabs.top_inset).abs() < 1.0);
+        // The active heading follows the jump.
+        d.paint();
+        assert_eq!(d.tabs.toc.active, 2);
+        // Docking moves the pill and is carried in the prefs object.
+        assert_eq!(d.click_toc(TocTarget::Pill), TocHit::Toggled);
+        assert_eq!(d.click_toc(TocTarget::DockRight), TocHit::DockChanged);
+        assert_eq!(d.tabs.toc.pos, TocPos::Right);
+        let prefs: serde_json::Value = serde_json::from_str(&d.tabs.prefs_json()).unwrap();
+        assert_eq!(prefs["tocPos"], "right");
+        // A docked pill's remaining arrow leads back to the center.
+        assert_eq!(d.click_toc(TocTarget::Pill), TocHit::Toggled);
+        assert_eq!(d.click_toc(TocTarget::DockLeft), TocHit::DockChanged);
+        assert_eq!(d.tabs.toc.pos, TocPos::Center);
+        // Restoring prefs restores the docking.
+        d.tabs.apply_prefs_json("{\"tocPos\":\"left\"}");
+        assert_eq!(d.tabs.toc.pos, TocPos::Left);
+        // A document that fits the window never shows the pill.
+        d.resize(1100, 4000);
+        d.paint();
+        assert!(d.tabs.toc.pill_rect.is_none());
     }
 
     #[test]

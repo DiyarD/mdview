@@ -5865,6 +5865,8 @@ pub struct NativeView {
     pub badge_rect: Option<tiny_skia::Rect>,
     pub annotation_panel: bool,
     pub panel_hits: Vec<(tiny_skia::Rect, usize)>,
+    /// The contents pill's heading list and hit rects.
+    pub toc: Toc,
     /// Edit mode (Ctrl+E) and the open block cell, if any.
     pub edit_mode: bool,
     pub cell: Option<EditCell>,
@@ -5942,6 +5944,442 @@ pub struct Patch {
 pub struct SourceView {
     pub cell: EditCell,
     pub scroll: f32,
+}
+
+/// Where the contents pill is docked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TocPos {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+impl TocPos {
+    pub fn name(self) -> &'static str {
+        match self {
+            TocPos::Left => "left",
+            TocPos::Center => "center",
+            TocPos::Right => "right",
+        }
+    }
+}
+
+/// One row of the contents pill: a heading's label and the top-level block
+/// it lives in (the jump target).
+#[derive(Clone, Debug)]
+pub struct TocItem {
+    pub label: String,
+    /// Heading level 1-6.
+    pub level: usize,
+    /// Indentation in level steps (the page's nesting, flattened for a lone
+    /// top-level heading).
+    pub indent: usize,
+    pub span: usize,
+}
+
+/// The contents pill (the page's `#toc`): heading list, active row, docking
+/// and open state, plus the hit rects of the last paint.
+#[derive(Default)]
+pub struct Toc {
+    pub items: Vec<TocItem>,
+    pub active: usize,
+    pub open: bool,
+    pub pos: TocPos,
+    pub pill_rect: Option<tiny_skia::Rect>,
+    pub row_hits: Vec<(tiny_skia::Rect, usize)>,
+    pub dock_left: Option<tiny_skia::Rect>,
+    pub dock_right: Option<tiny_skia::Rect>,
+}
+
+/// What a click on the contents pill hit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TocHit {
+    None,
+    /// The pill: the menu opened or closed.
+    Toggled,
+    /// A menu row: the document scrolled to that heading.
+    Jump(usize),
+    /// A dock arrow: the pill moved.
+    DockChanged,
+}
+
+/// The numeric heading level (1-6).
+fn heading_level(level: pulldown_cmark::HeadingLevel) -> usize {
+    use pulldown_cmark::HeadingLevel;
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
+}
+
+/// A heading's plain text: the TOC label, whitespace-normalized.
+fn heading_label(h: &Heading) -> String {
+    let mut out = String::new();
+    for inline in &h.inlines {
+        match inline {
+            Inline::Text(t)
+            | Inline::Code(t)
+            | Inline::InlineMath(t)
+            | Inline::DisplayMath(t) => out.push_str(t),
+            Inline::SoftBreak | Inline::HardBreak => out.push(' '),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Recursively collect `blocks`' headings into `out`, attributing each to
+/// top-level span `span`.
+fn collect_headings(blocks: &[Block], span: usize, out: &mut Vec<TocItem>) {
+    for block in blocks {
+        match block {
+            Block::Heading(h) => out.push(TocItem {
+                level: heading_level(h.level),
+                label: heading_label(h),
+                indent: 0,
+                span,
+            }),
+            Block::BlockQuote { children, .. } => collect_headings(children, span, out),
+            Block::List { items, .. } => collect_headings(items, span, out),
+            Block::ListItem(children) => collect_headings(children, span, out),
+            _ => {}
+        }
+    }
+}
+
+/// The page's pill label cap: `max` chars, ellipsized, trailing space
+/// trimmed (the full heading stays in the menu row).
+fn cap_label(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(max - 1).collect();
+    let trimmed = t.trim_end().to_string();
+    t = trimmed;
+    t.push('…');
+    t
+}
+
+impl NativeView {
+    /// Rebuild the contents list from the document's headings.
+    fn rebuild_toc(&mut self) {
+        let mut items = Vec::new();
+        for (span, block) in self.document.blocks.iter().enumerate() {
+            collect_headings(std::slice::from_ref(block), span, &mut items);
+        }
+        // The page nests rows relative to the shallowest heading; a lone
+        // outermost heading is the document title and does not push its
+        // siblings right.
+        let min = items.iter().map(|i| i.level).min().unwrap_or(1);
+        let min_count = items.iter().filter(|i| i.level == min).count();
+        let flat_top = items.first().is_some_and(|i| i.level == min) && min_count == 1;
+        for it in &mut items {
+            it.indent = it.level.saturating_sub(min + usize::from(flat_top));
+        }
+        self.toc.items = items;
+        self.toc.active = 0;
+        self.toc.open = false;
+    }
+
+    /// The pill is shown for two or more headings in a scrollable document
+    /// (the page's rule: a short document never earns it).
+    pub fn toc_visible(&self) -> bool {
+        self.toc.items.len() >= 2 && self.content_height > self.height as f32 + 40.0
+    }
+
+    /// The active heading: the last one at or above the reading line.
+    fn toc_active_index(&self) -> usize {
+        let anchor = self.scroll + 110.0 * self.scale;
+        let Some(laid) = &self.laid else { return 0 };
+        let mut active = 0;
+        for (i, item) in self.toc.items.iter().enumerate() {
+            let y = laid
+                .blocks
+                .iter()
+                .find(|b| b.index == item.span)
+                .map(|b| b.y0)
+                .unwrap_or(0.0);
+            if y <= anchor {
+                active = i;
+            }
+        }
+        active
+    }
+
+    /// Scroll the document so heading `i` sits at the top of the reading area.
+    pub fn toc_go(&mut self, i: usize) {
+        let Some(span) = self.toc.items.get(i).map(|it| it.span) else { return };
+        self.layout();
+        let y = self
+            .laid
+            .as_ref()
+            .and_then(|l| l.blocks.iter().find(|b| b.index == span))
+            .map(|b| b.y0)
+            .unwrap_or(0.0);
+        self.toc.open = false;
+        self.toc.active = i;
+        let max = (self.content_height - self.height as f32).max(0.0);
+        self.scroll = (y - self.top_inset).clamp(0.0, max);
+    }
+
+    /// A click at (x, y) on the contents pill and its menu. Rects come from
+    /// the last paint.
+    pub fn toc_click(&mut self, x: f32, y: f32) -> TocHit {
+        let inside = |r: Option<tiny_skia::Rect>| {
+            r.is_some_and(|r| x >= r.left() && x <= r.right() && y >= r.top() && y <= r.bottom())
+        };
+        if inside(self.toc.dock_left) {
+            self.toc.pos = match self.toc.pos {
+                TocPos::Right => TocPos::Center,
+                _ => TocPos::Left,
+            };
+            self.toc.open = false;
+            return TocHit::DockChanged;
+        }
+        if inside(self.toc.dock_right) {
+            self.toc.pos = match self.toc.pos {
+                TocPos::Left => TocPos::Center,
+                _ => TocPos::Right,
+            };
+            self.toc.open = false;
+            return TocHit::DockChanged;
+        }
+        if self.toc.open {
+            let row = self
+                .toc
+                .row_hits
+                .iter()
+                .find(|(r, _)| x >= r.left() && x <= r.right() && y >= r.top() && y <= r.bottom())
+                .map(|(_, i)| *i);
+            if let Some(i) = row {
+                self.toc_go(i);
+                return TocHit::Jump(i);
+            }
+        }
+        if inside(self.toc.pill_rect) {
+            self.toc.open = !self.toc.open;
+            return TocHit::Toggled;
+        }
+        // A click anywhere else closes an open menu.
+        if self.toc.open {
+            self.toc.open = false;
+        }
+        TocHit::None
+    }
+
+    /// The contents pill: the progress ring, the active heading's label and,
+    /// when open, the heading menu and docking arrows. Fills the hit rects.
+    fn paint_toc(&mut self, out: &mut Pixmap) {
+        self.toc.pill_rect = None;
+        self.toc.row_hits.clear();
+        self.toc.dock_left = None;
+        self.toc.dock_right = None;
+        if !self.toc_visible() {
+            return;
+        }
+        let s = self.scale;
+        let theme = self.theme;
+        let (w, h) = (self.width as f32, self.height as f32);
+        self.toc.active = self.toc_active_index();
+        let label = self
+            .toc
+            .items
+            .get(self.toc.active)
+            .map(|i| cap_label(&i.label, 48))
+            .unwrap_or_default();
+        let small = BODY * 0.72 * s;
+        let fg = color(theme.fg);
+        let quote = color(theme.quote);
+        let label_w = self.engine.text_layout(&label, 1.0e6, small, SANS, fg, &[], 1.4).width();
+        let ring = 17.0 * s;
+        let pill_h = 30.0 * s;
+        let pill_w = 7.0 * s + ring + 8.0 * s + label_w + 14.0 * s;
+        let pill_y = h - 16.0 * s - pill_h;
+        let pill_x = match self.toc.pos {
+            TocPos::Center => (w - pill_w) / 2.0,
+            TocPos::Left => 16.0 * s,
+            TocPos::Right => w - pill_w - 16.0 * s,
+        };
+        let Some(pill) = tiny_skia::Rect::from_xywh(pill_x, pill_y, pill_w, pill_h) else { return };
+        if let Some(path) = rounded_rect_path(pill, pill_h / 2.0) {
+            let mut fill = Paint::default();
+            fill.set_color_rgba8(theme.card[0], theme.card[1], theme.card[2], 235);
+            out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+            let mut stroke = Paint::default();
+            stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+            let line = tiny_skia::Stroke { width: s, ..Default::default() };
+            out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+        }
+        // The progress ring: a track circle and an accent arc.
+        let (cx, cy) = (pill_x + 7.0 * s + ring / 2.0, pill_y + pill_h / 2.0);
+        let radius = ring / 2.0 - 1.5 * s;
+        let circle = |r: f32| {
+            let mut pb = PathBuilder::new();
+            let n = 48;
+            for k in 0..=n {
+                let a = k as f32 / n as f32 * std::f32::consts::TAU;
+                let (x, y) = (cx + r * a.cos(), cy + r * a.sin());
+                if k == 0 { pb.move_to(x, y); } else { pb.line_to(x, y); }
+            }
+            pb.finish()
+        };
+        let track = Paint::default();
+        {
+            let mut p = track.clone();
+            p.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+            if let Some(path) = circle(radius) {
+                let stroke = tiny_skia::Stroke { width: 2.0 * s, ..Default::default() };
+                out.stroke_path(&path, &p, &stroke, Transform::identity(), None);
+            }
+        }
+        let max = (self.content_height - h).max(1.0);
+        let progress = (self.scroll / max).clamp(0.0, 1.0);
+        if progress > 0.01 {
+            let mut pb = PathBuilder::new();
+            let n = ((progress * 96.0).ceil() as usize).max(2);
+            for k in 0..=n {
+                let a = -std::f32::consts::FRAC_PI_2
+                    + progress * std::f32::consts::TAU * (k as f32 / n as f32);
+                let (x, y) = (cx + radius * a.cos(), cy + radius * a.sin());
+                if k == 0 { pb.move_to(x, y); } else { pb.line_to(x, y); }
+            }
+            if let Some(path) = pb.finish() {
+                let mut p = Paint::default();
+                let a = accent(theme);
+                p.set_color_rgba8(a[0], a[1], a[2], 255);
+                let stroke = tiny_skia::Stroke {
+                    width: 2.0 * s,
+                    line_cap: tiny_skia::LineCap::Round,
+                    ..Default::default()
+                };
+                out.stroke_path(&path, &p, &stroke, Transform::identity(), None);
+            }
+        }
+        let _ = self.paint_line(
+            out,
+            &label,
+            small,
+            SANS,
+            fg,
+            pill_x + 7.0 * s + ring + 8.0 * s,
+            pill_y + (pill_h - small * 1.4) / 2.0,
+            label_w + 2.0,
+        );
+        self.toc.pill_rect = Some(pill);
+        if !self.toc.open {
+            return;
+        }
+        // The menu: one row per heading, above the pill.
+        let row_h = 24.0 * s;
+        let row_pad = 10.0 * s;
+        let max_rows = (((pill_y - self.top_inset) / row_h) as usize).saturating_sub(2).max(1);
+        let rows = self.toc.items.len().min(max_rows);
+        let mut menu_w = 160.0 * s;
+        for it in self.toc.items.iter().take(rows) {
+            let tw = self.engine.text_layout(&it.label, 1.0e6, small, SANS, fg, &[], 1.4).width();
+            menu_w = menu_w.max(row_pad * 2.0 + 5.0 * s + 9.0 * s + it.indent as f32 * 14.0 * s + tw);
+        }
+        menu_w = menu_w.min((w - 32.0 * s).max(120.0));
+        let menu_h = rows as f32 * row_h + 8.0 * s;
+        let menu_x = match self.toc.pos {
+            TocPos::Center => (w - menu_w) / 2.0,
+            TocPos::Left => 16.0 * s,
+            TocPos::Right => w - menu_w - 16.0 * s,
+        };
+        let menu_y = pill_y - 8.0 * s - menu_h;
+        let Some(menu) = tiny_skia::Rect::from_xywh(menu_x, menu_y, menu_w, menu_h) else { return };
+        if let Some(path) = rounded_rect_path(menu, 8.0 * s) {
+            let mut fill = Paint::default();
+            fill.set_color_rgba8(theme.card[0], theme.card[1], theme.card[2], 255);
+            out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+            let mut stroke = Paint::default();
+            stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+            let line = tiny_skia::Stroke { width: s, ..Default::default() };
+            out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+        }
+        for i in 0..rows {
+            let Some(row) =
+                tiny_skia::Rect::from_xywh(menu_x + 4.0 * s, menu_y + 4.0 * s + i as f32 * row_h, menu_w - 8.0 * s, row_h)
+            else {
+                continue;
+            };
+            if i == self.toc.active {
+                if let Some(path) = rounded_rect_path(row, 5.0 * s) {
+                    let mut fill = Paint::default();
+                    let a = accent(theme);
+                    fill.set_color_rgba8(a[0], a[1], a[2], 38);
+                    out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+            let dot = 5.0 * s;
+            let dot_x = menu_x + row_pad + self.toc.items[i].indent as f32 * 14.0 * s;
+            if let Some(d) = tiny_skia::Rect::from_xywh(dot_x, row.y() + row_h / 2.0 - dot / 2.0, dot, dot) {
+                let mut p = Paint::default();
+                if i == self.toc.active {
+                    let a = accent(theme);
+                    p.set_color_rgba8(a[0], a[1], a[2], 255);
+                } else {
+                    p.set_color_rgba8(theme.quote_bar[0], theme.quote_bar[1], theme.quote_bar[2], 255);
+                }
+                out.fill_rect(d, &p, Transform::identity(), None);
+            }
+            let _ = self.paint_line(
+                out,
+                &self.toc.items[i].label.clone(),
+                small,
+                SANS,
+                if i == self.toc.active { fg } else { quote },
+                dot_x + dot + 9.0 * s,
+                row.y() + (row_h - small * 1.4) / 2.0,
+                menu_w - (dot_x + dot + 9.0 * s - menu_x) - row_pad,
+            );
+            self.toc.row_hits.push((row, i));
+        }
+        // Docking arrows beside the pill: both at center, otherwise only the
+        // one leading back (the page hides the arrow of the side it is on).
+        let dock = 20.0 * s;
+        let dy = pill_y + (pill_h - dock) / 2.0;
+        let mut arrows: Vec<(f32, &str, bool)> = Vec::new();
+        if self.toc.pos != TocPos::Left {
+            arrows.push((pill_x - dock - 6.0 * s, "◀", false));
+        }
+        if self.toc.pos != TocPos::Right {
+            arrows.push((pill_x + pill_w + 6.0 * s, "▶", true));
+        }
+        for (ax, glyph, right) in arrows {
+            let Some(r) = tiny_skia::Rect::from_xywh(ax, dy, dock, dock) else { continue };
+            if let Some(path) = rounded_rect_path(r, 4.0 * s) {
+                let mut fill = Paint::default();
+                fill.set_color_rgba8(theme.card[0], theme.card[1], theme.card[2], 255);
+                out.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+                let mut stroke = Paint::default();
+                stroke.set_color_rgba8(theme.border[0], theme.border[1], theme.border[2], 255);
+                let line = tiny_skia::Stroke { width: s, ..Default::default() };
+                out.stroke_path(&path, &stroke, &line, Transform::identity(), None);
+            }
+            let gw = self.engine.text_layout(glyph, 1.0e6, small, SANS, quote, &[], 1.4).width();
+            let _ = self.paint_line(
+                out,
+                glyph,
+                small,
+                SANS,
+                quote,
+                ax + (dock - gw) / 2.0,
+                dy + (dock - small * 1.4) / 2.0,
+                dock,
+            );
+            if right {
+                self.toc.dock_right = Some(r);
+            } else {
+                self.toc.dock_left = Some(r);
+            }
+        }
+    }
 }
 
 /// Why a cell is being committed.
@@ -6782,6 +7220,18 @@ impl NativeView {
                 touched = true;
             }
         }
+        if let Some(p) = v.get("tocPos").and_then(|t| t.as_str()) {
+            let pos = match p {
+                "left" => Some(TocPos::Left),
+                "right" => Some(TocPos::Right),
+                "center" => Some(TocPos::Center),
+                _ => None,
+            };
+            if let Some(pos) = pos {
+                self.toc.pos = pos;
+                touched = true;
+            }
+        }
         if touched {
             self.apply_display();
         }
@@ -6794,6 +7244,7 @@ impl NativeView {
             "theme": if self.dark { "dark" } else { "light" },
             "fontScale": self.font_scale,
             "readWidth": self.read_width,
+            "tocPos": self.toc.pos.name(),
         })
         .to_string()
     }
@@ -7915,7 +8366,7 @@ fn heading_count(blocks: &[Block]) -> usize {
 impl NativeView {
     pub fn new(text: &str, name: String, background: (u8, u8, u8, u8)) -> Self {
         let document = Document::parse(text);
-        Self {
+        let mut view = Self {
             toc_exits: if heading_count(&document.blocks) >= 2 { 2 } else { 0 },
             document,
             name,
@@ -7950,6 +8401,7 @@ impl NativeView {
             badge_rect: None,
             annotation_panel: false,
             panel_hits: Vec::new(),
+            toc: Toc::default(),
             edit_mode: false,
             cell: None,
             source_view: None,
@@ -7958,7 +8410,9 @@ impl NativeView {
             cell_shift: 0.0,
             cell_shift_gen: 0,
             cache: GlyphCache::new(),
-        }
+        };
+        view.rebuild_toc();
+        view
     }
 
     /// Open a dropped file. The document is replaced only when the file was
@@ -8106,6 +8560,8 @@ impl NativeView {
         // anchors re-resolve on the next paint.
         self.annotations.clear();
         self.annotation_gen = 0;
+        // The contents list is derived from the document.
+        self.rebuild_toc();
     }
 
     /// Replace the annotations: each anchor resolves against the current text
@@ -8972,6 +9428,7 @@ impl NativeView {
         self.paint_cell(pixmap);
         self.paint_annotation_chrome(pixmap);
         self.paint_annotation_editor(pixmap);
+        self.paint_toc(pixmap);
         self.paint_find_bar(pixmap);
     }
 
@@ -10973,6 +11430,19 @@ pub fn run(
                                     click_count = 1;
                                     word_anchor = None;
                                     return;
+                                }
+                                // The contents pill floats over the document.
+                                match view.toc_click(cursor.0 as f32, cursor.1 as f32) {
+                                    TocHit::Toggled | TocHit::Jump(_) => {
+                                        window.request_redraw();
+                                        return;
+                                    }
+                                    TocHit::DockChanged => {
+                                        persist_prefs(&view);
+                                        window.request_redraw();
+                                        return;
+                                    }
+                                    TocHit::None => {}
                                 }
                                 // The annotation palette floats over the
                                 // document and takes its clicks first.
