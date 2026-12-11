@@ -949,7 +949,7 @@ propose/badge/panel, block-cell edit mode, the Ctrl+S cell contract, the whole-d
 view, the reading settings, the contents pill, the close-confirmation prompt, and the similarity
 offer with annotation restore (`432d890`, `7ca463f`, `7c8c356`, `d434768`, `699a613`, `1141a98`,
 `b227e5a`, `4dd0bb7`, `e6b5fb7`, `62cd004`, `66d6da4`, `4ea05a9`, `9da1ee8`, `21e7415`,
-`7552a7c`). Saved-document identity is wired
+`7552a7c`, `7a1b519`, `b22f387`). Saved-document identity is wired
 through the same commits: each tab keeps its markdown source, origin and store row id; Ctrl+S saves
 the active document (source kind/ref mirror the page's `sourceInfo`); the inline tab-title editor
 commits with Enter/Tab and renames the store row. An empty tab paints the page's home panel -
@@ -957,7 +957,8 @@ welcome copy, Browse, a search field and the saved-document list (recents for an
 hits otherwise) - and clicking a row opens it in a new tab, while its delete box arms
 ("Delete?") before a second click within three seconds deletes. Clicking a painted highlight opens the
 annotation palette: colour swatches update the row, a note field auto-saves as it is typed (a
-highlight that already has a note reopens with it expanded), and delete arms then deletes. A
+highlight that already has a note reopens with it expanded and shows the page's note marker), and
+delete arms then deletes. A
 selection shows a Highlight button that saves the document first, stores it as an annotation and
 deselects; a count badge toggles a panel listing every highlight with its note, and a row selects
 and reveals its annotation (Ctrl+Shift+A toggles it too). Edit mode (Ctrl+E) opens a top-level
