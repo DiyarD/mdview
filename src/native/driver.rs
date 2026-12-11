@@ -37,7 +37,7 @@ pub struct Driver {
 impl Driver {
     pub fn new(markdown: &str) -> Self {
         let bg = (250, 247, 241, 255);
-        let tabs = Tabs::new(NativeView::new(markdown, String::new(), bg), bg);
+        let tabs = Tabs::new(NativeView::new(markdown, String::new(), bg));
         let mut driver = Self {
             tabs,
             width: 1100,
@@ -687,6 +687,64 @@ mod checks {
     }
 
     #[test]
+    fn display_settings_zoom_width_theme_and_prefs() {
+        let mut d = Driver::new("# one\n\nbody\n");
+        // Zoom in 0.1 steps, capped at 2.2; Ctrl+0 resets.
+        assert_eq!(
+            d.press(KeyCode::Equal, Key::Character("="), ModifiersState::CONTROL),
+            KeyAction::Display
+        );
+        assert!((d.tabs.font_scale - 1.1).abs() < 1.0e-6);
+        d.press(KeyCode::Minus, Key::Character("-"), ModifiersState::CONTROL);
+        assert!((d.tabs.font_scale - 1.0).abs() < 1.0e-6);
+        for _ in 0..20 {
+            d.press(KeyCode::Equal, Key::Character("="), ModifiersState::CONTROL);
+        }
+        assert_eq!(d.tabs.font_scale, 2.2);
+        d.press(KeyCode::Digit0, Key::Character("0"), ModifiersState::CONTROL);
+        assert_eq!(d.tabs.font_scale, 1.0);
+        // Reading width: 40 px steps, clamped to 620..1180.
+        d.press(KeyCode::BracketLeft, Key::Character("["), ModifiersState::empty());
+        assert_eq!(d.tabs.read_width, 820.0);
+        d.press(KeyCode::BracketRight, Key::Character("]"), ModifiersState::empty());
+        assert_eq!(d.tabs.read_width, 860.0);
+        for _ in 0..10 {
+            d.press(KeyCode::BracketLeft, Key::Character("["), ModifiersState::empty());
+        }
+        assert_eq!(d.tabs.read_width, 620.0);
+        // Theme toggles, and the theme follows it.
+        let was_dark = d.tabs.dark;
+        d.press(
+            KeyCode::KeyD,
+            Key::Character("D"),
+            ModifiersState::CONTROL | ModifiersState::SHIFT,
+        );
+        assert_eq!(d.tabs.dark, !was_dark);
+        assert_eq!(Theme::is_dark(d.tabs.theme.bg), d.tabs.dark);
+        // F11 asks the window for fullscreen.
+        assert_eq!(
+            d.press(KeyCode::F11, Key::F11, ModifiersState::empty()),
+            KeyAction::Fullscreen
+        );
+        // Prefs round-trip (the page's keys and ranges).
+        assert!(d
+            .tabs
+            .apply_prefs_json("{\"theme\":\"dark\",\"fontScale\":1.5,\"readWidth\":1000}"));
+        assert!(d.tabs.dark);
+        assert_eq!(d.tabs.font_scale, 1.5);
+        assert_eq!(d.tabs.read_width, 1000.0);
+        // Out-of-range values are ignored, like the page.
+        assert!(!d.tabs.apply_prefs_json("{\"fontScale\":9.0,\"readWidth\":100}"));
+        assert_eq!(d.tabs.font_scale, 1.5);
+        assert_eq!(d.tabs.read_width, 1000.0);
+        // The saved object carries the current values.
+        let saved: serde_json::Value = serde_json::from_str(&d.tabs.prefs_json()).unwrap();
+        assert_eq!(saved["fontScale"], 1.5);
+        assert_eq!(saved["readWidth"], 1000.0);
+        assert_eq!(saved["theme"], "dark");
+    }
+
+    #[test]
     fn source_view_round_trips_and_owns_its_toggle() {
         let mut d = Driver::new("# Title\n\nbody\n");
         d.store = Some(crate::db::Store::open_in_memory().expect("store"));
@@ -795,5 +853,12 @@ mod checks {
         assert!(d.cell_text().unwrap().contains("PASTE"));
         assert_eq!(d.tabs.text, before);
         assert_eq!(d.tabs.len(), 1);
+        // Bare [ and ] inside a cell type into it, never resizing the page.
+        let width = d.tabs.read_width;
+        let draft = d.cell_text().unwrap();
+        d.press(KeyCode::BracketLeft, Key::Character("["), ModifiersState::empty());
+        d.press(KeyCode::BracketRight, Key::Character("]"), ModifiersState::empty());
+        assert_eq!(d.tabs.read_width, width);
+        assert!(d.cell_text().unwrap().chars().count() >= draft.chars().count() + 2);
     }
 }

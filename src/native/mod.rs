@@ -5815,6 +5815,11 @@ pub struct NativeView {
     /// The saved-document row, once saved or opened from the store.
     pub saved_id: Option<i64>,
     pub theme: Theme,
+    /// Reading preferences, persisted like the page's prefs.json: font zoom
+    /// (text only, 0.6-2.2), reading width (620-1180 logical px) and theme.
+    pub font_scale: f32,
+    pub read_width: f32,
+    pub dark: bool,
     pub width: u32,
     pub height: u32,
     pub scale: f32,
@@ -6724,7 +6729,7 @@ impl NativeView {
 
     /// (font size, line height) of the cell source text, physical px.
     fn cell_metrics(&mut self) -> (f32, f32) {
-        let size = CELL_FONT * self.scale;
+        let size = CELL_FONT * self.text_scale();
         let brush = color(self.theme.fg);
         let h = self.engine.text_layout("M", 1.0e6, size, MONO, brush, &[], 1.4).height();
         (size, h.max(size))
@@ -6733,10 +6738,110 @@ impl NativeView {
     /// The page column's left edge and width (mirrors `layout`).
     fn page_column(&self) -> (f32, f32) {
         let s = self.scale;
-        let page = (PAGE_MAX_WIDTH * s).min(self.width as f32);
+        let page = (self.read_width * s).min(self.width as f32);
         let pad_x = PAGE_PAD_X * s;
         let center = ((self.width as f32 - page) / 2.0).max(0.0);
         (center + pad_x, (page - pad_x * 2.0).max(80.0 * s))
+    }
+
+    /// The scale text is laid out at: the DPI scale times the font zoom. Box
+    /// metrics (page padding, margins) stay at the DPI scale, because the
+    /// page's zoom multiplies font sizes only.
+    fn text_scale(&self) -> f32 {
+        self.scale * self.font_scale
+    }
+
+    /// Apply a prefs.json object (the page's keys): theme, fontScale,
+    /// readWidth. Out-of-range values are ignored, like the page. Returns
+    /// whether anything was applied.
+    pub fn apply_prefs_json(&mut self, json: &str) -> bool {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+            return false;
+        };
+        let mut touched = false;
+        match v.get("theme").and_then(|t| t.as_str()) {
+            Some("dark") => {
+                self.dark = true;
+                touched = true;
+            }
+            Some("light") => {
+                self.dark = false;
+                touched = true;
+            }
+            _ => {}
+        }
+        if let Some(n) = v.get("fontScale").and_then(|n| n.as_f64()) {
+            if (0.6..=2.2).contains(&n) {
+                self.font_scale = n as f32;
+                touched = true;
+            }
+        }
+        if let Some(n) = v.get("readWidth").and_then(|n| n.as_f64()) {
+            if (620.0..=1180.0).contains(&n) {
+                self.read_width = n as f32;
+                touched = true;
+            }
+        }
+        if touched {
+            self.apply_display();
+        }
+        touched
+    }
+
+    /// The display settings as a prefs.json object (the keys this UI owns).
+    pub fn prefs_json(&self) -> String {
+        serde_json::json!({
+            "theme": if self.dark { "dark" } else { "light" },
+            "fontScale": self.font_scale,
+            "readWidth": self.read_width,
+        })
+        .to_string()
+    }
+
+    /// Set the font zoom, clamped to the page's range and rounded to tenths.
+    pub fn set_font_scale(&mut self, v: f32) -> bool {
+        let v = (v.clamp(0.6, 2.2) * 10.0).round() / 10.0;
+        if (v - self.font_scale).abs() < 1.0e-4 {
+            return false;
+        }
+        self.font_scale = v;
+        self.apply_display();
+        true
+    }
+
+    /// Set the reading width, clamped to the page's range.
+    pub fn set_read_width(&mut self, v: f32) -> bool {
+        let v = v.clamp(620.0, 1180.0);
+        if (v - self.read_width).abs() < 1.0e-4 {
+            return false;
+        }
+        self.read_width = v;
+        self.apply_display();
+        true
+    }
+
+    pub fn zoom_by(&mut self, delta: f32) -> bool {
+        self.set_font_scale(self.font_scale + delta)
+    }
+
+    pub fn width_by(&mut self, delta: f32) -> bool {
+        self.set_read_width(self.read_width + delta)
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.dark = !self.dark;
+        self.apply_display();
+    }
+
+    /// Rebuild everything that depends on the display settings.
+    fn apply_display(&mut self) {
+        self.theme = if self.dark { Theme::dark() } else { Theme::light() };
+        self.laid = None;
+        // An open cell lives in the laid-out document: re-measure its space
+        // against the new layout.
+        if self.cell.is_some() {
+            self.refresh_cell_shift();
+        }
     }
 
     fn cell_text_width(&self) -> f32 {
@@ -7818,6 +7923,9 @@ impl NativeView {
             source: String::new(),
             saved_id: None,
             theme: Theme::from_background(background),
+            font_scale: 1.0,
+            read_width: PAGE_MAX_WIDTH,
+            dark: Theme::is_dark([background.0, background.1, background.2]),
             width: 1100,
             height: 750,
             scale: 1.0,
@@ -8758,7 +8866,7 @@ impl NativeView {
         // inside it and is NOT a centring offset. At 1100px the text column
         // starts at 120 (centring) + 36 (padding) = 156px, but the top of the
         // content is 40px, not 156.
-        let page = (PAGE_MAX_WIDTH * s).min(self.width as f32);
+        let page = (self.read_width * s).min(self.width as f32);
         let pad_x = PAGE_PAD_X * s;
         let pad_top = PAGE_PAD_TOP * s + self.top_inset;
         let pad_bottom = PAGE_PAD_BOTTOM * s;
@@ -8768,7 +8876,7 @@ impl NativeView {
         let laid = engine.layout(
             &self.document,
             column,
-            self.scale,
+            s * self.font_scale,
             self.base.as_deref(),
             &self.theme,
         );
@@ -9591,8 +9699,6 @@ fn annotation_color(name: &str, dark: bool) -> [u8; 4] {
 pub struct Tabs {
     tabs: Vec<NativeView>,
     active: usize,
-    /// Background colour new tabs are created with.
-    background: (u8, u8, u8, u8),
     /// The inline tab-title editor, when open.
     pub renaming: Option<Rename>,
     /// The last tab-card click, for double-click detection.
@@ -9600,11 +9706,10 @@ pub struct Tabs {
 }
 
 impl Tabs {
-    pub fn new(view: NativeView, background: (u8, u8, u8, u8)) -> Self {
+    pub fn new(view: NativeView) -> Self {
         Self {
             tabs: vec![view],
             active: 0,
-            background,
             renaming: None,
             last_tab_click: None,
         }
@@ -9616,13 +9721,19 @@ impl Tabs {
         &self.tabs
     }
 
+    /// The active tab's theme background: new tabs match the current theme.
+    fn tab_background(&self) -> (u8, u8, u8, u8) {
+        let t = self.tabs[self.active].theme;
+        (t.bg[0], t.bg[1], t.bg[2], 255)
+    }
+
     pub fn len(&self) -> usize {
         self.tabs.len()
     }
 
     /// Open a file in a new tab (a drop), focusing it.
     pub fn open_path(&mut self, path: &std::path::Path) -> Result<(), String> {
-        let mut view = NativeView::new("", String::new(), self.background);
+        let mut view = NativeView::new("", String::new(), self.tab_background());
         view.open_path(path)?;
         self.tabs.push(view);
         self.active = self.tabs.len() - 1;
@@ -9644,7 +9755,7 @@ impl Tabs {
     /// the strip that calls it is the next slice).
     #[allow(dead_code)]
     pub fn open(&mut self, text: &str, name: String) {
-        self.tabs.push(NativeView::new(text, name, self.background));
+        self.tabs.push(NativeView::new(text, name, self.tab_background()));
         self.active = self.tabs.len() - 1;
     }
 
@@ -9953,6 +10064,10 @@ pub enum KeyAction {
     HomeSearch,
     /// Nothing left to clear: close the window.
     Exit,
+    /// A display setting changed: redraw and persist prefs.
+    Display,
+    /// Toggle the window's fullscreen state.
+    Fullscreen,
 }
 
 /// What a palette click implies for the store. The view state (armed delete,
@@ -10098,6 +10213,36 @@ impl Tabs {
                     self.open_find();
                     return KeyAction::Redraw;
                 }
+                // Zoom: Ctrl+= / Ctrl+- / Ctrl+0 (the page's toolbar).
+                Key::Character(c) if *c == "=" || *c == "+" => {
+                    return if self.zoom_by(0.1) {
+                        KeyAction::Display
+                    } else {
+                        KeyAction::Redraw
+                    };
+                }
+                Key::Character(c) if *c == "-" || *c == "_" => {
+                    return if self.zoom_by(-0.1) {
+                        KeyAction::Display
+                    } else {
+                        KeyAction::Redraw
+                    };
+                }
+                Key::Character(c) if *c == "0" => {
+                    return if self.set_font_scale(1.0) {
+                        KeyAction::Display
+                    } else {
+                        KeyAction::Redraw
+                    };
+                }
+                // The theme toggle (the page has a toolbar button; the native
+                // UI has no toolbar, so it gets a shortcut).
+                Key::Character(c)
+                    if modifiers.shift_key() && c.eq_ignore_ascii_case("d") =>
+                {
+                    self.toggle_theme();
+                    return KeyAction::Display;
+                }
                 _ => {}
             }
         }
@@ -10133,6 +10278,37 @@ impl Tabs {
         let shift = modifiers.shift_key();
         let caret = self.selection.is_some();
         match physical {
+            // Reading width: bare [ / ] or Alt+arrows (the page's toolbar
+            // slider). A cell or source view consumed these already.
+            KeyCode::BracketLeft if !ctrl => {
+                return if self.width_by(-40.0) {
+                    KeyAction::Display
+                } else {
+                    KeyAction::Redraw
+                };
+            }
+            KeyCode::BracketRight if !ctrl => {
+                return if self.width_by(40.0) {
+                    KeyAction::Display
+                } else {
+                    KeyAction::Redraw
+                };
+            }
+            KeyCode::ArrowLeft if modifiers.alt_key() => {
+                return if self.width_by(-40.0) {
+                    KeyAction::Display
+                } else {
+                    KeyAction::Redraw
+                };
+            }
+            KeyCode::ArrowRight if modifiers.alt_key() => {
+                return if self.width_by(40.0) {
+                    KeyAction::Display
+                } else {
+                    KeyAction::Redraw
+                };
+            }
+            KeyCode::F11 => return KeyAction::Fullscreen,
             KeyCode::ArrowLeft if caret => self.caret_step(-1, shift),
             KeyCode::ArrowRight if caret => self.caret_step(1, shift),
             KeyCode::ArrowUp if caret => self.caret_line(-1, shift),
@@ -10626,6 +10802,22 @@ fn open_file_dialog(view: &mut Tabs, window: &tao::window::Window) {
     window.request_redraw();
 }
 
+/// Save the native display settings, keeping the prefs keys this UI does not
+/// interpret (tocPos, escAction, the annotation palettes).
+fn persist_prefs(view: &Tabs) {
+    let old: serde_json::Value =
+        serde_json::from_str(&crate::load_prefs_json()).unwrap_or_else(|_| serde_json::json!({}));
+    let mut map = old.as_object().cloned().unwrap_or_default();
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&view.prefs_json()) {
+        if let Some(o) = v.as_object() {
+            for (k, val) in o {
+                map.insert(k.clone(), val.clone());
+            }
+        }
+    }
+    crate::save_prefs_json(&serde_json::Value::Object(map).to_string());
+}
+
 pub fn run(
     initial_text: &str,
     name: String,
@@ -10656,7 +10848,9 @@ pub fn run(
 
     let context = softbuffer::Context::new(window.clone()).expect("softbuffer context");
     let mut surface = softbuffer::Surface::new(&context, window.clone()).expect("softbuffer surface");
-    let mut view = Tabs::new(NativeView::new(initial_text, name, background), background);
+    let mut view = Tabs::new(NativeView::new(initial_text, name, background));
+    // Persisted reading prefs (zoom, width, theme) apply before first paint.
+    view.apply_prefs_json(&crate::load_prefs_json());
     // The startup document's origin and store row: annotation shortcuts and
     // saves follow the active tab's id from here on.
     view.source = source;
@@ -10947,7 +11141,15 @@ pub fn run(
                         // though there are two variants today.
                         _ => 0.0,
                     };
-                    view.scroll_by(dy);
+                    // Ctrl+wheel is the page's zoom gesture.
+                    if modifiers.control_key() || modifiers.super_key() {
+                        let target = view.font_scale + if dy < 0.0 { 0.1 } else { -0.1 };
+                        if view.set_font_scale(target) {
+                            persist_prefs(&view);
+                        }
+                    } else {
+                        view.scroll_by(dy);
+                    }
                     window.request_redraw();
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
@@ -11043,6 +11245,18 @@ pub fn run(
                                 // typed: one store write per change.
                                 with_store(|store| save_editor_note(&mut view, store));
                                 window.request_redraw();
+                            }
+                            KeyAction::Display => {
+                                persist_prefs(&view);
+                                window.request_redraw();
+                            }
+                            KeyAction::Fullscreen => {
+                                let on = window.fullscreen().is_some();
+                                window.set_fullscreen(if on {
+                                    None
+                                } else {
+                                    Some(tao::window::Fullscreen::Borderless(None))
+                                });
                             }
                             KeyAction::Exit => *control_flow = ControlFlow::Exit,
                         }
@@ -13559,10 +13773,8 @@ mod tests {
 
     #[test]
     fn tabs_keep_independent_document_state() {
-        let mut tabs = Tabs::new(
-            NativeView::new("alpha beta\n", "one.md".into(), (250, 247, 241, 255)),
-            (250, 247, 241, 255),
-        );
+        let mut tabs =
+            Tabs::new(NativeView::new("alpha beta\n", "one.md".into(), (250, 247, 241, 255)));
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs.title(0), "one.md");
         tabs.layout();
@@ -13614,10 +13826,7 @@ mod tests {
     fn the_tab_strip_paints_cards_and_hit_rects() {
         let background = (250, 247, 241, 255);
         let theme = Theme::light();
-        let mut tabs = Tabs::new(
-            NativeView::new("one\n", "one.md".into(), background),
-            background,
-        );
+        let mut tabs = Tabs::new(NativeView::new("one\n", "one.md".into(), background));
         tabs.open("two\n", "two.md".into());
         tabs.layout();
         let mut pixmap = Pixmap::new(600, 200).unwrap();
@@ -14723,7 +14932,7 @@ mod tests {
     fn the_tab_strip_scales_with_the_display() {
         let background = (250, 247, 241, 255);
         let mut tabs =
-            Tabs::new(NativeView::new("one\n", "one.md".into(), background), background);
+            Tabs::new(NativeView::new("one\n", "one.md".into(), background));
         tabs.set_scale(2.0);
         tabs.layout();
         let mut pixmap = Pixmap::new(1200, 400).unwrap();
@@ -14742,7 +14951,7 @@ mod tests {
         // that contains the cursor, so its hit must be registered first.
         let background = (250, 247, 241, 255);
         let mut tabs =
-            Tabs::new(NativeView::new("one\n", "one.md".into(), background), background);
+            Tabs::new(NativeView::new("one\n", "one.md".into(), background));
         for i in 0..12 {
             tabs.open("x\n", format!("tab-{i}.md"));
         }
@@ -15629,7 +15838,7 @@ mod tests {
     #[test]
     fn paste_fills_an_empty_tab_and_opens_a_new_one_over_a_document() {
         let bg = (250, 247, 241, 255);
-        let mut tabs = Tabs::new(NativeView::new("", String::new(), bg), bg);
+        let mut tabs = Tabs::new(NativeView::new("", String::new(), bg));
         apply_pasted_text(&mut tabs, "# one\n\nbody");
         assert_eq!(tabs.len(), 1, "an empty tab takes the paste");
         assert!(matches!(tabs.document.blocks.first(), Some(Block::Heading(_))));
