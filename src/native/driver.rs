@@ -766,6 +766,55 @@ mod checks {
     }
 
     #[test]
+    fn ctrl_s_stays_in_the_cell_and_never_duplicates_a_new_paragraph() {
+        let mut d = Driver::new("# Edit me\n\nfirst body\n");
+        d.store = Some(crate::db::Store::open_in_memory().expect("store"));
+        let doc_id = d
+            .store
+            .as_ref()
+            .unwrap()
+            .save(None, "doc", "# Edit me\n\nfirst body\n", "", "paste", "")
+            .expect("save")
+            .id;
+        d.tabs.saved_id = Some(doc_id);
+        d.shortcut('e');
+        assert!(d.click_block(1));
+        d.press(KeyCode::End, Key::End, ModifiersState::empty());
+        d.type_text(" cell-save-marker");
+        // Ctrl+S saves what was typed and keeps the cell open.
+        assert_eq!(d.shortcut('s'), KeyAction::Save);
+        assert!(d.cell_text().unwrap().contains("cell-save-marker"));
+        let row = d.store.as_ref().unwrap().open_document(doc_id).unwrap().unwrap();
+        assert!(row.text.contains("cell-save-marker"));
+        // Closing afterwards renders the saved text.
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::CONTROL);
+        assert!(d.tabs.cell.is_none());
+        assert!(d.tabs.text.contains("cell-save-marker"));
+        // A new-paragraph cell: two Ctrl+S in a row must write it exactly once.
+        assert!(d.click_block(1));
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::ALT);
+        assert!(d.tabs.cell.as_ref().unwrap().is_insert);
+        d.type_text("once-only para");
+        assert_eq!(d.shortcut('s'), KeyAction::Save);
+        assert_eq!(d.shortcut('s'), KeyAction::Save);
+        assert!(d.tabs.cell.is_some(), "the cell stays open across Ctrl+S");
+        let row = d.store.as_ref().unwrap().open_document(doc_id).unwrap().unwrap();
+        assert_eq!(row.text.matches("once-only para").count(), 1);
+        d.press(KeyCode::Enter, Key::Enter, ModifiersState::CONTROL);
+        assert_eq!(d.tabs.text.matches("once-only para").count(), 1);
+        // A remembered "discard" choice is honoured without asking.
+        d.tabs.esc_action = Some("discard".into());
+        assert!(d.click_block(1));
+        d.press(KeyCode::End, Key::End, ModifiersState::empty());
+        d.type_text(" never-saved");
+        let before = d.tabs.text.clone();
+        d.press(KeyCode::Escape, Key::Escape, ModifiersState::empty());
+        assert!(d.tabs.confirm.is_none());
+        assert!(d.tabs.cell.is_none());
+        assert_eq!(d.tabs.text, before);
+    }
+
+    #[test]
     fn closing_mid_edit_asks_then_applies_or_discards() {
         let mut d = Driver::new("# one\n\nbody\n");
         d.store = Some(crate::db::Store::open_in_memory().expect("store"));

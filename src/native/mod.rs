@@ -7651,6 +7651,10 @@ impl NativeView {
             }
         }
         self.revert_cell_shift();
+        if reason == CellReason::Stay {
+            // Ctrl+S never closes the editor: an unchanged save keeps it.
+            return changed;
+        }
         self.cell = None;
         match reason {
             CellReason::Next => {
@@ -7693,7 +7697,9 @@ impl NativeView {
                 }
                 Key::Character(c) if c.eq_ignore_ascii_case("v") => return KeyAction::Paste,
                 Key::Character(c) if c.eq_ignore_ascii_case("s") => {
-                    return if self.commit_cell(CellReason::Stay) { KeyAction::Save } else { KeyAction::Redraw };
+                    // Save what is on screen; the editor never closes.
+                    self.commit_cell(CellReason::Stay);
+                    return KeyAction::Save;
                 }
                 Key::Character(c) if c.eq_ignore_ascii_case("z") && !modifiers.shift_key() => {
                     self.cell_undo();
